@@ -47,7 +47,7 @@ jobs:
         run: npm run test:starter
 
       - name: Full isolated unit and integration test suite
-        run: npm test
+        run: npm test -- --test-concurrency=2
 
       - name: Fresh instance init and repeat-init refusal smoke
         shell: pwsh

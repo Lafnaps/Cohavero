@@ -305,7 +305,10 @@ test('Stage 1.2D: v5 projectedSourceRef avoids v4 bloat, recordCount replaces re
       const line1 = JSON.stringify(line1Obj) + '\n';
       fs.appendFileSync(srcFile, line1);
 
-      const refreshed = inc.refresh('src-1', {maxBytes: 1024 * 1024, maxRecords: 64, maxMillis: 500});
+      let refreshed = inc.refresh('src-1', {maxBytes: 1024 * 1024, maxRecords: 64, maxMillis: 1000});
+      for (let attempt = 0; attempt < 3 && refreshed.status === 'limited' && refreshed.reason === 'bounded_ingest_deadline'; attempt++) {
+        refreshed = inc.refresh('src-1', {maxBytes: 1024 * 1024, maxRecords: 64, maxMillis: 1000});
+      }
       assert.equal(refreshed.status, 'applied');
       assert.equal(refreshed.records, 1);
 

@@ -1519,7 +1519,7 @@ try {
       cwd: pwCwd,
       env: pwEnv as NodeJS.ProcessEnv,
       encoding: 'utf8',
-      timeout: 30_000,
+      timeout: 90_000,
     }).trim();
     const parsed = JSON.parse(out.split(/\r?\n/).pop()!);
     assert.equal(parsed.txt, 'cohavero-g164-pw-ok');

@@ -66,9 +66,9 @@ const hasConcurrency=extraArgs.some(a=>a==='--test-concurrency'||a.startsWith('-
 if(code===0)code=run(['--import','tsx','--import','./scripts/test-loader.mjs','--test',...(hasConcurrency?[]:['--test-concurrency=4']),...extraArgs,...files]);
 if(code===0 && process.env.AW_KEEP_TEST_ARTIFACTS!=='1'){
   // Delete only the directory exclusively created above, never a supplied root.
-  const resolved=fs.realpathSync(root);
-  if(resolved!==root || path.dirname(resolved)!==fs.realpathSync(parent) || fs.lstatSync(root).isSymbolicLink())
+  const resolved = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(root) : fs.realpathSync(root);
+  if(resolved!==root || path.dirname(resolved)!==canonicalParent || fs.lstatSync(root).isSymbolicLink())
     throw Error('Test cleanup target changed; artifacts preserved: '+root);
-  fs.rmSync(root,{recursive:true});
+  fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:200});
 }else console.log('Test artifacts preserved: '+root);
 process.exitCode=code;
