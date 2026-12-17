@@ -1532,7 +1532,7 @@ test('115-V6-P1-01: growth observed by second fstat in refresh() is persisted BE
         return res;
       };
       try {
-        refreshResult = reader.refresh(src.id);
+        refreshResult = reader.refresh(src.id, {maxMillis: 1000});
       } finally {
         (fs as any).readSync = origReadSync;
       }

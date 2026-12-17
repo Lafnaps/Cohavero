@@ -1070,7 +1070,7 @@ test('SEQ107-7 (107-P1-01, 107-P2-03, 107-V3-P1-01, 107-V4-P1-01 & 107-V4-P2-01)
       'data = yaml.safe_load(parts[1])',
       'print(json.dumps(data, ensure_ascii=False))',
     ].join('\n');
-    const out = execFileSync(pythonExe, ['-B', '-c', py, filePath], {encoding: 'utf8'});
+    const out = execFileSync(pythonExe, ['-B', '-X', 'utf8', '-c', py, filePath], {encoding: 'utf8'});
     return JSON.parse(out.trim());
   };
 

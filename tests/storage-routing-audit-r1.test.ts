@@ -709,7 +709,7 @@ test('G164-10 & G164-13: ClaudeAgent isolates TEMP per query, delivers dynamic A
     assert.equal(allocatedRuns.length, 4);
     assert.equal(JSON.parse(fs.readFileSync(allocatedRuns[3].metaPath, 'utf8')).state, 'closed');
   } finally {
-    fs.rmSync(fx.root, {recursive: true, force: true});
+    try { fs.rmSync(fx.root, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); } catch {}
   }
 });
 
@@ -1089,7 +1089,7 @@ rl.on('close', () => process.exit(0));
       store.close();
     }
   } finally {
-    fs.rmSync(fx.root, {recursive: true, force: true});
+    try { fs.rmSync(fx.root, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); } catch {}
   }
 });
 
@@ -1381,7 +1381,7 @@ test('G164-12, G164-14, G164-15, G164-16, G164-17: Scratch isolation & junction 
       }
     }
   } finally {
-    fs.rmSync(fx.root, {recursive: true, force: true});
+    try { fs.rmSync(fx.root, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); } catch {}
   }
 });
 
@@ -1465,7 +1465,7 @@ test('G164-18, G164-19, G164-20: async drift rejects Vault/_runs/meta junctions,
       if (fs.existsSync(linkedRuns)) fs.unlinkSync(linkedRuns);
     }
   } finally {
-    fs.rmSync(fx.root, {recursive: true, force: true});
+    try { fs.rmSync(fx.root, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); } catch {}
   }
 });
 
@@ -1526,7 +1526,7 @@ try {
     assert.equal(path.resolve(parsed.tmpdir).toLowerCase(), path.resolve(runAlloc.allocation.runTempDir).toLowerCase());
     assert.deepEqual(fs.readdirSync(pwCwd), [], 'Playwright child process must leave zero files in cwd');
   } finally {
-    fs.rmSync(fx.root, {recursive: true, force: true});
+    try { fs.rmSync(fx.root, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); } catch {}
   }
 });
 
@@ -1634,6 +1634,6 @@ test('G164-21b (R2-01 & R2-17): Prune -Apply with isolated userRoot/projects/bac
     assert.ok(fs.existsSync(workDir.workDir), 'Step 1 Work dir must survive Prune -Apply');
     assert.ok(fs.existsSync(runAlloc.allocation.runTempDir), 'Step 1 active Cache run dir must survive Prune -Apply');
   } finally {
-    fs.rmSync(fx.root, {recursive: true, force: true});
+    try { fs.rmSync(fx.root, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); } catch {}
   }
 });
