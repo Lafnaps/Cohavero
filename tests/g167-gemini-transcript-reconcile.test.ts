@@ -831,15 +831,18 @@ test('G167-09b: end-to-end reconcile stays fail-closed when background task is o
   assert.match(entry.text, /^Automatic retry stopped: An operation with an unknown outcome remained after disconnect/);
 });
 
-test('G167-10: taskInstructions adds Gemini background-task guidance only for engine=gemini', () => {
+test('G167-10: taskInstructions adds Gemini background-task and sequential MCP guidance only for engine=gemini', () => {
   const geminiText = taskInstructions({entity: 'Worker-Dev', engine: 'gemini'} as Conversation);
   const codexText = taskInstructions({entity: 'Lead', engine: 'codex'} as Conversation);
   const claudeText = taskInstructions({entity: 'Lead', engine: 'claude'} as Conversation);
 
   assert.match(geminiText, /Gemini background commands/);
   assert.match(geminiText, /manage_task\(Action='kill'\)/);
+  assert.match(geminiText, /Gemini MCP tool calls:.*one call_mcp_tool per model turn/);
   assert.equal(/Gemini background commands/.test(codexText), false);
   assert.equal(/Gemini background commands/.test(claudeText), false);
+  assert.equal(/Gemini MCP tool calls/.test(codexText), false);
+  assert.equal(/Gemini MCP tool calls/.test(claudeText), false);
 });
 
 test('G167-11: recovery stop event surfaces body.reason in timeline, avoids duplicate heading, and renders in ProgressFeed + HistoryView', (t) => {

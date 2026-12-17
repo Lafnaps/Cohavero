@@ -219,7 +219,7 @@ export const zhCNServer = {
   'wait.single_step_pause': "步骤已完成，下一步已就绪。",
   'wait.missing_report': "本轮结束，未提交报告",
   'wait.gemini': "Gemini API 错误",
-  'wait.gemini.invalid_argument': "本轮因 Gemini API 错误中断（{summary}）。可以安全点击“继续”；如果再次出现，请运行 /compact 或新建会话。",
+  'wait.gemini.invalid_argument': "本轮因 Gemini API 错误中断（{summary}）。可以安全点击“继续”；如果再次出现，请让代理分轮调用 MCP 工具（update_task、send_work、report_task），或运行 /compact / 新建会话。",
   'wait.gemini.generic': "本轮因 Gemini API 错误中断（{summary}）。点击“继续”前请先检查哪些步骤已经完成。",
   'wait.external': "等待外部事件",
   'wait.owner_decision': "等待回复",

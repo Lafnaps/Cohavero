@@ -220,7 +220,7 @@ export const enServer = {
   'wait.single_step_pause': "Step complete. Next step ready.",
   'wait.missing_report': "Turn ended without a report",
   'wait.gemini': "Gemini API error",
-  'wait.gemini.invalid_argument': "Turn interrupted by Gemini API error ({summary}). You can safely click \"Continue\"; if it repeats, run /compact or open a new chat.",
+  'wait.gemini.invalid_argument': "Turn interrupted by Gemini API error ({summary}). You can safely click \"Continue\"; if it repeats, ask the agent to run MCP tools (update_task, send_work, report_task) in separate turns, or run /compact or open a new chat.",
   'wait.gemini.generic': "Turn interrupted by Gemini API error ({summary}). Check which steps already completed before clicking \"Continue\".",
   'wait.external': "Waiting for an external event",
   'wait.owner_decision': "Waiting for you",

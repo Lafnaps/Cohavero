@@ -515,6 +515,7 @@ test('G158-2 (incl. R1-04): detectGeminiApiErrorText strictly matches whole sing
     summary: 'INVALID_ARGUMENT (HTTP 400)',
   });
   assert.match(formatGeminiApiInterruptionReason(err400!), /INVALID_ARGUMENT \(HTTP 400\)/);
+  assert.match(formatGeminiApiInterruptionReason(err400!), /separate turns/);
   assert.match(formatGeminiApiInterruptionReason(err400!), /\/compact/);
 
   const err503 = detectGeminiApiErrorText('  ⚠ UNAVAILABLE (code 503): The service is currently unavailable.\n');

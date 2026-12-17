@@ -9,7 +9,8 @@ import {spawnSync} from 'node:child_process';
 const repo=fileURLToPath(new URL('..',import.meta.url));
 const parent=path.resolve(process.env.AW_TEST_ROOT || os.tmpdir());
 fs.mkdirSync(parent,{recursive:true});
-const root=fs.mkdtempSync(path.join(fs.realpathSync(parent),'agent-workspace-tests-'));
+const canonicalParent = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(parent) : fs.realpathSync(parent);
+const root=fs.mkdtempSync(path.join(canonicalParent,'agent-workspace-tests-'));
 const config={testMode:true,engineUpdatesEnabled:false,backupScheduleEnabled:false,
   runtime:path.join(root,'runtime'),work:path.join(root,'work'),cache:path.join(root,'cache'),
   projects:path.join(root,'projects'),userRoot:path.join(root,'profiles'),kit:path.join(root,'kit')};

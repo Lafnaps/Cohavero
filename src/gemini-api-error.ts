@@ -46,7 +46,7 @@ export function detectGeminiApiErrorText(text: string | null | undefined): Gemin
 
 export function formatGeminiApiInterruptionReason(info: Pick<GeminiApiErrorInfo, 'code' | 'summary'>): string {
   if (info.code === 'INVALID_ARGUMENT') {
-    return `Turn interrupted by Gemini API error (${info.summary}). You can safely click "Continue"; if it repeats, run /compact or open a new chat.`;
+    return `Turn interrupted by Gemini API error (${info.summary}). You can safely click "Continue"; if it repeats, ask the agent to run MCP tools (update_task, send_work, report_task) in separate turns, or run /compact or open a new chat.`;
   }
   return `Turn interrupted by Gemini API error (${info.summary}). Check which steps already completed before clicking "Continue".`;
 }

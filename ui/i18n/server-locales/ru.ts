@@ -225,7 +225,7 @@ export const ruServer = {
   'wait.single_step_pause': "Шаг завершён. Готов следующий шаг.",
   'wait.missing_report': "Ход завершён без отчёта",
   'wait.gemini': "Ошибка Gemini API",
-  'wait.gemini.invalid_argument': "Ход прерван ошибкой Gemini API ({summary}). Можно безопасно нажать «Продолжить»; если повторится, выполните /compact или откройте новый чат.",
+  'wait.gemini.invalid_argument': "Ход прерван ошибкой Gemini API ({summary}). Можно безопасно нажать «Продолжить»; если повторится, попросите вызывать MCP-инструменты (update_task, send_work, report_task) отдельными ходами либо выполните /compact или откройте новый чат.",
   'wait.gemini.generic': "Ход прерван ошибкой Gemini API ({summary}). Перед нажатием «Продолжить» проверьте, какие шаги уже успели выполниться.",
   'wait.external': "Ждёт внешнего события",
   'wait.owner_decision': "Ждёт вас",

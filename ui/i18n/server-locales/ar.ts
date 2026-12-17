@@ -229,7 +229,7 @@ export const arServer = {
   'wait.single_step_pause': "اكتملت الخطوة. الخطوة التالية جاهزة.",
   'wait.missing_report': "انتهى الدور دون تقرير",
   'wait.gemini': "خطأ في Gemini API",
-  'wait.gemini.invalid_argument': "توقفت الجولة بسبب خطأ Gemini API ({summary}). يمكنك النقر بأمان على \"متابعة\"؛ وإذا تكرر الخطأ، شغّل /compact أو افتح محادثة جديدة.",
+  'wait.gemini.invalid_argument': "توقفت الجولة بسبب خطأ Gemini API ({summary}). يمكنك النقر بأمان على \"متابعة\"؛ وإذا تكرر الخطأ، اطلب استدعاء أدوات MCP (update_task وsend_work وreport_task) في جولات منفصلة، أو شغّل /compact أو افتح محادثة جديدة.",
   'wait.gemini.generic': "توقفت الجولة بسبب خطأ Gemini API ({summary}). تحقق من الخطوات التي اكتملت بالفعل قبل النقر على \"متابعة\".",
   'wait.external': "بانتظار حدث خارجي",
   'wait.owner_decision': "بانتظارك",
