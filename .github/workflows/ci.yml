@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-windows:
+    name: Build, Hygiene, and Tests (Windows / Node 24.22)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24.22.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.0"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Public hygiene gate
+        run: npm run check:public
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build UI bundle
+        run: npm run build
+
+      - name: Starter kit and bundle graph verification
+        run: npm run test:starter
+
+      - name: Full isolated unit and integration test suite
+        run: npm test
+
+      - name: Fresh instance init and repeat-init refusal smoke
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP ("cohavero-ci-init-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+          try {
+            npm run init -- --dir $tmp --port 48930 --manager-port 48931 --json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $repeatOut = (npm run init -- --dir $tmp --port 48930 --manager-port 48931 --json 2>&1 | Out-String)
+            if ($LASTEXITCODE -eq 0) {
+              Write-Error "Expected repeat init on non-empty directory to fail"
+              exit 1
+            }
+            if ($repeatOut -notmatch "Instance directory is not empty") {
+              Write-Error "Unexpected repeat init failure output: $repeatOut"
+              exit 1
+            }
+          } finally {
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+          exit 0

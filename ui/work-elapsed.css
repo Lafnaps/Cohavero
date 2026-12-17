@@ -1,0 +1,18 @@
+.conversation-column .work-elapsed { flex: 0 0 auto; min-width: 0; padding: 0 12px; }
+.conversation-column .work-elapsed > button {
+  display: flex; align-items: center; gap: 6px; width: max-content; max-width: 100%;
+  height: 26px; min-height: 26px; min-width: 0; padding: 1px 4px; margin: 0;
+  border: 0; background: transparent; color: var(--muted, #98adbf);
+  font: inherit; font-size: 12px; line-height: 20px; text-align: start;
+}
+.conversation-column .work-elapsed > button:hover { color: #c5dce5; background: #203341; }
+.work-elapsed svg, .work-elapsed-main { flex: 0 0 auto; }
+.work-elapsed-main { color: #b7d4dd; white-space: nowrap; }
+.work-elapsed time { font-variant-numeric: tabular-nums; }
+.work-elapsed-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-elapsed-detail::before { content: '·'; margin-inline-end: 6px; }
+.work-elapsed[data-work-clock="offline"] .work-elapsed-main { color: #d7b580; }
+@media (max-width: 700px), (pointer: coarse) {
+  .conversation-column .work-elapsed { padding-inline: 8px; }
+  .conversation-column .work-elapsed > button { height: 30px; min-height: 30px; }
+}

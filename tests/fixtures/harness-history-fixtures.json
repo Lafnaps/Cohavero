@@ -1,0 +1,489 @@
+{
+  "contractVersion": "0.1.1",
+  "projects": [
+    {
+      "projectId": "a6be81d2-b52a-4c76-a72b-0ce2c450a014",
+      "name": "Cohavero",
+      "description": "Fixture only",
+      "manifestRevision": "manifest-r1",
+      "manifestSource": "fixture://project.json",
+      "manifestSourceHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "conversations": [
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "projectId": "a6be81d2-b52a-4c76-a72b-0ce2c450a014",
+      "entityId": "a57d3410-8dce-4666-901e-0abac00be118",
+      "title": "Fixture"
+    }
+  ],
+  "messages": [
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "owner-old-id"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "position": 10,
+      "kind": "user",
+      "authorId": "owner",
+      "sourceCreatedAt": "2026-11-09T09:00:00Z",
+      "receivedAt": "2026-11-09T09:00:00Z"
+    },
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "progress-1"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "position": 20,
+      "kind": "progress",
+      "authorId": "lane-existing",
+      "sourceCreatedAt": "2026-11-09T09:00:01Z",
+      "receivedAt": "2026-11-09T09:00:01Z"
+    },
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "steer:2"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "position": 30,
+      "kind": "user",
+      "authorId": "owner",
+      "sourceCreatedAt": "2026-11-09T09:00:02Z",
+      "receivedAt": "2026-11-09T09:00:02Z"
+    },
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "item_42"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "position": 40,
+      "kind": "assistant",
+      "authorId": "lane-existing",
+      "sourceCreatedAt": "2026-11-09T09:00:07Z",
+      "receivedAt": "2026-11-09T09:00:07Z"
+    },
+    {
+      "ref": {
+        "namespace": "legacy:archive-a",
+        "id": "owner-old-id"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "position": 50,
+      "kind": "user",
+      "authorId": "owner",
+      "sourceCreatedAt": null,
+      "receivedAt": null
+    }
+  ],
+  "versions": [
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "owner-old-id",
+        "version": 1
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Keep existing identifiers."
+        }
+      ],
+      "completeness": "complete",
+      "editedAt": null
+    },
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "progress-1",
+        "version": 1
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Inspecting the original request."
+        }
+      ],
+      "completeness": "complete",
+      "editedAt": null
+    },
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "steer:2",
+        "version": 1
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Preserve UNKNOWN."
+        }
+      ],
+      "completeness": "complete",
+      "editedAt": null
+    },
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "steer:2",
+        "version": 2
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Preserve UNKNOWN and manual Stop."
+        }
+      ],
+      "completeness": "complete",
+      "editedAt": "2026-11-09T09:00:03Z"
+    },
+    {
+      "ref": {
+        "namespace": "workspace",
+        "id": "item_42",
+        "version": 1
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Both requirements are represented."
+        },
+        {
+          "type": "provider_extension",
+          "payloadRef": "fixture://opaque.bin",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "providerUnknown": {
+            "retained": true
+          }
+        }
+      ],
+      "completeness": "complete",
+      "editedAt": null
+    },
+    {
+      "ref": {
+        "namespace": "legacy:archive-a",
+        "id": "owner-old-id",
+        "version": 1
+      },
+      "blocks": [
+        {
+          "type": "text",
+          "text": "Keep existing identifiers."
+        }
+      ],
+      "completeness": "unknown",
+      "editedAt": null
+    }
+  ],
+  "occurrences": [
+    {
+      "sourceNamespace": "web",
+      "occurrenceId": "owner-old-id",
+      "message": {
+        "namespace": "workspace",
+        "id": "owner-old-id",
+        "version": 1
+      },
+      "sourceSurface": "workspace_web",
+      "sourceSessionId": "chat-existing-7",
+      "sourceMessageId": "owner-old-id",
+      "sourceOrdinal": 10,
+      "observedAt": "2026-11-09T09:00:00Z",
+      "identityEvidence": "web-message-primary-key",
+      "payload": {
+        "status": "accepted",
+        "parserVersion": "fixture-1"
+      }
+    },
+    {
+      "sourceNamespace": "codex:profile-a",
+      "occurrenceId": "native-input-9",
+      "message": {
+        "namespace": "workspace",
+        "id": "owner-old-id",
+        "version": 1
+      },
+      "sourceSurface": "codex_native",
+      "sourceSessionId": "native-session-existing",
+      "sourceMessageId": "native-input-9",
+      "sourceOrdinal": 83,
+      "observedAt": "2026-11-09T09:00:00Z",
+      "identityEvidence": "delivery-clientUserMessageId:owner-old-id",
+      "payload": {
+        "clientUserMessageId": "owner-old-id",
+        "nativeTurnId": "turn-old-1",
+        "parserVersion": "fixture-1"
+      }
+    },
+    {
+      "sourceNamespace": "archive-a",
+      "occurrenceId": "session-old:ordinal:4",
+      "message": {
+        "namespace": "legacy:archive-a",
+        "id": "owner-old-id",
+        "version": 1
+      },
+      "sourceSurface": "offline_archive",
+      "sourceSessionId": "session-old",
+      "sourceMessageId": "owner-old-id",
+      "sourceOrdinal": 4,
+      "observedAt": null,
+      "identityEvidence": "archive-source-key-and-ordinal",
+      "payload": {
+        "status": "queued",
+        "executionOutcome": "unknown",
+        "originalProject": "Orchestration",
+        "unknownProviderField": {
+          "keep": 17
+        },
+        "parserVersion": "fixture-1"
+      }
+    }
+  ],
+  "replies": [
+    {
+      "response": {
+        "namespace": "workspace",
+        "id": "item_42",
+        "version": 1
+      },
+      "input": {
+        "namespace": "workspace",
+        "id": "owner-old-id",
+        "version": 1
+      },
+      "relation": "answers",
+      "evidenceKind": "agent_attribution",
+      "evidenceRef": "fixture://final-attribution"
+    },
+    {
+      "response": {
+        "namespace": "workspace",
+        "id": "item_42",
+        "version": 1
+      },
+      "input": {
+        "namespace": "workspace",
+        "id": "steer:2",
+        "version": 2
+      },
+      "relation": "incorporates",
+      "evidenceKind": "agent_attribution",
+      "evidenceRef": "fixture://final-attribution"
+    }
+  ],
+  "observations": [
+    {
+      "ref": {
+        "namespace": "workflow",
+        "id": "ack-steer"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "kind": "delivery",
+      "scope": {
+        "kind": "message",
+        "namespace": "workspace",
+        "id": "steer:2"
+      },
+      "observedAt": "2026-11-09T09:00:06Z",
+      "source": {
+        "surface": "codex_native",
+        "adapterVersion": "fixture-1"
+      },
+      "payload": {
+        "input": {
+          "namespace": "workspace",
+          "id": "steer:2",
+          "version": 2
+        },
+        "fact": "engine_accepted",
+        "evidenceRef": "fixture://native-ack",
+        "operationalInputRef": {
+          "namespace": "workflow",
+          "id": "input-steer-existing"
+        }
+      }
+    },
+    {
+      "ref": {
+        "namespace": "runtime",
+        "id": "usage-attempt-1"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "kind": "usage",
+      "scope": {
+        "kind": "attempt",
+        "namespace": "runtime",
+        "id": "attempt-existing"
+      },
+      "observedAt": "2026-11-09T09:00:07Z",
+      "source": {
+        "surface": "provider_api",
+        "adapterVersion": "fixture-1"
+      },
+      "payload": {
+        "model": "fixture-model",
+        "measurementKind": "request_total",
+        "completeness": "complete",
+        "normalized": {
+          "inputTokens": 100,
+          "cacheReadTokens": 0,
+          "outputTokens": 30,
+          "reasoningTokens": 10,
+          "totalTokens": 130
+        },
+        "semantics": {
+          "normalizationVersion": "fixture-1",
+          "outputIncludesReasoning": true,
+          "inputIncludesCache": true
+        },
+        "rawUsage": {
+          "input": 100,
+          "output": 30,
+          "details": {
+            "reasoning": 10
+          },
+          "unknown_usage_field": 5
+        }
+      }
+    },
+    {
+      "ref": {
+        "namespace": "runtime",
+        "id": "usage-session"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "kind": "usage",
+      "scope": {
+        "kind": "session",
+        "namespace": "runtime",
+        "id": "native-session-existing"
+      },
+      "observedAt": "2026-11-09T09:00:07Z",
+      "source": {
+        "surface": "native_cli",
+        "adapterVersion": "fixture-1"
+      },
+      "payload": {
+        "model": "fixture-model",
+        "measurementKind": "cumulative_snapshot",
+        "completeness": "partial",
+        "normalized": {
+          "inputTokens": 900,
+          "outputTokens": 140,
+          "cacheReadTokens": null
+        },
+        "semantics": {
+          "normalizationVersion": "fixture-1",
+          "includedScopeRefs": [
+            {
+              "kind": "attempt",
+              "namespace": "runtime",
+              "id": "attempt-existing"
+            }
+          ]
+        },
+        "rawUsage": {
+          "sessionTotal": 1040
+        }
+      }
+    },
+    {
+      "ref": {
+        "namespace": "runtime",
+        "id": "context-current"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "kind": "context_snapshot",
+      "scope": {
+        "kind": "turn",
+        "namespace": "runtime",
+        "id": "turn-old-1"
+      },
+      "observedAt": "2026-11-09T09:00:06Z",
+      "source": {
+        "surface": "native_cli",
+        "adapterVersion": "fixture-1"
+      },
+      "payload": {
+        "model": "fixture-model",
+        "contextRevision": "context-r3",
+        "measurementKind": "reported",
+        "inputTokens": 120,
+        "inputLimitTokens": null,
+        "completeness": "partial",
+        "measurementSource": "native-last-input"
+      }
+    },
+    {
+      "ref": {
+        "namespace": "runtime",
+        "id": "bundle-obs"
+      },
+      "conversation": {
+        "namespace": "workspace",
+        "id": "chat-existing-7"
+      },
+      "kind": "context_bundle",
+      "scope": {
+        "kind": "bundle",
+        "namespace": "runtime",
+        "id": "bundle-1"
+      },
+      "observedAt": "2026-11-09T09:00:00Z",
+      "source": {
+        "surface": "runtime_resolver",
+        "adapterVersion": "fixture-1"
+      },
+      "payload": {
+        "bundleId": "bundle-1",
+        "state": "prepared",
+        "resources": [
+          {
+            "resourceId": "rule:global",
+            "revisionId": "r1",
+            "loadRoute": "native"
+          }
+        ],
+        "unknownExtension": {
+          "preserved": true
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,124 @@
+.harness-project-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  line-height: 1.2;
+  vertical-align: middle;
+}
+.harness-project-button svg {
+  flex: 0 0 auto;
+  display: block;
+}
+.harness-project-button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.harness-dialog {
+  width: min(980px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border: 1px solid var(--border, #8ab6e024);
+  border-radius: 14px;
+  background: var(--panel, #18202d);
+  color: var(--text, #e8eef6);
+  overflow: hidden;
+  box-shadow: 0 20px 90px #0009;
+}
+.harness-dialog::backdrop {
+  background: #0009;
+  backdrop-filter: blur(2px);
+}
+.harness-dialog > header {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 22px 12px;
+}
+.harness-dialog h2,
+.harness-dialog h3,
+.harness-dialog h4 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.harness-dialog > header p {
+  margin: 5px 0 0;
+  font-size: 13px;
+  color: var(--muted, #a7b2c5);
+}
+.harness-dialog > header > button {
+  flex: none;
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 8px;
+}
+.harness-dialog > nav {
+  display: flex;
+  gap: 8px;
+  padding: 0 22px 14px;
+  border-bottom: 1px solid var(--border, #8ab6e024);
+}
+.harness-dialog > nav [aria-pressed="true"] {
+  background: var(--accent, #78a9f9);
+  color: #0e1726;
+  border-color: transparent;
+  font-weight: 600;
+}
+.harness-dialog-body {
+  overflow: auto;
+  max-height: calc(100dvh - 180px);
+  padding: 18px 22px 24px;
+  overscroll-behavior: contain;
+}
+.harness-dialog code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.harness-dialog p {
+  overflow-wrap: anywhere;
+}
+.harness-properties {
+  display: grid;
+  gap: 12px;
+}
+.harness-properties label {
+  display: grid;
+  gap: 6px;
+}
+.harness-properties input,
+.harness-properties textarea {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+}
+.harness-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+@media (max-width: 640px) {
+  .harness-dialog {
+    width: calc(100vw - 14px);
+    max-height: calc(100dvh - 14px);
+  }
+  .harness-dialog > header,
+  .harness-dialog-body {
+    padding: 14px;
+  }
+  .harness-dialog > nav {
+    padding: 0 14px 12px;
+    flex-wrap: wrap;
+  }
+  .harness-dialog-body {
+    max-height: calc(100dvh - 165px);
+  }
+  .harness-dialog button {
+    min-height: 36px;
+  }
+  .harness-project-button {
+    max-width: 180px;
+    font-size: 12px;
+  }
+}

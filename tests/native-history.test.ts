@@ -1,0 +1,10 @@
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';import {transferHistory} from '../src/native-history.ts';
+test('profile transfer preserves verified child family, exact bytes, and destination before image',()=>{
+ const root=fs.mkdtempSync(path.join(process.env.AW_TEST_ROOT!,'native-transfer-'));const source={id:'.codex-source',engine:'codex' as const,path:path.join(root,'source'),hasLogin:true,model:'m',effort:'high'};const target={...source,id:'.codex-target',path:path.join(root,'target')};
+ const id=randomUUID(),child=randomUUID(),other=randomUUID();
+ function transcript(profile:any,tid:string,parent?:string){const file=path.join(profile.path,'sessions','2026','10','15','rollout-'+tid+'.jsonl');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify({type:'session_meta',payload:{id:tid,source:parent?{subagent:{thread_spawn:{parent_thread_id:parent}}}:'vscode'}})+'\n'+JSON.stringify({type:'event_msg',payload:{text:'context-'+tid}})+'\n');return file;}
+ const a=transcript(source,id),b=transcript(source,child,id);transcript(source,other);const before=transcript(target,id);fs.writeFileSync(before,'old destination');
+ const receipt=transferHistory({nativeId:id,engine:'codex'} as any,source,target,path.join(root,'work'));assert.equal(fs.readFileSync(receipt.destination,'utf8'),fs.readFileSync(a,'utf8'));assert.equal(receipt.descendants.length,1);assert.equal(fs.readFileSync(receipt.descendants[0].destination,'utf8'),fs.readFileSync(b,'utf8'));assert(!fs.existsSync(path.join(target.path,path.relative(source.path,path.join(path.dirname(a),'rollout-'+other+'.jsonl')))));
+ assert.throws(()=>transferHistory({nativeId:id,engine:'codex'} as any,source,{...target,engine:'claude'},path.join(root,'work')),/Cross-engine/);
+ const evidence=path.join(root,'work','profile-transfers');const packet=fs.readdirSync(evidence)[0];assert.equal(fs.readFileSync(path.join(evidence,packet,'destination-before.jsonl'),'utf8'),'old destination');
+});

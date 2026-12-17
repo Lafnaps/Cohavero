@@ -1,0 +1,42 @@
+.project-icon { display:block; width:18px; height:18px; flex:none; }
+.project-appearance-glyph { display:inline-flex; align-items:center; justify-content:center; position:relative; width:16px; height:18px; flex:none; }
+.project-appearance-glyph .project-icon { width:16px; height:16px; }
+.entity-appearance-glyph { color:#9eb5c4; }
+/* Muted low-contrast vendor brand tints (easily switchable to monochrome via --vendor-* vars). */
+.entity-appearance-glyph.vendor-google { color: var(--vendor-google, #7ca6d8); }
+.entity-appearance-glyph.vendor-openai { color: var(--vendor-openai, #78b7a3); }
+.entity-appearance-glyph.vendor-anthropic { color: var(--vendor-anthropic, #ca9577); }
+.entity-appearance-glyph.vendor-local { color: var(--vendor-local, #a699cc); }
+.entity-appearance-glyph .vendor-icon { width: 15px; height: 15px; opacity: 0.9; }
+.project-pinned-glyph { position:absolute; inset-inline-end:-3px; bottom:-2px; color:#c6d6e0; font-size:9px; line-height:10px; text-shadow:0 0 2px #16232e,0 0 2px #16232e; }
+.project-tree summary button.project-group-name { display:flex; align-items:center; gap:6px; text-align:start; }
+.project-tree .project-group-name > span:last-child { overflow:hidden; text-overflow:ellipsis; }
+.project-appearance-button { display:flex; align-items:center; gap:8px; text-align:start; }
+.project-appearance-dialog { box-sizing:border-box; width:min(440px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; padding:16px; border:1px solid #526b7a; border-radius:12px; background:#172937; color:#dbe7ef; font-size:14px; line-height:1.4; }
+.project-appearance-dialog::backdrop { background:#0009; }
+.project-appearance-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.project-appearance-heading h2 { margin:0; font-size:17px; }
+.project-appearance-heading > button { flex:none; font-size:22px; width:32px; height:32px; padding:0; }
+.project-appearance-preview { display:flex; align-items:center; gap:9px; margin:14px 0 8px; min-width:0; }
+.project-appearance-preview strong { overflow-wrap:anywhere; color:#dbe7ef; }
+.project-appearance-preview .project-icon { width:24px; height:24px; }
+.project-appearance-scope { color:#afc1ce; font-size:12px; margin:8px 0 16px; }
+.project-appearance-dialog fieldset { border:0; padding:0; margin:0 0 14px; min-width:0; }
+.project-appearance-dialog legend { padding:0; margin:0 0 7px; font-size:12px; font-weight:600; color:#bed0dc; }
+.project-icon-options { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; }
+.project-appearance-dialog button { color:#cddce6; background:#213442; border:1px solid #3b5363; border-radius:6px; cursor:pointer; font:inherit; }
+.project-icon-options > button { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-width:0; min-height:56px; padding:7px 2px; font-size:10px; }
+.project-appearance-dialog button:hover { background:#2b4354; }
+.project-appearance-dialog button:focus-visible { outline:2px solid #83cce9; outline-offset:2px; }
+.project-appearance-dialog button[aria-pressed="true"] { border-color:#83cce9; background:#294657; box-shadow:inset 0 0 0 1px #83cce9; }
+.project-color-options { display:flex; flex-wrap:wrap; gap:7px; }
+.project-color-options > button { position:relative; display:grid; place-items:center; padding:4px; width:38px; height:38px; }
+.project-color-swatch { width:22px; height:22px; border-radius:50%; }
+.project-color-check { position:absolute; color:#15222c; font-size:17px; font-weight:700; }
+.project-appearance-actions { display:flex; align-items:center; gap:8px; margin-top:16px; }
+.project-appearance-actions > span { flex:1; }
+.project-appearance-actions > button { padding:7px 9px; min-height:34px; font-size:12px; }
+.project-appearance-actions .primary { background:#35576a; border-color:#83b8ca; }
+.project-appearance-warning { color:#ebc083; font-size:12px; margin:10px 0; }
+@media (max-width:380px) { .project-appearance-dialog { padding:12px; } .project-appearance-actions { gap:5px; } .project-icon-options { gap:5px; } }
+@media (pointer:coarse) { .project-appearance-heading > button { width:40px; height:40px; } .project-appearance-actions > button { min-height:40px; } .project-color-options > button { width:40px; height:40px; } }

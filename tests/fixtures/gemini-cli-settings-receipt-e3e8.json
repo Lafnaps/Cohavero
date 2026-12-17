@@ -1,0 +1,43 @@
+{
+  "path": "/api/conversations/00000000-0000-4000-8000-00000000e3e8/settings",
+  "body": {
+    "gemini": {
+      "modelSelection": {
+        "kind": "cli_variant",
+        "id": "gemini-4-carbon-high",
+        "catalogRevision": "0e19b6a03e4576eb6128f35279780f918c4f9555465aa21c20294baa6aef06a3"
+      },
+      "expectedRevision": "af5c78df0cada4afda568be359a3b0f27757e0cc5eca423ed8f79b5d27659dcc",
+      "profile": ".gemini-alt",
+      "nativeSessionId": null
+    }
+  },
+  "status": 200,
+  "response": {
+    "ok": true,
+    "applies": "next_turn",
+    "geminiSettings": {
+      "schemaVersion": 1,
+      "engine": "gemini",
+      "conversationId": "00000000-0000-4000-8000-00000000e3e8",
+      "profile": ".gemini-alt",
+      "nativeSessionId": null,
+      "executionHostId": null,
+      "revision": "ab07848054509a4cb3bf5f8beb370b8971f85a0e17f1b69b3bdfacd3e7a463ee",
+      "requested": {
+        "model": null,
+        "effort": null,
+        "modelSelection": {
+          "kind": "cli_variant",
+          "id": "gemini-4-carbon-high"
+        }
+      },
+      "observedSession": null,
+      "effectiveInference": {
+        "model": null,
+        "effort": null,
+        "quality": "unknown"
+      }
+    }
+  }
+}

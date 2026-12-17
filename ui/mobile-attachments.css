@@ -1,0 +1,18 @@
+.mobile-attachment-options, .composer-paste-hint { display: none; }
+@media (max-width: 780px) {
+  .workspace .conversation-column .composer-options .attachment-desktop { display: none; }
+  .workspace .conversation-column .mobile-attachment-options {
+    display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 4px; margin: 2px 0 6px;
+  }
+  .workspace .conversation-column .mobile-attachment-options > button {
+    min-width: 0; min-height: 56px; padding: 7px 8px; text-align: start;
+    display: flex; flex-direction: column; justify-content: center; gap: 3px;
+  }
+  .mobile-attachment-options .attachment-name { font-size: 13px; line-height: 16px; font-weight: 500; }
+  .mobile-attachment-options small { display: block; font-size: 11px; line-height: 14px; color: #9fb5c4; }
+  .workspace .conversation-column .composer-paste-hint {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 3px 5px; font-size: 12px; line-height: 16px; color: #adc8d4;
+  }
+  .composer-paste-hint > button { flex: 0 0 28px; width: 28px; height: 28px; min-height: 28px; padding: 0; }
+}

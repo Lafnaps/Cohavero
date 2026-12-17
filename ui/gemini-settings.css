@@ -1,0 +1,3 @@
+.effective-settings.gemini-observations > div { display: block; }
+.gemini-observations dt { font-weight: 600; margin-bottom: 3px; }
+.gemini-observations dd { margin: 0; overflow-wrap: anywhere; }

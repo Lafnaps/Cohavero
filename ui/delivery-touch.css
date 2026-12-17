@@ -1,0 +1,23 @@
+/* Touch hold owns the mobile delivery picker; its trigger takes no input space. */
+.composer-options .mobile-delivery-setting { display: none; }
+@media (max-width: 780px) {
+  .composer-options .mobile-delivery-setting { display: grid; gap: 4px; padding: 6px 0; font-size: 12px; }
+  .composer-options .mobile-delivery-setting select { width: 100%; min-width: 0; }
+  .workspace .conversation-column .composer-entry .delivery-picker {
+    flex: 0 0 0;
+    width: 0;
+    min-width: 0;
+    height: 36px;
+    margin: 0;
+  }
+  .workspace .conversation-column .composer-entry .delivery-picker > summary {
+    display: none;
+  }
+  .workspace .conversation-column .composer-entry .delivery-picker > div {
+    inset-inline-end: -38px;
+    bottom: calc(100% + 10px);
+    max-width: calc(100vw - 16px);
+    max-height: max(80px, min(400px, calc(var(--visible-height, 100dvh) - 112px)));
+    overscroll-behavior: contain;
+  }
+}

@@ -1,0 +1,85 @@
+/* Three fixed rows, matching the compact reference: heading, search, filters. */
+.sidebar .brand.sidebar-heading {
+  display: flex; gap: 4px; flex: 0 0 auto;
+  height: 36px; min-height: 36px; margin: 0 0 7px; padding: 0;
+}
+.sidebar-heading svg, .sidebar-search-row svg, .sidebar-filter-row svg { width: 18px; height: 18px; flex: 0 0 auto; }
+.sidebar .brand > .sidebar-overview {
+  display: inline-flex; align-items: center; justify-content: flex-start; gap: 7px;
+  flex: 1 1 auto; width: auto; min-width: 0; height: 34px; min-height: 34px;
+  border-color: transparent; background: transparent; padding: 0 3px; font-size: 15px; font-weight: 650;
+}
+.sidebar-overview > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-overview > svg { color: #94c9d3; }
+.sidebar .brand > .sidebar-overview:hover, .sidebar .brand > .sidebar-overview.selected { background: #24394a; border-color: #344b5d; }
+.sidebar .sidebar-heading > button:not(.sidebar-overview), .sidebar .sidebar-heading > .workspace-tools > summary {
+  flex: 0 0 32px; width: 32px; min-width: 32px; height: 32px; min-height: 32px; padding: 0;
+}
+.sidebar .sidebar-heading .quick-switch-button { margin: 0; }
+.sidebar-search-row {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 5px; min-width: 0;
+  height: 34px; margin: 0 0 7px; padding: 0 0 0 8px;
+  background: #151e29; border: 1px solid #344151; border-radius: 8px;
+}
+.sidebar-search-row:focus-within { border-color: #78b7da; }
+.sidebar-search-row > svg { width: 15px; height: 15px; color: #98adbf; }
+.sidebar .sidebar-search-row > .search {
+  flex: 1 1 auto; min-width: 0; width: 0; height: 32px; min-height: 32px;
+  margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; font-size: 12px;
+}
+.sidebar .sidebar-search-row > .search:focus-visible { outline-offset: 1px; }
+.sidebar .sidebar-search-row > .history-search-button {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 32px;
+  width: 32px; min-width: 32px; height: 32px; min-height: 32px; margin: 0; padding: 0;
+  border: 0; background: transparent; border-radius: 6px;
+}
+.sidebar .sidebar-search-row > .history-search-button:hover { background: #24394a; }
+.sidebar .chat-filters.sidebar-filter-row {
+  position: relative; flex: 0 0 auto; display: grid; grid-template-columns: auto minmax(0,1fr) minmax(0,1fr) 28px;
+  align-items: center; gap: 4px; margin: 0 0 5px; min-height: 30px;
+}
+.sidebar .chat-filters.sidebar-filter-row.has-secondary-filter { grid-template-columns: auto minmax(0,1fr) 28px; }
+.sidebar-filter-row > button, .sidebar-filter-menu > summary {
+  min-width: 0; height: 28px; min-height: 28px; padding: 3px 5px;
+  display: flex; align-items: center; justify-content: center; gap: 3px;
+  border-radius: 6px; font-size: 11px; line-height: 16px; white-space: nowrap;
+}
+.sidebar-filter-row > button > .sidebar-filter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sidebar-filter-row > button > .sidebar-filter-count { flex: 0 0 auto; font-size: 10px; font-variant-numeric: tabular-nums; }
+.sidebar-filter-row > button > svg { width: 14px; height: 14px; }
+.sidebar-filter-menu > summary { width: 28px; padding: 0; list-style: none; cursor: pointer; }
+.sidebar-filter-menu > summary::-webkit-details-marker { display: none; }
+.sidebar-filter-menu[open] > summary { background: #24394a; border-color: #78b7da; }
+.sidebar-filter-popover {
+  position: absolute; top: calc(100% + 5px); left: 0; right: 0; z-index: 53;
+  display: grid; gap: 3px; padding: 7px; border: 1px solid #486072; border-radius: 9px;
+  background: #1b2a38; box-shadow: 0 8px 25px #0007;
+  max-height: min(520px, calc(var(--visible-height, 100dvh) - 170px)); overflow-y: auto; overscroll-behavior: contain;
+}
+.sidebar-filter-heading { font-size: 11px; color: #98adbf; padding: 3px 5px 6px; }
+.sidebar .chat-filters .sidebar-filter-popover > button {
+  display: flex; align-items: center; justify-content: space-between; min-height: 34px;
+  width: 100%; padding: 6px 8px; text-align: start; font-size: 12px; white-space: normal;
+}
+.sidebar-filter-popover .status-legend { width: 100%; margin-top: 4px; border-top: 1px solid #344b5d; padding-top: 5px; }
+.sidebar-filter-popover .status-legend > summary { min-height: 34px; padding: 6px 7px; font-size: 12px; display: flex; align-items: center; }
+.sidebar-filter-popover .status-legend > div {
+  position: static; width: auto; max-width: none; padding: 6px; margin: 0;
+  box-shadow: none; border: 0; font-size: 12px; line-height: 1.5; background: transparent;
+}
+.sidebar-filter-popover .status-legend p { margin: 0 0 8px; }
+.sidebar-filter-popover .status-legend button { width: 100%; white-space: normal; }
+@media (max-width: 780px), (pointer: coarse) {
+  .sidebar .brand.sidebar-heading { height: 44px; min-height: 44px; margin-bottom: 6px; gap: 2px; }
+  .sidebar .brand > .sidebar-overview { height: 44px; min-height: 44px; gap: 5px; font-size: 15px; }
+  .sidebar .sidebar-heading > button:not(.sidebar-overview), .sidebar .sidebar-heading > .workspace-tools > summary { width: 44px; min-width: 44px; flex-basis: 44px; height: 44px; min-height: 44px; }
+  .sidebar-search-row { height: 46px; margin-bottom: 5px; }
+  .sidebar .sidebar-search-row > .search { height: 44px; min-height: 44px; font-size: 14px; }
+  .sidebar .sidebar-search-row > .history-search-button { width: 44px; min-width: 44px; height: 44px; min-height: 44px; flex-basis: 44px; }
+  .sidebar .chat-filters.sidebar-filter-row { grid-template-columns: auto minmax(0,1fr) minmax(0,1fr) 44px; gap: 3px; min-height: 44px; margin-bottom: 2px; }
+  .sidebar .chat-filters.sidebar-filter-row.has-secondary-filter { grid-template-columns: auto minmax(0,1fr) 44px; }
+  .sidebar-filter-row > button, .sidebar-filter-menu > summary { height: 44px; min-height: 44px; padding: 3px; font-size: 11px; }
+  .sidebar-filter-menu > summary { width: 44px; }
+  .sidebar .chat-filters .sidebar-filter-popover > button, .sidebar-filter-popover .status-legend > summary { min-height: 44px; }
+  .sidebar-filter-popover { max-height: calc(var(--visible-height, 100dvh) - 205px); }
+}

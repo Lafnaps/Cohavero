@@ -1,0 +1,18 @@
+.composer-options .composer-continuation-setting {
+  display: grid;
+  gap: 4px;
+  padding: 6px 0;
+  font-size: 12px;
+}
+.composer-options .composer-continuation-setting select {
+  width: 100%;
+  min-width: 0;
+}
+
+@media (max-width: 780px) {
+  .workspace .conversation-column .composer-options > div {
+    max-height: max(80px, calc(var(--visible-height, 100dvh) - 112px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}

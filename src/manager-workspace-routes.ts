@@ -1,0 +1,1211 @@
+import fs from "node:fs";
+import path from "node:path";
+import type http from "node:http";
+import { randomUUID } from "node:crypto";
+import { MAX_WORK_RESOLUTION_CHARS, type Work } from "./workspace-mail.ts";
+import type { Engine } from "./types.ts";
+import {
+  CommandRejectedError,
+  isCommandRejectedError,
+  isSqliteBusyError,
+  tryAttachmentOrBusyRejection,
+} from "./command-errors.ts";
+import { assertLaneActionAllowed, type LaneGuardAction } from "./lane-action-guards.ts";
+import { isLaneEffectivelyStopped } from "./owner-stop-store.ts";
+import type { ManagerContext } from "./manager-context.ts";
+import { json, semanticEtag } from "./http.ts";
+import {
+  getCachedConversationsSummary,
+  readCachedHygieneDriftReport,
+  runtimeProjectionFingerprint,
+  setCachedConversationsSummary,
+} from "./read-cache.ts";
+import { workspaceDatabase, localHostIdentity } from "./config.ts";
+import { dataLimits } from "./data-limits.ts";
+import { profiles, entities } from "./catalog.ts";
+import { findEntitySpec, sameLane } from "./lane-identity.ts";
+import { createEntity } from "./entity-create.ts";
+import { setEntityDisplayName } from "./entity-display-name.ts";
+import { updateCharterFrontmatter } from "./entity-session.ts";
+import { sessionOverview } from "./session-overview.ts";
+import { modelConnections, saveConnection, probeConnection } from "./models.ts";
+import { safeProjectFile } from "./document-reader.ts";
+import { receiveAttachment } from "./attachment-storage.ts";
+import { contentDatabasePath } from "./storage-objects.ts";
+import { sqliteStorageWritesEnabled } from "./content-storage.ts";
+import { sqliteStorageWriterEnabled } from "./storage-main-binding.ts";
+import { requireProjectRoot, saveProjectProperties, projectRootReadScope } from "./harness-runtime/project-manifest.ts";
+import { updateProjectProjection } from "./harness-workflow/canonical-projects.ts";
+import { refreshBoundNative } from "./harness-workflow/native-read-adapter.ts";
+import { nativeHistoryPage } from "./harness-workflow/native-history-store.ts";
+import { bootstrapPresentation, registeredNativeSource, describeNativeSource } from "./harness-workflow/native-bootstrap.ts";
+import { inspectRegisteredDrain } from "./service-lifecycle.ts";
+import { drainLoopback } from "./manager-shutdown.ts";
+import { diagnosticStatus } from "./stall-diagnostics.ts";
+import { buildManagerHealthPayload, sanitizeExternalWorkIntent } from "./same-task-authority.ts";
+import {
+  MANAGED_ENGINES,
+  installEngineVersionFromPath,
+  listEngineVersions,
+  removeEngineVersion,
+  switchEngineVersion,
+} from "./engine-versions.ts";
+import {
+  assignProjectsToFolder,
+  createProjectFolder,
+  deleteProjectFolder,
+  renameProjectFolder,
+  reorderProjectFolders,
+  verifyAssignableVaultProjects,
+} from "./project-folders.ts";
+import { projectStopKey, validOwnerStop } from "./lane-availability.ts";
+import { nextQueued } from "./delivery.ts";
+import { cooperativeReadBatched } from "./read-projection.ts";
+import { handleManagerInternalRoute } from "./manager-internal-routes.ts";
+import { collectHygieneDriftReportAsync, summarizeEntityStorageProfiles } from "./hygiene-audit.ts";
+
+export async function handleManagerWorkspaceRoute(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  parts: string[],
+  ctx: ManagerContext,
+): Promise<boolean> {
+  const {
+    cfg,
+    managerEpoch,
+    store,
+    workspaceMail,
+    insights,
+    dispatcher,
+    capacity,
+    accountResets,
+    quotaRefresh,
+    backupScheduler,
+    ownerStops,
+    projectCatalog,
+    liveModelCatalog,
+    engineAutoUpdater,
+    lanes,
+    clients,
+    state,
+    body,
+    readProjection,
+    assertNotChanging,
+    entitySpec,
+    checkedOwnerControl,
+    submitWorkspaceWork,
+    publicActivity,
+    notify,
+    notifyInsights,
+    event,
+    patch,
+  } = ctx;
+
+  if (url.pathname === "/api/hygiene/status" && req.method === "GET") {
+    const includeVaultScan = url.searchParams.get("vault") !== "0";
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    const cacheKey = includeVaultScan ? "with_vault" : "no_vault";
+    const { report: driftReport, hit } = await readCachedHygieneDriftReport(
+      state,
+      cacheKey,
+      () => collectHygieneDriftReportAsync(cfg, { includeVaultScan, persistLog: false }),
+      { forceRefresh },
+    );
+    if (typeof res.setHeader === "function") res.setHeader("X-Hygiene-Cache", hit ? "hit" : "miss");
+    const allEntities = entities(cfg).map((e) => ({id: e.id, project: e.project, entity: e.entity}));
+    const activeLaneTempRuns: Array<{ conversationId: string; runId: string; projectKey: string; laneKey: string; runTempDir: string }> = [];
+    for (const [cid, agent] of lanes.agentEntries()) {
+      const alloc = (agent as any)?.laneRunAllocation;
+      if (alloc?.runId) {
+        activeLaneTempRuns.push({
+          conversationId: cid,
+          runId: alloc.runId,
+          projectKey: alloc.projectKey,
+          laneKey: alloc.laneKey,
+          runTempDir: alloc.runTempDir,
+        });
+      }
+    }
+    const loadedPolicy = driftReport.storage.ok ? driftReport.storage.paths.policy : null;
+    json(res, 200, {
+      driftReport,
+      profilesSummary: summarizeEntityStorageProfiles(allEntities, loadedPolicy),
+      activeLaneTempRuns,
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/history/v1/native-refresh" && req.method === "POST") {
+    if (!store.canonical) throw Error("Canonical history migration is not installed");
+    const request = await body(req);
+    if (
+      Object.keys(request).some((k) => !["sourceId", "budget"].includes(k)) ||
+      typeof request.sourceId !== "string" ||
+      request.budget !== "expanded"
+    )
+      throw Error("Exact registered source and expanded read budget required");
+    const source = store.db
+      .prepare("SELECT engine,profile,session_id FROM harness_native_sources WHERE id=?")
+      .get(request.sourceId) as any;
+    if (!source) {
+      json(res, 404, { error: "Registered native source not found" });
+      return true;
+    }
+    json(
+      res,
+      200,
+      refreshBoundNative(
+        store.canonical.history,
+        path.dirname(workspaceDatabase(cfg)),
+        { engine: source.engine, profile: source.profile, sessionId: source.session_id },
+        true,
+      ),
+    );
+    return true;
+  }
+
+  const projectProperties = url.pathname.match(/^\/api\/projects\/([0-9a-f-]{36})\/properties$/i);
+  if (projectProperties && ["GET", "PATCH"].includes(req.method || "")) {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const selected = requireProjectRoot(cfg.projects, projectProperties[1]);
+      if (req.method === "GET") {
+        json(res, 200, selected.passport);
+        return true;
+      }
+      const saved = saveProjectProperties(selected.projectRoot, projectProperties[1], await body(req));
+      if (store.canonical) updateProjectProjection(store.db, saved);
+      projectCatalog.refresh();
+      notify("", false, true);
+      json(res, 200, saved);
+      return true;
+    } catch (error: any) {
+      const status =
+        error.code === "project_missing"
+          ? "missing"
+          : error.code === "project_conflict"
+            ? "conflict"
+            : "invalid";
+      json(res, error.status || 400, {
+        status,
+        sourcePath: "",
+        sourceHash: null,
+        reason: error.message,
+        code: error.code || "project_properties_error",
+      });
+      return true;
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/internal/drain-snapshot") {
+    drainLoopback(req);
+    const drain = await inspectRegisteredDrain(cfg.python, ctx.shutdown.registeredDrainMembers);
+    drain.assertCurrent();
+    json(res, 200, drain.snapshot);
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/limits") {
+    json(res, 200, dataLimits(cfg));
+    return true;
+  }
+
+  if (url.pathname === "/api/project-file/attach" && req.method === "POST") {
+    const data = await body(req);
+    const target = data.chat
+      ? store.get(data.chat)
+      : entities(cfg).find((e) => e.project === data.project && e.entity === data.entity);
+    if (!target) throw Error("Project or chat not found");
+    const file = safeProjectFile(target.cwd, data.path),
+      stat = fs.statSync(file);
+    if (stat.size > dataLimits(cfg).attachmentBytes)
+      throw Error(`File exceeds ${dataLimits(cfg).attachmentMiB} MiB`);
+    const mime =
+      (
+        {
+          ".png": "image/png",
+          ".jpg": "image/jpeg",
+          ".jpeg": "image/jpeg",
+          ".webp": "image/webp",
+          ".gif": "image/gif",
+          ".pdf": "application/pdf",
+        } as Record<string, string>
+      )[path.extname(file).toLowerCase()] || "application/octet-stream";
+    const item = await receiveAttachment(
+      store,
+      cfg.work,
+      path.basename(file),
+      mime,
+      dataLimits(cfg).attachmentBytes,
+      fs.createReadStream(file),
+      cfg.attachmentsPath,
+      sqliteStorageWritesEnabled()
+        ? contentDatabasePath(store.db, cfg.work)
+        : undefined,
+    );
+    const { path: _discard, storage: _discardStorage, ...visible } = item;
+    json(res, 201, visible);
+    return true;
+  }
+
+  if (url.pathname === "/api/insights/read" && req.method === "POST") {
+    const data = await body(req);
+    const changed = insights.acknowledge(
+      data.items,
+      data.unread === true,
+      data.automatic === true,
+      data.clearReminders === true,
+    );
+    if (changed !== 0 && Array.isArray(data.items) && data.items.length > 0) {
+      notifyInsights();
+    }
+    json(res, 200, { ok: true });
+    return true;
+  }
+
+  if (
+    state.shuttingDown &&
+    req.method === "POST" &&
+    !(url.pathname === "/internal/backup" && backupScheduler.busy)
+  )
+    throw Error("Manager is shutting down");
+
+  if (url.pathname === "/api/workspace/send" && req.method === "POST") {
+    const intent = await body(req);
+    try {
+      const result = submitWorkspaceWork("owner", {
+        ...sanitizeExternalWorkIntent(intent),
+        parent: undefined,
+        cause: undefined,
+      });
+      json(res, result.duplicate ? 200 : 201, result);
+      setImmediate(() => void ctx.dispatch.workspaceTick());
+      return true;
+    } catch (e: any) {
+      // Synchronous transaction failed; pre-write CommandRejectedError or absent receipt proves notAccepted.
+      const busy = isSqliteBusyError(e);
+      let notAccepted = isCommandRejectedError(e) || e?.notAccepted === true;
+      if (!notAccepted) {
+        try {
+          notAccepted = !workspaceMail.receipt("owner", String(intent.key || ""));
+        } catch {
+          notAccepted = false;
+        }
+      }
+      const status =
+        Number.isInteger(e?.status) && e.status >= 400 && e.status <= 599
+          ? e.status
+          : busy
+            ? 503
+            : 400;
+      const code = busy
+        ? "SQLITE_BUSY"
+        : typeof e?.code === "string" && e.code
+          ? e.code
+          : undefined;
+      const retryable = e?.retryable === true || busy;
+      json(res, status, {
+        error: e.message,
+        notAccepted,
+        ...(code ? { code } : {}),
+        ...(typeof e?.attachmentId === "string" && e.attachmentId ? { attachmentId: e.attachmentId } : {}),
+        ...(retryable ? { retryable: true } : {}),
+      });
+      return true;
+    }
+  }
+
+  if (url.pathname === "/api/workspace/publish-identities" && req.method === "POST") {
+    if (state.identityPublishing) throw Error("Identity publication is already running");
+    state.identityPublishing = true;
+    try {
+      const result: any[] = [];
+      workspaceMail.sync(entities(cfg));
+      for (const item of workspaceMail.directory().filter((e) => e.present && !e.declared)) {
+        if (state.shuttingDown) break;
+        const spec = entitySpec(item);
+        if (!spec) continue;
+        if (
+          store
+            .conversations()
+            .some((c) => sameLane(c, item) && lanes.isOwnedOrStarting(c.id))
+        ) {
+          result.push({
+            address: item.project + "/" + item.entity,
+            published: false,
+            reason:
+              "Entity is already open; ID will be published on the next managed start",
+          });
+          continue;
+        }
+        try {
+          const found = entities(cfg).find((e) => sameLane(e, item));
+          if (!found?.charter || !fs.existsSync(found.charter))
+            throw Error("Entity charter not found");
+          updateCharterFrontmatter(found.charter, { entity_id: item.id });
+          result.push({
+            address: item.project + "/" + item.entity,
+            published: true,
+            entityId: item.id,
+          });
+        } catch (e: any) {
+          result.push({
+            address: item.project + "/" + item.entity,
+            published: false,
+            reason: e.message,
+          });
+        }
+      }
+      workspaceMail.sync(entities(cfg));
+      json(res, 200, { entities: result });
+      return true;
+    } finally {
+      state.identityPublishing = false;
+    }
+  }
+
+  if (url.pathname === "/api/workspace/project-policy" && req.method === "POST") {
+    const projectControls = new Map(
+      (
+        store.db
+          .prepare(
+            "SELECT id,data FROM dispatcher_meta WHERE id LIKE 'owner-stop:project:%' AND id NOT LIKE '%:audit:%'",
+          )
+          .all() as { id: string; data: string }[]
+      ).map((r) => [r.id, r.data]),
+    );
+    const data = await body(req);
+    const project = String(data.project),
+      mode = String(data.mode),
+      prior = ownerStops.project(project);
+    if (!["paused", "auto"].includes(mode)) throw Error("Unknown project mode");
+    let observedRevision = 0;
+    const observed = projectControls.get(projectStopKey(project));
+    if (observed)
+      try {
+        const record = JSON.parse(observed);
+        observedRevision = validOwnerStop(record) ? record.revision : NaN;
+      } catch {
+        observedRevision = NaN;
+      }
+    checkedOwnerControl(
+      ownerStops.transitionProject(
+        project,
+        {
+          scope: "project",
+          targetId: project,
+          expectedRevision:
+            data.expectedStopRevision ?? (mode === "paused" ? prior?.revision || 0 : observedRevision),
+          operationId: data.operationId || randomUUID(),
+          action: mode === "paused" ? "stop" : "resume",
+          at: new Date().toISOString(),
+        },
+        mode === "paused"
+          ? () => {
+              for (const conv of store.conversations()) {
+                if (conv.project === project) {
+                  ctx.ownerTasks.disposition.revokeContinuation(conv.id, "project_stop");
+                  ctx.sidecarAudit?.revokeDurableWakesInTx(conv.id);
+                }
+              }
+            }
+          : undefined,
+      ),
+    );
+    if (mode === "paused") {
+      ctx.onProjectStopped(project);
+    }
+    const projectChatIds = store
+      .conversations()
+      .filter((c) => c.project === project)
+      .map((c) => c.id);
+    const dependentChildIds = workspaceMail.dependentWaitingChildConversations(projectChatIds);
+    notify("", true);
+    for (const cid of new Set([...projectChatIds, ...dependentChildIds])) {
+      notify(cid, true);
+    }
+    json(res, 200, { ok: true });
+    setImmediate(() => void ctx.dispatch.workspaceTick());
+    return true;
+  }
+
+  if (parts[1] === "workspace" && parts[2] === "work" && parts[3] && req.method === "POST") {
+    const data = await body(req);
+    let result: Work | null = null;
+    let rearmedParentConversationId: string | null = null;
+    let cancelledParentConversationId: string | null = null;
+    const checkLaneAction = (
+      action: LaneGuardAction,
+      cid: string,
+      options?: { ignoreChanging?: boolean },
+    ) => {
+      const conv = store.get(cid);
+      let historicalError: string | undefined;
+      try {
+        ctx.dispatch.assertCurrentEntity(conv);
+      } catch (err: any) {
+        historicalError = err?.message || "Conversation is no longer the current session of this entity";
+      }
+      assertLaneActionAllowed(action, {
+        historicalError,
+        busy: lanes.isBusy(cid, { includeRequests: true, ignoreChanging: options?.ignoreChanging }),
+        conversationStatus: conv.status,
+        stopped: isLaneEffectivelyStopped(store.db, conv),
+        lanePaused: conv.status === "paused_by_owner" || Boolean(conv.ownerStop?.stopped),
+      });
+    };
+    if (parts[4] === "resume") {
+      if (
+        data.attachments !== undefined &&
+        (!Array.isArray(data.attachments) ||
+          data.attachments.some((v: unknown) => typeof v !== "string" || !v))
+      ) {
+        throw new CommandRejectedError("INVALID_INPUT", "Invalid attachments list", 400);
+      }
+      if (data.rearmParent !== undefined && typeof data.rearmParent !== "boolean") {
+        throw new CommandRejectedError("INVALID_INPUT", "Invalid rearmParent flag", 400);
+      }
+      if (
+        data.expectedConversationId !== undefined &&
+        (typeof data.expectedConversationId !== "string" || !data.expectedConversationId.trim())
+      ) {
+        throw new CommandRejectedError("INVALID_INPUT", "Invalid conversation ID", 400);
+      }
+      const trimmedResolution = String(data.resolution || "").trim();
+      if (trimmedResolution.length > MAX_WORK_RESOLUTION_CHARS) {
+        throw new CommandRejectedError(
+          "RESOLUTION_TOO_LONG",
+          `Work resolution is too long (maximum ${MAX_WORK_RESOLUTION_CHARS} characters). Shorten the text or attach it as a file.`,
+          400,
+        );
+      }
+      const resumeAttachments: string[] = Array.isArray(data.attachments) ? data.attachments : [];
+      const w = workspaceMail.get(parts[3]);
+      if (
+        data.expectedConversationId !== undefined &&
+        data.expectedConversationId.trim() !== (w.conversationId || "")
+      ) {
+        throw new CommandRejectedError(
+          "INCOMING_WORK_CHANGED",
+          "Work item belongs to a different conversation; continuation aborted",
+          409,
+        );
+      }
+      if (
+        !["waiting_owner", "uncertain"].includes(w.status) ||
+        (!trimmedResolution && resumeAttachments.length === 0)
+      )
+        throw new CommandRejectedError("INVALID_INPUT", "Owner decision after verification is required", 400);
+      if (
+        data.expected &&
+        (data.expected.updatedAt !== w.updatedAt ||
+          data.expected.key !== w.key ||
+          data.expected.root !== w.root ||
+          (data.expected.reason !== undefined && data.expected.reason !== w.reason) ||
+          data.expected.reportStatus !== (w.report?.status || "") ||
+          data.expected.reportMessageId !== (w.report?.messageId || "") ||
+          data.expected.nextStep !== (w.report?.nextStep || ""))
+      ) {
+        throw new CommandRejectedError(
+          "INCOMING_WORK_CHANGED",
+          "Work item changed after inspection; continuation aborted",
+          409,
+        );
+      }
+      for (const aid of resumeAttachments) {
+        try {
+          store.attachment(aid);
+        } catch (err) {
+          const rejected = tryAttachmentOrBusyRejection(err, aid);
+          if (rejected) throw rejected;
+          throw err;
+        }
+      }
+      const resumeOptions = {
+        attachments: resumeAttachments,
+        rearmParent: data.rearmParent === true,
+        canRearmParent: (parentChat: any) =>
+          !lanes.isBusy(parentChat.id, { includeRequests: true }) &&
+          !["running", "reconciling", "paused_by_owner"].includes(parentChat.status) &&
+          !ctx.laneStopDecision(parentChat, true),
+        onParentRearmed: (parentCid: string) => {
+          rearmedParentConversationId = parentCid;
+        },
+      };
+      const cid = w.conversationId;
+      if (cid) {
+        assertNotChanging(cid);
+        // 116-V3-P1-01, 116-V6-P2-01 & 117-P1-02: Verify current-session, idle lane, AND lane pause
+        // for BOTH composer (with expected) and Work Board (without expected) requests BEFORE
+        // unregistering/closing an idle adapter, so lane Stop does 0 close() side effects.
+        checkLaneAction("resume_incoming_work", cid);
+        lanes.setChanging(cid, true);
+        try {
+          const agent = lanes.getAgent(cid);
+          lanes.deleteAgent(cid);
+          await agent?.close();
+          // Re-verify AFTER awaiting close() in case Stop or charter drift landed mid-close.
+          checkLaneAction("resume_incoming_work", cid, { ignoreChanging: true });
+          result = workspaceMail.resume(w.id, data.resolution || "", data.expected, resumeOptions);
+          if (w.messageId && store.message(w.messageId))
+            store.patchMessage(w.messageId, { status: "owner_reconciled" });
+          if (store.get(cid).status !== "paused_by_owner")
+            patch(cid, { status: "idle", error: null, retryAt: null });
+          event(
+            cid,
+            "work_resolution",
+            "Owner authorized work continuation after verification",
+            { workId: w.id, resolution: data.resolution || "", attachments: resumeAttachments },
+          );
+        } finally {
+          lanes.setChanging(cid, false);
+        }
+      } else result = workspaceMail.resume(w.id, data.resolution || "", data.expected, resumeOptions);
+    } else if (parts[4] === "cancel") {
+      const hasCas =
+        data.expectedConversationId !== undefined ||
+        data.expectedUpdatedAt !== undefined ||
+        data.expectedStatus !== undefined;
+      const assertInactive = (cid: string) => {
+        if (lanes.isBusy(cid, { includeRequests: true }) || store.get(cid).status === "running")
+          throw new CommandRejectedError(
+            "BUSY",
+            "Task is still running; stop the worker in chat first",
+            409,
+          );
+      };
+      if (hasCas) {
+        if (
+          typeof data.expectedConversationId !== "string" ||
+          !data.expectedConversationId.trim() ||
+          (data.expectedUpdatedAt !== undefined &&
+            (typeof data.expectedUpdatedAt !== "number" ||
+              !Number.isSafeInteger(data.expectedUpdatedAt))) ||
+          (data.expectedStatus !== undefined &&
+            !["waiting_owner", "uncertain"].includes(data.expectedStatus))
+        ) {
+          throw new CommandRejectedError(
+            "INVALID_INPUT",
+            "Invalid work version check fields",
+            400,
+          );
+        }
+        const cancelled = workspaceMail.cancelForOwnerOverride(
+          parts[3],
+          data.expectedConversationId.trim(),
+          {
+            expectedUpdatedAt: data.expectedUpdatedAt,
+            expectedStatus: data.expectedStatus,
+            reason: typeof data.reason === "string" ? data.reason : undefined,
+            requireSingleBlocker: false,
+            // 116-V3-P1-01: Re-verify charter current-session, idle lane & reconciling atomically inside cancel tx.
+            assertConversationInactive: (cid) => checkLaneAction("cancel_incoming_work", cid),
+          },
+        );
+        result = cancelled.work;
+        cancelledParentConversationId = cancelled.parentConversationId;
+      } else {
+        result = workspaceMail.cancel(parts[3], {
+          reason: typeof data.reason === "string" ? data.reason : undefined,
+          assertConversationInactive: assertInactive,
+        });
+      }
+    }
+    if (!result) throw Error("Unknown work action");
+    if (result.conversationId) notify(result.conversationId, true);
+    if (rearmedParentConversationId && rearmedParentConversationId !== result.conversationId)
+      notify(rearmedParentConversationId, true);
+    if (cancelledParentConversationId && cancelledParentConversationId !== result.conversationId)
+      notify(cancelledParentConversationId, true);
+    json(res, 200, result);
+    if (result.origin === "chat" && result.conversationId)
+      setImmediate(() => void ctx.turnEngine.pump(result!.conversationId!));
+    setImmediate(() => void ctx.dispatch.workspaceTick());
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/dispatcher/auto-dispatch") {
+    const data = await body(req);
+    if (typeof data.enabled !== "boolean") throw Error("Specify a boolean enabled value");
+    const autoDispatch = dispatcher.setAutoDispatch(data.enabled);
+    json(res, 200, { ok: true, autoDispatch });
+    void dispatcher.tick();
+    setImmediate(() => void ctx.dispatch.workspaceTick());
+    return true;
+  }
+
+  if (await handleManagerInternalRoute(req, res, url, parts, ctx)) return true;
+
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    json(
+      res,
+      200,
+      buildManagerHealthPayload({
+        cfg,
+        store,
+        diagnostics: diagnosticStatus(),
+        localHost: localHostIdentity(cfg),
+        sqliteWrites: sqliteStorageWritesEnabled() && sqliteStorageWriterEnabled(store.db),
+        backupScheduler,
+        managerEpoch,
+        eventSeq: state.notificationSeq,
+      }),
+    );
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/engines") {
+    const conversations = store.conversations();
+    const autoUpdate = engineAutoUpdater?.getStatusSnapshot() ?? null;
+    json(res, 200, {
+      enabled: true,
+      modelCatalogRevision: liveModelCatalog.revision,
+      autoUpdate,
+      engines: MANAGED_ENGINES.map((engine) => {
+        const snap = listEngineVersions(cfg, engine);
+        const liveOfEngine = conversations.filter((c) => c.engine === engine && lanes.hasAgent(c.id));
+        return {
+          ...snap,
+          liveChats: liveOfEngine.length,
+          autoUpdate: autoUpdate?.engines?.[engine] ?? null,
+          versions: snap.versions.map((v) => ({
+            ...v,
+            liveCount: liveOfEngine.filter((c) => c.engineReleaseId === v.version).length,
+          })),
+        };
+      }),
+    });
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/engines/check-updates") {
+    if (!cfg.testMode && cfg.engineUpdatesEnabled === false) {
+      json(res, 403, {
+        error: "Engine version management is disabled in configuration",
+        code: "ENGINE_UPDATES_DISABLED",
+        notAccepted: true,
+      });
+      return true;
+    }
+    const data = await body(req);
+    const engineParam = typeof data?.engine === "string" && data.engine.trim() ? data.engine.trim() : null;
+    if (engineParam && !MANAGED_ENGINES.includes(engineParam as Engine)) {
+      throw Object.assign(Error("Unsupported engine"), { status: 400 });
+    }
+    if (!engineAutoUpdater) {
+      throw Object.assign(Error("Engine auto-update service is unavailable"), { status: 503 });
+    }
+    const results = engineParam
+      ? [await engineAutoUpdater.checkEngine(engineParam as Engine, { manual: true })]
+      : await engineAutoUpdater.checkAll({ manual: true });
+    notify("", false, true);
+    json(res, 200, { ok: true, results, autoUpdate: engineAutoUpdater.getStatusSnapshot() });
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/engines/auto-update") {
+    if (!cfg.testMode && cfg.engineUpdatesEnabled === false) {
+      json(res, 403, {
+        error: "Engine version management is disabled in configuration",
+        code: "ENGINE_UPDATES_DISABLED",
+        notAccepted: true,
+      });
+      return true;
+    }
+    const data = await body(req);
+    if (typeof data?.enabled !== "boolean") {
+      throw Object.assign(Error("Specify a boolean enabled value"), { status: 400 });
+    }
+    const engineParam = typeof data?.engine === "string" && data.engine.trim() ? data.engine.trim() : undefined;
+    if (engineParam && !MANAGED_ENGINES.includes(engineParam as Engine)) {
+      throw Object.assign(Error("Unsupported engine"), { status: 400 });
+    }
+    if (!engineAutoUpdater) {
+      throw Object.assign(Error("Engine auto-update service is unavailable"), { status: 503 });
+    }
+    const autoUpdate = engineAutoUpdater.setAutoUpdateEnabled(data.enabled, engineParam as Engine | undefined);
+    notify("", false, true);
+    json(res, 200, { ok: true, autoUpdate });
+    return true;
+  }
+
+  if (
+    req.method === "POST" &&
+    parts[1] === "engines" &&
+    MANAGED_ENGINES.includes(parts[2] as Engine)
+  ) {
+    const engine = parts[2] as Engine;
+    if (!cfg.testMode && cfg.engineUpdatesEnabled === false) {
+      json(res, 403, {
+        error: "Engine version management is disabled in configuration",
+        code: "ENGINE_UPDATES_DISABLED",
+        notAccepted: true,
+      });
+      return true;
+    }
+    const data = await body(req);
+    const action = parts[3];
+    let snapshot;
+    let activatedChanged = false;
+    if (action === "switch") {
+      const targetVersion =
+        data.version === null || data.version === undefined || data.version === ""
+          ? null
+          : String(data.version);
+      snapshot = await switchEngineVersion(cfg, engine, targetVersion);
+      if (data.closeIdle) await ctx.pool.closeIdleAgentsForEngine(engine);
+      activatedChanged = true;
+    } else if (action === "install") {
+      snapshot = await installEngineVersionFromPath(
+        cfg,
+        engine,
+        data.version,
+        data.sourcePath,
+        !!data.activate,
+      );
+      if (data.activate && data.closeIdle) await ctx.pool.closeIdleAgentsForEngine(engine);
+      activatedChanged = !!data.activate;
+    } else if (action === "remove") {
+      const inUse = new Set<string>();
+      for (const cid of lanes.agentIds()) {
+        try {
+          const conv = store.get(cid);
+          if (conv.engine === engine && conv.engineReleaseId) inUse.add(conv.engineReleaseId);
+        } catch {}
+      }
+      snapshot = removeEngineVersion(cfg, engine, data.version, inUse);
+    } else if (action === "clear-quarantine") {
+      if (!engineAutoUpdater) {
+        throw Object.assign(Error("Engine auto-update service is unavailable"), { status: 503 });
+      }
+      const ver = typeof data?.version === "string" && data.version.trim() ? data.version.trim() : undefined;
+      const autoUpdate = engineAutoUpdater.clearQuarantine(engine, ver);
+      notify("", false, true);
+      json(res, 200, { ok: true, autoUpdate, snapshot: listEngineVersions(cfg, engine) });
+      return true;
+    } else {
+      throw Object.assign(Error("Unknown engine version management action"), { status: 400 });
+    }
+    if (activatedChanged) {
+      liveModelCatalog.invalidateEngine(engine, { emit: true });
+      void liveModelCatalog
+        .refreshEngineRepresentative(engine, () => store.conversations(), { force: true })
+        .catch(() => {});
+    }
+    notify("", false, true);
+    json(res, 200, { ok: true, snapshot });
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/capacity") {
+    const allProfiles = profiles(cfg);
+    if (url.searchParams.get("refresh") === "1") {
+      for (const p of allProfiles) {
+        if (!p.local && (p.engine === "codex" || p.engine === "gemini")) {
+          void quotaRefresh
+            .refresh(p)
+            .then((changed) => {
+              if (changed) notify("", false, true);
+            })
+            .catch(() => {});
+        }
+      }
+    }
+    const overview = sessionOverview(cfg, projectCatalog.value.entities, ctx.sessions.displayRunSnapshot());
+    json(res, 200, {
+      ...capacity.snapshot(
+        allProfiles,
+        store.conversations(),
+        overview.terminals,
+        overview.error,
+      ),
+      resets: accountResets.list(),
+    });
+    return true;
+  }
+
+  if (req.method === "POST" && parts[1] === "accounts" && parts[2]) {
+    const p = profiles(cfg).find((p) => p.id === decodeURIComponent(parts[2]));
+    if (!p) throw Error("Account not found");
+    const data = await body(req);
+    if (parts[3] === "policy") {
+      if (accountResets.busy.size) throw Error("Wait for the rate-limit reset to finish");
+      const value = capacity.setPolicy(p, data);
+      notify("", false, true);
+      if (value.enabled) {
+        for (const conv of store.conversations()) {
+          if (
+            conv.status === "waiting_quota" &&
+            (conv.profile === p.id || conv.pool.includes(p.id)) &&
+            nextQueued(store, conv.id)
+          ) {
+            setImmediate(() => void ctx.turnEngine.pump(conv.id, true));
+          }
+        }
+      }
+      json(res, 200, value);
+      return true;
+    }
+    if (parts[3] === "reset") {
+      try {
+        const receipt = await accountResets.consume(p, data.id, data.group);
+        notify("", false, true);
+        json(res, 200, { receipt });
+        return true;
+      } catch (e: any) {
+        json(res, 400, {
+          error: e.message,
+          notSent: !accountResets.get(data.id),
+        });
+        return true;
+      }
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/catalog/refresh") {
+    if (projectCatalog.refresh()) notify("", false, true);
+    json(res, 200, {
+      sync: {
+        revision: projectCatalog.value.revision,
+        checkedAt: projectCatalog.value.checkedAt,
+        error: projectCatalog.value.error,
+      },
+    });
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/project-folders") {
+    const data = await body(req);
+    const result = createProjectFolder(
+      store.db,
+      data,
+      (ids) => verifyAssignableVaultProjects(cfg, ids, projectCatalog.value.projects),
+      { readInputsActive: store.readInputs.active },
+    );
+    notify("", false, true);
+    json(res, 201, result);
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/project-folders/assign") {
+    const data = await body(req);
+    const result = assignProjectsToFolder(
+      store.db,
+      data,
+      (ids) => verifyAssignableVaultProjects(cfg, ids, projectCatalog.value.projects),
+      { readInputsActive: store.readInputs.active },
+    );
+    if (result.changedCount > 0) notify("", false, true);
+    json(res, 200, result);
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/project-folders/reorder") {
+    const data = await body(req);
+    const result = reorderProjectFolders(store.db, data, {
+      readInputsActive: store.readInputs.active,
+    });
+    if (result.changed) notify("", false, true);
+    json(res, 200, { ok: true, order: result.order });
+    return true;
+  }
+
+  const folderRenameRoute = url.pathname.match(/^\/api\/project-folders\/([^/]+)\/rename$/);
+  if (req.method === "POST" && folderRenameRoute) {
+    const data = await body(req);
+    const result = renameProjectFolder(store.db, decodeURIComponent(folderRenameRoute[1]), data, {
+      readInputsActive: store.readInputs.active,
+    });
+    if (result.changed) notify("", false, true);
+    json(res, 200, result);
+    return true;
+  }
+
+  const folderDeleteRoute = url.pathname.match(/^\/api\/project-folders\/([^/]+)\/delete$/);
+  if (req.method === "POST" && folderDeleteRoute) {
+    const data = await body(req);
+    const result = deleteProjectFolder(store.db, decodeURIComponent(folderDeleteRoute[1]), data, {
+      readInputsActive: store.readInputs.active,
+    });
+    notify("", false, true);
+    json(res, 200, result);
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/entities") {
+    const created = createEntity(cfg, await body(req));
+    projectCatalog.refresh();
+    notify("", false, true);
+    json(res, created.duplicate ? 200 : 201, created);
+    return true;
+  }
+
+  const entityDisplayNameRoute = url.pathname.match(
+    /^\/api\/entities\/([0-9a-f-]{36})\/(display-name|rename)$/i,
+  );
+  if ((req.method === "PATCH" || req.method === "POST") && entityDisplayNameRoute) {
+    const data = await body(req);
+    const targetEntityId = entityDisplayNameRoute[1];
+    if (data?.mode === "slug") {
+      json(res, 410, {
+        error:
+          "Renaming technical slugs is disabled; change the lane display name in the UI.",
+      });
+      return true;
+    }
+    const result = setEntityDisplayName(cfg, store, targetEntityId, {
+      displayName: data?.displayName,
+      title: data?.title,
+      reset: data?.reset,
+    });
+    notify("", false, true);
+    json(res, 200, result);
+    return true;
+  }
+
+  if (
+    req.method === "GET" &&
+    ["/api/entities/session", "/api/entities/history"].includes(url.pathname)
+  ) {
+    const spec = findEntitySpec(entities(cfg), {
+      entityId: url.searchParams.get("entityId") || undefined,
+      project: url.searchParams.get("project") || "",
+      entity: url.searchParams.get("entity") || "",
+    });
+    if (!spec) throw Error("Entity not found");
+    const selected = url.searchParams.get("engine");
+    const resolvedEngine =
+      selected === "claude" || selected === "codex" || selected === "gemini"
+        ? selected
+        : spec.lastEngine || spec.defaultEngine || "codex";
+    const engineInfo = spec.engines[resolvedEngine];
+    const binding = {
+      engine: resolvedEngine,
+      profile: engineInfo?.profile || "",
+      sessionId: engineInfo?.sessionId || null,
+    };
+    if (url.pathname === "/api/entities/history") {
+      if (!store.canonical) throw Error("Canonical history migration is not installed");
+      const observed = ctx.sessions.displayRunSnapshot();
+      if (url.searchParams.get("session") && url.searchParams.get("session") !== binding.sessionId)
+        throw Error("Session changed. Refresh history.");
+      if (url.searchParams.get("profile") && url.searchParams.get("profile") !== binding.profile)
+        throw Error("Profile changed. Refresh history.");
+      const bootstrap = bootstrapPresentation(
+        registeredNativeSource(store.canonical.history, binding),
+      );
+      const page = nativeHistoryPage(
+        store.canonical.history,
+        {
+          engine: binding.engine,
+          profile: binding.profile,
+          nativeId: binding.sessionId,
+          createdAt: "9999-12-31T00:00:00.000Z",
+        },
+        url.searchParams.get("cursor") || "",
+        true,
+      );
+      const source = describeNativeSource(store.canonical.history, binding),
+        warning = bootstrap?.warning;
+      json(res, 200, {
+        ...page,
+        source,
+        currentSession: ctx.sessions.currentSessionForSpec(spec, observed),
+        ...(bootstrap ? { nativeIndex: bootstrap.nativeIndex } : {}),
+        ...(warning ? { warning } : {}),
+      });
+      return true;
+    }
+    const observed = ctx.sessions.displayRunSnapshot();
+    json(res, 200, {
+      engine: binding.engine,
+      profile: binding.profile,
+      sessionId: binding.sessionId,
+      source: "saved",
+      activeRun: null,
+      messages: [],
+      currentSession: ctx.sessions.currentSessionForSpec(spec, observed),
+    });
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/models") {
+    const data = await body(req),
+      profile = ".codex-local-" + String(data.id);
+    if (
+      store
+        .conversations()
+        .some(
+          (c) =>
+            c.profile === profile &&
+            (lanes.isOwnedOrStarting(c.id) || lanes.isPumping(c.id)),
+        )
+    )
+      throw Error("Connection is in use by an open session; release it first");
+    // Existing definitions are immutable in this revision: Terminal may be using the same profile.
+    const connection = saveConnection(cfg, data);
+    notify("", false, true);
+    json(res, 201, connection);
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/models/probe") {
+    const data = await body(req),
+      connection = modelConnections(cfg).find((c) => c.id === data.id);
+    if (!connection) throw Error("Connection not found");
+    json(res, 200, await probeConnection(connection));
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/events") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+    });
+    res.write(
+      `data: ${JSON.stringify({
+        connected: true,
+        seq: state.notificationSeq,
+        managerEpoch,
+      })}\n\n`,
+    );
+    clients.add(res);
+    const cleanup = () => {
+      clearInterval(timer);
+      clients.delete(res);
+    };
+    const timer = setInterval(() => {
+      if (res.destroyed || res.writableEnded) {
+        cleanup();
+        return;
+      }
+      if (res.writableLength > 64 * 1024) return;
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        cleanup();
+      }
+    }, 20000);
+    timer.unref?.();
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/conversations") {
+    const isSummary = url.searchParams.get("view") === "summary";
+    const startFp = isSummary ? runtimeProjectionFingerprint(ctx) : "";
+    if (isSummary) {
+      const cached = getCachedConversationsSummary(state, startFp);
+      if (cached) {
+        json(res, 200, cached.value, cached.validator);
+        return true;
+      }
+    }
+    const startVersion = state.summaryListVersion;
+    const observed = ctx.sessions.displayRunSnapshot();
+    const conversations = store.conversations();
+    const directory = workspaceMail.directory();
+    const projectRoots = projectRootReadScope(cfg.projects);
+    const value = await cooperativeReadBatched(
+      conversations,
+      readProjection,
+      (original) => {
+        const current = store.get(original.id),
+          read = ctx.sessions.sessionReadSnapshot(current, undefined, projectRoots);
+        const snapshot = { conversations: read.conversations, directory, specs: read.specs };
+        const {
+          bootstrap: _b,
+          executionSettings: _es,
+          ownerAttentionReport: _oar,
+          executionBinding: _eb,
+          currentExecution: _ce,
+          ...c
+        } = current;
+        // Entity rows still describe the selected current lane, including when
+        // this list row is an older conversation. Recompose after each yield.
+        const spec = read.specs[0];
+        const currentSession = ctx.sessions.currentSessionForSpec(
+          spec || ctx.sessions.personalSessionSpec(current),
+          observed,
+          spec ? undefined : current,
+          read,
+        );
+        const activeAudit = ctx.sidecarAudit?.activeSummaryForConversation(current.id) ?? null;
+        return isSummary
+          ? {
+              id: c.id,
+              title: c.title,
+              project: c.project,
+              entity: c.entity,
+              ...(c.entityId ? { entityId: c.entityId } : {}),
+              engine: c.engine,
+              profile: c.profile,
+              model: c.model,
+              error: c.error?.slice(0, 500),
+              nativeId: c.nativeId,
+              autoContinue: c.autoContinue,
+              status: c.status,
+              updatedAt: c.updatedAt,
+              pinned: !!c.pinned,
+              currentSession,
+              activeAudit,
+              ...publicActivity(current, snapshot),
+            }
+          : { ...c, currentSession, activeAudit, ...publicActivity(current, snapshot) };
+      },
+      () => res.destroyed,
+    );
+    if (res.destroyed) return true;
+    if (isSummary) {
+      const validator = semanticEtag(
+        res,
+        value.map((row: any) => {
+          const {
+            currentSession: cs,
+            attention: rowAtt,
+            activity: rowAct,
+            ...restRow
+          } = row || {};
+          const {
+            observedAt: _csObsAt,
+            processObservedAt: _csProcAt,
+            observationOrder: _csOrd,
+            attention: csAtt,
+            ...stableCs
+          } = (cs || {}) as any;
+          const stableCsAtt = csAtt && typeof csAtt === "object" ? { ...csAtt, revision: undefined } : csAtt;
+          const stableRowAtt = rowAtt && typeof rowAtt === "object" ? { ...rowAtt, revision: undefined } : rowAtt;
+          const stableRowAct = rowAct && typeof rowAct === "object" ? { ...rowAct, revision: undefined } : rowAct;
+          return {
+            ...restRow,
+            currentSession: {
+              ...stableCs,
+              attention: stableCsAtt,
+              _semanticVersion: ctx.sessions.semanticVersionFor?.(cs) ?? 0,
+            },
+            attention: stableRowAtt,
+            activity: stableRowAct,
+          };
+        }),
+      );
+      if (state.summaryListVersion === startVersion && runtimeProjectionFingerprint(ctx) === startFp) {
+        state.summaryListCache = { version: startVersion, at: Date.now(), value };
+        setCachedConversationsSummary(state, {
+          fingerprint: startFp,
+          at: Date.now(),
+          value,
+          validator,
+        });
+      }
+      json(res, 200, value, validator);
+      return true;
+    }
+    json(res, 200, value);
+    return true;
+  }
+
+  return false;
+}

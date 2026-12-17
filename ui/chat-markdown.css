@@ -1,0 +1,16 @@
+.chat-quote {
+  margin: 6px 0;
+  border-inline-start: 3px solid #83bccc;
+  border-radius: 0 5px 5px 0;
+  padding: 5px 10px;
+  background: #0c182744;
+  color: #c9dce7;
+  overflow-wrap: anywhere;
+}
+.chat-quote > :first-child { margin-top: 0; }
+.chat-quote > :last-child { margin-bottom: 0; }
+.message.user .chat-quote, .archive-message.user .chat-quote {
+  border-inline-start-color: #a5cdff;
+  background: #102c5566;
+  color: #d6e5ff;
+}

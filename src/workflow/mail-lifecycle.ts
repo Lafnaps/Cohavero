@@ -1,0 +1,878 @@
+import {randomUUID, createHash} from 'node:crypto';
+import {CommandRejectedError, tryAttachmentOrBusyRejection} from '../command-errors.ts';
+import {isLaneEffectivelyStopped} from '../owner-stop-store.ts';
+import {hasVerifiedOwnerDecisionGate, validateWaitFor, waitReportBinding} from '../owner-attention.ts';
+import {bindParentWake} from '../manual-parent-wake.ts';
+import {childrenWakeMessageId} from '../continuation-wait.ts';
+import {validateReportText} from '../task-limits.ts';
+import {recordTaskProgress} from '../task-progress.ts';
+import {nextQueued} from '../delivery.ts';
+import type {Conversation, Message} from '../types.ts';
+import type {Work, WorkspaceMail} from '../workspace-mail.ts';
+import {EN_WORK_OWNER_RESUME_REASON, SYSTEM_SENDER_CONTINUATION} from '../system-facts.ts';
+import {
+  MAX_AUTO_CONTINUE_STEPS,
+  MAX_WORK_RESOLUTION_CHARS,
+  UUID_RE,
+  insertWorkRow,
+  isTerminalWork,
+  mailConflict,
+  runMailTransaction,
+} from './mail-store.ts';
+
+export function canCloseStaleRunningWork(
+  mail: WorkspaceMail,
+  w: Work,
+  isConversationRuntimeBusy?: (conversationId: string) => boolean,
+): boolean {
+  if (w.origin !== 'chat' || w.status !== 'running' || !w.conversationId) return false;
+  if (typeof isConversationRuntimeBusy !== 'function') return false;
+  try {
+    const c = mail.store.get(w.conversationId);
+    if (['running', 'reconciling', 'queued'].includes(c.status)) return false;
+    if (isConversationRuntimeBusy(c.id)) return false;
+    const hasActiveInput = mail.store
+      .pendingInputMetadata(c.id, false)
+      .some(
+        (m) =>
+          m.role !== 'assistant' &&
+          (m.completionPending === true ||
+            ['sending', 'accepted', 'steering', 'steered', 'steer_uncertain'].includes(m.status)),
+      );
+    if (hasActiveInput) return false;
+    if (mail.children(w.id).some((ch) => !['completed', 'cancelled'].includes(ch.status))) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function markWorkStarted(mail: WorkspaceMail, m: Message): void {
+  if (!m.workId) return;
+  const w = mail.get(m.workId);
+  if (w.messageId !== m.id || !['dispatched', 'running'].includes(w.status))
+    throw mailConflict('Work attempt is no longer current');
+  w.status = 'running';
+  mail.save(w);
+  mail.attempt(m.id, {status: 'running', startedAt: Date.now()});
+}
+
+export function recordWorkReport(mail: WorkspaceMail, conversationId: string, input: any) {
+  validateWaitFor(input);
+  validateReportText(input);
+  const w = mail.current(conversationId);
+  if (!w?.messageId || (input.id && input.id !== w.id)) throw mailConflict('No active work for this run');
+  if (
+    !['completed', 'continue', 'waiting_owner', 'waiting_children'].includes(input.status) ||
+    !String(input.summary || '').trim()
+  )
+    throw mailConflict('Status and non-empty summary are required', 400);
+  if (String(input.summary).length > 64000) throw mailConflict('Attach long results as a file', 400);
+  if (input.status === 'continue' && !String(input.nextStep || '').trim()) throw mailConflict('nextStep is required', 400);
+  const children = mail.children(w.id);
+  if (input.status === 'waiting_children' && !children.some((c) => !isTerminalWork(c)))
+    throw mailConflict(
+      'No unfinished child works to wait for. Review the results and report the next step or outcome in the current turn.',
+    );
+  if (
+    input.status === 'completed' &&
+    children.some((c) => !isTerminalWork(c) && !(c.status === 'queued' && !c.messageId && !c.autoDispatch))
+  )
+    throw mailConflict('Unfinished child works remain');
+  const attachments: string[] = input.attachments ?? [];
+  const rejectAttachments = () => {
+    const reason =
+      'Report rejected: attachments accepts only attachment IDs from publish_result, not file paths. Publish the file with publish_result and pass the returned id (max 32). Fix report_work in the current turn without redoing completed work.';
+    w.reportError = {messageId: w.messageId!, reason};
+    mail.save(w);
+    throw mailConflict(reason, 400);
+  };
+  if (!Array.isArray(attachments) || attachments.length > 32 || attachments.some((id) => typeof id !== 'string' || !id))
+    rejectAttachments();
+  for (const id of attachments) {
+    try {
+      mail.store.attachment(id);
+    } catch (error: any) {
+      if (error.status === 404) rejectAttachments();
+      throw error;
+    }
+  }
+  w.reportError = undefined;
+  w.report = {
+    ...waitReportBinding(mail.store.get(conversationId), mail.store.message(w.messageId)!, input),
+    status: input.status,
+    summary: String(input.summary),
+    nextStep: input.nextStep || '',
+    messageId: w.messageId,
+    attachments,
+  };
+  mail.save(w);
+  return {recorded: true, id: w.id, finalAfterTurn: true};
+}
+
+function completeWorkReply(mail: WorkspaceMail, w: Work): void {
+  if (w.kind !== 'task' || w.from === 'owner') return;
+  if (w.parent) {
+    const parent = mail.get(w.parent);
+    if (parent.conversationId) {
+      const messageId = 'work-result-' + w.id;
+      mail.store.enqueue(parent.conversationId, messageId, w.result || w.reason, w.resultAttachments || [], {
+        role: 'system',
+        sender: mail.label(w.to),
+      });
+      mail.store.patchMessage(messageId, {
+        role: 'system',
+        status: 'completed',
+        sender: mail.label(w.to),
+        recipient: mail.label(parent.to),
+        ...(UUID_RE.test(w.to) ? {senderEntityId: w.to} : {}),
+        ...(UUID_RE.test(parent.to) ? {recipientEntityId: parent.to} : {}),
+        purpose: 'workspace_result',
+        taskId: parent.origin === 'chat' ? parent.id : undefined,
+      });
+    }
+    return;
+  }
+  const id = randomUUID();
+  const now = Date.now();
+  insertWorkRow(mail, {
+    id,
+    key: 'reply:' + w.id,
+    fingerprint: w.id,
+    from: w.to,
+    to: w.from,
+    kind: 'reply',
+    text: `Work result ${w.id}:\n${w.result || w.reason}`,
+    attachments: w.resultAttachments || [],
+    parent: null,
+    replyTo: w.id,
+    root: w.root,
+    depth: w.depth,
+    status: 'queued',
+    reason: '',
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+export interface WorkTurnFailureMeta {
+  failureKind?: 'cyberPolicy';
+  hadExternalToolCalls?: boolean;
+}
+
+export function finishWorkTurn(
+  mail: WorkspaceMail,
+  m: Message,
+  status: string,
+  failureMeta?: WorkTurnFailureMeta,
+): void {
+  if (!m.workId) return;
+  runMailTransaction(mail.store, () => {
+    const w = mail.get(m.workId!);
+    if (w.messageId !== m.id || isTerminalWork(w)) return;
+    mail.attempt(m.id, {status, finishedAt: Date.now()});
+    const guardReason = recordTaskProgress(w, m.id + ':' + m.nativeTurnId, status, mail.limits(w));
+    if (status !== 'completed') {
+      w.status = 'uncertain';
+      if (failureMeta?.failureKind === 'cyberPolicy') {
+        w.failureKind = 'cyberPolicy';
+        w.hadExternalToolCalls =
+          typeof failureMeta.hadExternalToolCalls === 'boolean' ? failureMeta.hadExternalToolCalls : undefined;
+        w.reason =
+          guardReason ||
+          (w.hadExternalToolCalls === false
+            ? 'Interrupted by OpenAI safety filter (cyberPolicy) before external commands ran. Start a new session or temporarily switch models and retry the work.'
+            : 'Interrupted by OpenAI safety filter (cyberPolicy). Check the saved result; before retrying, start a new session or temporarily switch models.');
+      } else {
+        w.failureKind = undefined;
+        w.hadExternalToolCalls = undefined;
+        w.reason = guardReason || 'Turn interrupted: result verification required before continuing';
+      }
+      mail.save(w);
+      mail.unblockParents();
+      return;
+    }
+    w.failureKind = undefined;
+    w.hadExternalToolCalls = undefined;
+    const report = w.report?.messageId === m.id ? w.report : null;
+    if (!report) {
+      if (w.kind !== 'task') {
+        w.status = 'completed';
+        mail.save(w);
+        return;
+      }
+      w.status = 'uncertain';
+      w.reason =
+        w.reportError?.messageId === m.id
+          ? w.reportError.reason
+          : 'Turn finished without an accepted report_work; result requires verification and automatic replay is not allowed';
+      mail.save(w);
+      mail.unblockParents();
+      return;
+    }
+    w.reason = report.summary;
+    if (report.status === 'completed') {
+      if (
+        mail
+          .children(w.id)
+          .some((child) => !isTerminalWork(child) && !(child.status === 'queued' && !child.messageId && !child.autoDispatch))
+      ) {
+        w.status = 'waiting_children';
+        w.reason = 'Completion held until child works finish';
+        mail.save(w);
+        return;
+      }
+      w.status = 'completed';
+      w.result = report.summary;
+      w.resultAttachments = report.attachments;
+      mail.save(w);
+      completeWorkReply(mail, w);
+    } else if (report.status === 'continue') {
+      const workAttemptRow = mail.store.db
+        .prepare(
+          "SELECT count(*) AS n FROM workspace_attempts WHERE work_id=? AND coalesce(CASE WHEN json_valid(data) THEN json_extract(data,'$.status') END,'') != 'cancelled' AND coalesce(CASE WHEN json_valid(data) THEN json_extract(data,'$.ownerResumed') END,0) != 1",
+        )
+        .get(w.id) as {n: number} | undefined;
+      const autoStepsUsed = Math.max(0, Number(workAttemptRow?.n || 0) - 1);
+      const limitReason =
+        autoStepsUsed >= MAX_AUTO_CONTINUE_STEPS
+          ? `Automatic continuation limit reached (${autoStepsUsed}/${MAX_AUTO_CONTINUE_STEPS}); owner decision required`
+          : '';
+      if (guardReason || limitReason) {
+        w.status = 'waiting_owner';
+        w.reason = guardReason || limitReason;
+        if (limitReason && w.report) {
+          w.report = {...w.report, status: 'waiting_owner', waitFor: 'owner', summary: limitReason};
+        }
+      } else {
+        w.status = 'queued';
+      }
+      mail.save(w);
+    } else {
+      w.status = report.status;
+      mail.save(w);
+    }
+    mail.store.ownerAttention.commit(w, m, status);
+    mail.unblockParents();
+  });
+}
+
+function canContinueParentWork(mail: WorkspaceMail, p: Work): boolean {
+  if (p.origin === 'chat' && !mail.parentWake(p)) return false;
+  if (!p.conversationId || !p.messageId || mail.stopped || mail.registryError) return false;
+  const c = mail.store.get(p.conversationId);
+  const input = mail.store.message(p.messageId);
+  const lastStarted = mail.store.findLastMessageMetadata(
+    c.id,
+    (m) =>
+      m.role !== 'assistant' &&
+      m.purpose !== 'workspace_result' &&
+      !['queued', 'cancelled'].includes(m.status) &&
+      !(
+        m.role === 'user' &&
+        !m.sender &&
+        !m.workId &&
+        !m.purpose &&
+        m.deliveryMode === 'immediate' &&
+        m.status === 'steered_completed' &&
+        m.taskId === p.id &&
+        (input?.taskId === p.id || input?.workId === p.id) &&
+        !!input?.nativeTurnId &&
+        m.nativeTurnId === input.nativeTurnId
+      ),
+  );
+  if (
+    input?.conversationId !== c.id ||
+    input.status !== 'completed' ||
+    lastStarted?.id !== p.messageId ||
+    !['idle', 'completed', 'waiting_children', 'running'].includes(c.status) ||
+    (p.origin === 'chat' ? c.activeTaskId !== p.id : input.workId !== p.id) ||
+    (c.currentExecution && (c.currentExecution.phase !== 'finished' || c.currentExecution.inputId !== p.messageId)) ||
+    mail.projectMode(c.project) === 'paused' ||
+    mail.store.pendingInputMetadata(c.id).some((m) => ['sending', 'accepted'].includes(m.status)) ||
+    nextQueued(mail.store, c.id)
+  )
+    return false;
+  return true;
+}
+
+function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[]): void {
+  const wake = mail.parentWake(p);
+  if (!wake) return;
+  children = children.filter((child) => wake.events.some((e) => e.childId === child.id));
+  const blocked = children.filter(
+    (c) =>
+      ['uncertain', 'waiting_owner'].includes(c.status) ||
+      mail.execution(c).state === 'blocked' ||
+      wake.events.some((e) => e.childId === c.id && e.event === 'blocked'),
+  );
+  const notices = blocked
+    .map((c) => {
+      const execution = mail.execution(c);
+      return {
+        work: c,
+        key: createHash('sha256')
+          .update(
+            JSON.stringify([
+              c.id,
+              c.messageId,
+              c.status,
+              c.reason,
+              c.report?.status,
+              c.report?.waitFor,
+              execution.state,
+              execution.recipientStatus,
+              execution.profile,
+            ]),
+          )
+          .digest('hex'),
+      };
+    })
+    .filter((n) => p.blockedChildNotices?.[n.work.id] !== n.key);
+  if (!p.conversationId || !p.messageId || mail.stopped || mail.registryError) return;
+  mail.store.transaction(() => {
+    const c = mail.store.get(p.conversationId!);
+    const revisions = children
+      .filter((w) => w.status === 'completed')
+      .map((w) => ({
+        work: w,
+        key: createHash('sha256')
+          .update(JSON.stringify([w.id, w.messageId, w.result || w.reason, w.resultAttachments || []]))
+          .digest('hex'),
+      }))
+      .filter((n) => p.completedChildNotices?.[n.work.id] !== n.key);
+    if (!notices.length && !revisions.length) return;
+    const receipt = mail.store.db.prepare(
+      `SELECT 1 FROM message_journal j LEFT JOIN message_streaming_drafts d ON d.id=j.id WHERE j.id=? AND j.conversation_id=?
+      AND json_extract(coalesce(d.data_json,j.data),'$.purpose')='workspace_result' AND json_extract(coalesce(d.data_json,j.data),'$.status')='completed'
+      AND j.rowid > (SELECT rowid FROM message_journal WHERE id=?)`,
+    );
+    const completed = revisions.filter((n) => receipt.get('work-result-' + n.work.id, c.id, p.messageId!));
+    if (!notices.length && !completed.length) return;
+    if (!canContinueParentWork(mail, p)) return;
+    const reason = completed.length
+      ? 'New colleague results received. Review them and continue available work without repeating completed assignments.'
+      : 'Child work is blocked. Review the saved result and reason; do not repeat completed work or restart the child work automatically.';
+    if (p.origin === 'chat') {
+      const mid =
+        (completed.length ? 'child-update-' : 'child-blocked-') +
+        createHash('sha256')
+          .update(p.id + [...notices, ...completed].map((n) => n.key).join(':'))
+          .digest('hex')
+          .slice(0, 40);
+      mail.store.enqueue(
+        c.id,
+        mid,
+        reason +
+          '\n' +
+          [...notices, ...completed]
+            .map((n) => `${mail.label(n.work.to)} · ${n.work.id} · ${n.work.status}\n${n.work.result || mail.execution(n.work).reason || n.work.reason}`)
+            .join('\n\n'),
+        [],
+        {role: 'system', sender: SYSTEM_SENDER_CONTINUATION, taskId: p.id, deliveryMode: 'after_step'},
+      );
+      mail.store.patchMessage(mid, {
+        role: 'system',
+        sender: SYSTEM_SENDER_CONTINUATION,
+        taskId: p.id,
+        parentWake: bindParentWake(
+          {...wake, events: wake.events.filter((e) => [...notices, ...completed].some((n) => n.work.id === e.childId))},
+          mail.store.message(mid)!,
+        ),
+      });
+      mail.store.update(c.id, {status: 'queued'});
+    }
+    p.blockedChildNotices = {...p.blockedChildNotices, ...Object.fromEntries(notices.map((n) => [n.work.id, n.key]))};
+    if (completed.length)
+      p.completedChildNotices = {
+        ...p.completedChildNotices,
+        ...Object.fromEntries(completed.map((n) => [n.work.id, n.key])),
+      };
+    p.status = p.origin === 'chat' ? 'running' : 'queued';
+    p.reason = reason;
+    mail.save(p);
+  });
+}
+
+export function unblockWaitingParents(mail: WorkspaceMail): void {
+  for (const c of mail.store.conversations().filter((c) => c.nativeChildren && c.nativeChildren.taskId === c.activeTaskId)) {
+    const preP = mail.get(c.activeTaskId!);
+    const preWake = mail.parentWake(preP);
+    if (!preWake?.events.some((e) => e.source === 'codex')) continue;
+    mail.store.transaction(() => {
+      const p = mail.get(c.activeTaskId!);
+      const wake = mail.parentWake(p);
+      const events = wake?.events.filter((e) => e.source === 'codex');
+      if (!wake || !events?.length) return;
+      const mid =
+        'native-children-' + createHash('sha256').update(JSON.stringify([p.id, events])).digest('hex').slice(0, 40);
+      if (mail.store.message(mid)) return;
+      mail.store.enqueue(
+        c.id,
+        mid,
+        'Child workers of the current turn finished. Collect their results and continue only the active authorized task; do not repeat completed actions.',
+        [],
+        {role: 'system', sender: SYSTEM_SENDER_CONTINUATION, taskId: p.id, deliveryMode: 'after_step'},
+      );
+      mail.store.patchMessage(mid, {parentWake: bindParentWake({...wake, events}, mail.store.message(mid)!)});
+      mail.store.update(c.id, {status: 'queued'});
+      p.status = 'running';
+      p.reason = 'Internal worker results received';
+      mail.save(p);
+    });
+  }
+  for (const p of mail
+    .activeWorks()
+    .filter((w) => w.status === 'waiting_children' || (w.origin === 'chat' && w.status === 'running' && w.report?.status === 'continue'))) {
+    const children = mail.children(p.id);
+    if (p.origin !== 'chat') {
+      if (p.status === 'waiting_children' && p.autoDispatch && children.length && children.every(isTerminalWork)) {
+        if (!canContinueParentWork(mail, p)) continue;
+        p.status = 'queued';
+        p.reason = 'Child work results received';
+        mail.save(p);
+      }
+      continue;
+    }
+    const wake = mail.parentWake(p);
+    if (!wake) continue;
+    if (children.length && children.every(isTerminalWork)) {
+      if (!canContinueParentWork(mail, p)) continue;
+      if (p.conversationId) {
+        const c = mail.store.get(p.conversationId);
+        if (c.activeTaskId !== p.id || ['paused_by_owner', 'waiting_owner'].includes(c.status)) continue;
+        const pending =
+          mail.store
+            .pendingInputMetadata(c.id, false)
+            .some((m) => m.role !== 'assistant' && ['sending', 'accepted'].includes(m.status)) ||
+          !!nextQueued(mail.store, c.id);
+        if (!pending) {
+          const colleagueEvents = wake.events.filter((e) => !e.source);
+          const newlyCompleted = children.filter((ch) => colleagueEvents.some((e) => e.childId === ch.id));
+          if (!newlyCompleted.length) continue;
+          mail.store.transaction(() => {
+            const mid = childrenWakeMessageId(p.id, newlyCompleted);
+            mail.store.enqueue(
+              c.id,
+              mid,
+              'Continue the current task with colleague results. Review completed work and do not repeat actions.\n' +
+                newlyCompleted.map((ch) => mail.label(ch.to) + ': ' + (ch.result || ch.reason)).join('\n\n'),
+              [],
+              {role: 'system', sender: SYSTEM_SENDER_CONTINUATION, taskId: p.id, deliveryMode: 'after_step'},
+            );
+            mail.store.patchMessage(mid, {
+              role: 'system',
+              sender: SYSTEM_SENDER_CONTINUATION,
+              taskId: p.id,
+              parentWake: bindParentWake(
+                {...wake, events: colleagueEvents.filter((e) => newlyCompleted.some((ch) => ch.id === e.childId))},
+                mail.store.message(mid)!,
+              ),
+            });
+            mail.store.update(c.id, {status: 'queued'});
+            const noticeEntries = newlyCompleted
+              .filter((ch) => ch.status === 'completed')
+              .map((ch) => [
+                ch.id,
+                createHash('sha256')
+                  .update(JSON.stringify([ch.id, ch.messageId, ch.result || ch.reason, ch.resultAttachments || []]))
+                  .digest('hex'),
+              ]);
+            if (noticeEntries.length) {
+              p.completedChildNotices = {
+                ...p.completedChildNotices,
+                ...Object.fromEntries(noticeEntries),
+              };
+            }
+            p.status = 'running';
+            p.reason = 'Colleague results received';
+            mail.save(p);
+          });
+        } else {
+          p.status = 'running';
+          p.reason = 'Colleague results received';
+          mail.save(p);
+        }
+      }
+    } else {
+      notifyBlockedChildrenWork(mail, p, children);
+    }
+  }
+}
+
+export function assertIncomingWorkCas(
+  w: Work,
+  expectedConversationId: string,
+  expected?: {expectedUpdatedAt?: number; expectedStatus?: 'waiting_owner' | 'uncertain'},
+): void {
+  if (
+    w.origin === 'chat' ||
+    w.conversationId !== expectedConversationId ||
+    !['waiting_owner', 'uncertain'].includes(w.status) ||
+    (expected?.expectedStatus !== undefined && w.status !== expected.expectedStatus)
+  ) {
+    throw new CommandRejectedError(
+      'INCOMING_WORK_CHANGED',
+      'Incoming work has already changed status. Refresh state and send the message again.',
+      409,
+    );
+  }
+  if (expected?.expectedUpdatedAt !== undefined && w.updatedAt !== expected.expectedUpdatedAt) {
+    throw new CommandRejectedError(
+      'INCOMING_WORK_CHANGED',
+      'Incoming work changed after check. Refresh state before sending.',
+      409,
+    );
+  }
+}
+
+export function cancelWorkInTransaction(
+  mail: WorkspaceMail,
+  id: string,
+  reason?: string,
+  assertConversationInactive?: (conversationId: string) => void,
+): Work {
+  const w = mail.get(id);
+  if (w.status === 'cancelled') return w;
+  if (w.status === 'running') {
+    if (w.origin !== 'chat' || !w.conversationId || !assertConversationInactive)
+      throw mailConflict('Cancellation is only available before the next work turn is dispatched');
+    assertConversationInactive(w.conversationId);
+    const c = mail.store.get(w.conversationId);
+    if (
+      ['running', 'reconciling', 'queued'].includes(c.status) ||
+      mail.store.pendingInputMetadata(c.id).length > 0 ||
+      mail.children(w.id).some((ch) => !['completed', 'cancelled'].includes(ch.status))
+    )
+      throw mailConflict(
+        'Task is still running or has unfinished child works; stop the active turn or close child works first',
+      );
+    w.status = 'cancelled';
+    w.reason = reason?.trim() || 'Inactive task closed by owner; previous results preserved';
+    mail.save(w);
+    if (c.activeTaskId === w.id) {
+      mail.store.update(c.id, {activeTaskId: undefined});
+    }
+    return w;
+  }
+  const stopped = ['uncertain', 'waiting_owner', 'waiting_children'].includes(w.status);
+  if (w.status !== 'queued' && w.status !== 'dispatched' && !stopped)
+    throw mailConflict('Cancellation is only available before the next work turn is dispatched');
+  if (stopped && w.conversationId) {
+    assertConversationInactive?.(w.conversationId);
+    const c = mail.store.get(w.conversationId);
+    if (c.status === 'reconciling') {
+      throw new CommandRejectedError(
+        'NEEDS_RECOVERY',
+        'Reconcile history after the disconnect first; cancelling work is unavailable.',
+        409,
+      );
+    }
+    if (
+      !['idle', 'completed', 'waiting_owner', 'waiting_children', 'paused_by_owner'].includes(c.status) ||
+      mail.store.pendingInputMetadata(c.id).length > 0
+    )
+      throw new CommandRejectedError('BUSY', 'Previous turn is still active; stop the worker in chat first', 409);
+  }
+  if (w.messageId) {
+    const m = mail.store.message(w.messageId);
+    if (m && m.status !== 'queued' && (w.status === 'dispatched' || ['sending', 'accepted'].includes(m.status)))
+      throw mailConflict('Delivery has already started; stop the worker first');
+    if (m?.status === 'queued') {
+      mail.store.patchMessage(m.id, {status: 'cancelled'});
+      mail.attempt(m.id, {status: 'cancelled', finishedAt: Date.now()});
+    }
+    if (m) {
+      const c = mail.store.get(m.conversationId);
+      if (
+        ['queued', 'waiting_quota', 'retry_wait'].includes(c.status) &&
+        !mail.store.hasActiveOrQueuedMessage(c.id)
+      )
+        mail.store.update(c.id, {status: 'idle', error: null, retryAt: null});
+    }
+  }
+  w.status = 'cancelled';
+  w.reason = reason?.trim() || 'Further execution cancelled by owner; previous results preserved';
+  mail.save(w);
+  return w;
+}
+
+export function cancelWorkTree(
+  mail: WorkspaceMail,
+  id: string,
+  options?: {cancelQueuedChildren?: boolean; reason?: string},
+): {work: Work; cancelledChildren: string[]} {
+  return runMailTransaction(mail.store, () => {
+    const work = cancelWorkInTransaction(mail, id, options?.reason);
+    const cancelledChildren: string[] = [];
+    if (options?.cancelQueuedChildren === true) {
+      const stack = [...mail.children(work.id)];
+      const visited = new Set<string>();
+      while (stack.length) {
+        const ch = stack.pop()!;
+        if (visited.has(ch.id)) continue;
+        visited.add(ch.id);
+        for (const grand of mail.children(ch.id)) stack.push(grand);
+        if (ch.status === 'queued' && !ch.messageId) {
+          cancelWorkInTransaction(mail, ch.id, options.reason || 'Cancelled along with parent work');
+          cancelledChildren.push(ch.id);
+        }
+      }
+    }
+    mail.unblockParents();
+    return {work, cancelledChildren};
+  });
+}
+
+export function cancelUncertainWorkInTransaction(mail: WorkspaceMail, id: string, expectedConversationId: string): Work {
+  const w = mail.get(id);
+  if (w.origin === 'chat' || w.conversationId !== expectedConversationId || w.status !== 'uncertain') {
+    throw mailConflict('Work changed and is no longer in uncertain status');
+  }
+  const c = mail.store.get(expectedConversationId);
+  if (
+    ['running', 'reconciling'].includes(c.status) ||
+    mail.store.pendingInputMetadata(c.id).length > 0
+  ) {
+    throw mailConflict('Previous turn is still active; cannot clear work');
+  }
+  if (w.messageId) {
+    const m = mail.store.message(w.messageId);
+    if (m && ['sending', 'accepted', 'steering', 'steered', 'steer_uncertain'].includes(m.status)) {
+      throw mailConflict('Linked input has not finished yet; cannot clear work');
+    }
+    if (m?.status === 'queued') {
+      mail.store.patchMessage(m.id, {status: 'cancelled'});
+      mail.attempt(m.id, {status: 'cancelled', finishedAt: Date.now()});
+    }
+  }
+  w.status = 'cancelled';
+  w.reason = 'Verification confirmed by owner; further execution cancelled without replay';
+  mail.save(w);
+  return w;
+}
+
+export function cancelWorkForOwnerOverride(
+  mail: WorkspaceMail,
+  id: string,
+  expectedConversationId: string,
+  options?: {
+    expectedUpdatedAt?: number;
+    expectedStatus?: 'waiting_owner' | 'uncertain';
+    reason?: string;
+    requireSingleBlocker?: boolean;
+    assertConversationInactive?: (conversationId: string) => void;
+  },
+): {work: Work; parentConversationId: string | null} {
+  return runMailTransaction(mail.store, () => {
+    let w: Work;
+    try {
+      w = mail.get(id);
+    } catch {
+      throw new CommandRejectedError('INCOMING_WORK_CHANGED', 'Incoming work not found or already closed', 409);
+    }
+    assertIncomingWorkCas(w, expectedConversationId, options);
+    options?.assertConversationInactive?.(expectedConversationId);
+    const cancelled = cancelWorkInTransaction(
+      mail,
+      id,
+      options?.reason || 'Cancelled by owner: lane switched to a new chat task',
+      options?.assertConversationInactive,
+    );
+    const chat = mail.store.get(expectedConversationId);
+    if (chat.ownerAttentionReport?.taskId === cancelled.id) {
+      mail.store.update(expectedConversationId, {ownerAttentionReport: undefined});
+    }
+    let parentConversationId: string | null = null;
+    if (cancelled.parent) {
+      try {
+        parentConversationId = mail.get(cancelled.parent).conversationId || null;
+      } catch {
+        parentConversationId = null;
+      }
+    }
+    mail.unblockParents();
+    if (options?.requireSingleBlocker !== false) {
+      const remaining = mail
+        .blockingIncomingWorks(expectedConversationId)
+        .filter(
+          (other) =>
+            other.origin !== 'chat' &&
+            other.conversationId === expectedConversationId &&
+            ['waiting_owner', 'uncertain'].includes(other.status),
+        );
+      if (remaining.length > 0) {
+        throw new CommandRejectedError(
+          'INCOMING_WORK_UNCONFIRMED',
+          'Another waiting or unconfirmed work remains on this lane; check the Tasks panel.',
+          409,
+        );
+      }
+    }
+    return {work: cancelled, parentConversationId};
+  });
+}
+
+export function resumeWorkForOwner(
+  mail: WorkspaceMail,
+  id: string,
+  resolution: string,
+  expected?: {
+    updatedAt: number;
+    key: string;
+    root: string;
+    reason?: string;
+    reportStatus: string;
+    reportMessageId: string;
+    nextStep: string;
+  },
+  options?: {
+    attachments?: string[];
+    rearmParent?: boolean;
+    canRearmParent?: (parentChat: Conversation) => boolean;
+    onParentRearmed?: (conversationId: string) => void;
+  },
+): Work {
+  return runMailTransaction(mail.store, () => {
+    const w = mail.get(id);
+    const cleanAttachments = Array.isArray(options?.attachments)
+      ? [...new Set(options.attachments.filter((aid): aid is string => typeof aid === 'string' && aid.length > 0))]
+      : [];
+    for (const aid of cleanAttachments) {
+      try {
+        mail.store.attachment(aid);
+      } catch (err) {
+        const rejected = tryAttachmentOrBusyRejection(err, aid);
+        if (rejected) throw rejected;
+        throw err;
+      }
+    }
+    if (
+      expected &&
+      (expected.updatedAt !== w.updatedAt ||
+        expected.key !== w.key ||
+        expected.root !== w.root ||
+        (expected.reason !== undefined && expected.reason !== w.reason) ||
+        expected.reportStatus !== (w.report?.status || '') ||
+        expected.reportMessageId !== (w.report?.messageId || '') ||
+        expected.nextStep !== (w.report?.nextStep || ''))
+    )
+      throw new CommandRejectedError(
+        'INCOMING_WORK_CHANGED',
+        'Work changed after check; resume aborted',
+        409,
+      );
+    const trimmedResolution = String(resolution || '').trim();
+    if (trimmedResolution.length > MAX_WORK_RESOLUTION_CHARS) {
+      throw new CommandRejectedError(
+        'RESOLUTION_TOO_LONG',
+        `Work resolution is too long (max ${MAX_WORK_RESOLUTION_CHARS} characters). Shorten the text or attach it as a file.`,
+        400,
+      );
+    }
+    const effectiveResolution =
+      trimmedResolution || (cleanAttachments.length > 0 ? 'Owner files attached.' : '');
+    if (!['waiting_owner', 'uncertain'].includes(w.status) || !effectiveResolution)
+      throw new CommandRejectedError('INVALID_INPUT', 'Owner decision required after work verification', 400);
+
+    let rearmCandidate: {parent: Work; parentConversationId: string} | null = null;
+    if (options?.rearmParent === true && w.origin !== 'chat' && w.parent) {
+      try {
+        const parent = mail.get(w.parent);
+        if (
+          parent.status === 'waiting_owner' &&
+          parent.report?.waitFor === 'owner' &&
+          parent.conversationId &&
+          parent.messageId
+        ) {
+          const parentChat = mail.store.get(parent.conversationId);
+          const activeInputRow = mail.store.db
+            .prepare(
+              `SELECT id, data
+               FROM message_journal
+               WHERE conversation_id=?
+                 AND json_extract(data,'$.role') IN ('user','system')
+                 AND coalesce(json_extract(data,'$.purpose'),'')<>'workspace_result'
+                 AND json_extract(data,'$.status') IN ('sending','accepted','completed','interrupted','failed')
+               ORDER BY CASE WHEN json_extract(data,'$.status') IN ('sending','accepted') THEN 0 ELSE 1 END, rowid DESC
+               LIMIT 1`,
+            )
+            .get(parent.conversationId) as {id: string; data: string} | undefined;
+          const currentInput = activeInputRow ? (JSON.parse(activeInputRow.data) as Message) : undefined;
+          const chatMatches =
+            parentChat.status === 'waiting_owner' ||
+            (parentChat.status === 'completed' && parentChat.ownerAttentionReport?.taskId === parent.id);
+          if (
+            chatMatches &&
+            !isLaneEffectivelyStopped(mail.store.db, parentChat) &&
+            hasVerifiedOwnerDecisionGate(parent, parentChat, currentInput) &&
+            (!options.canRearmParent || options.canRearmParent(parentChat))
+          ) {
+            rearmCandidate = {parent, parentConversationId: parent.conversationId};
+          }
+        }
+      } catch {
+        // Missing/retired parent never blocks resuming the child work itself.
+      }
+    }
+
+    w.text += '\nOwner resume decision: ' + effectiveResolution;
+    if (cleanAttachments.length > 0) {
+      w.attachments = [...new Set([...w.attachments, ...cleanAttachments])];
+    }
+    w.status = 'queued';
+    w.reason = EN_WORK_OWNER_RESUME_REASON;
+    w.failureKind = undefined;
+    w.hadExternalToolCalls = undefined;
+    w.progressGuard = undefined;
+    w.report = undefined;
+    if (w.conversationId) {
+      const c = mail.store.get(w.conversationId);
+      if (c.ownerAttentionReport?.taskId === w.id) {
+        mail.store.update(w.conversationId, {ownerAttentionReport: undefined});
+      }
+    }
+    if (w.origin === 'chat' && w.conversationId) {
+      const mid = 'owner-resolution-' + randomUUID();
+      mail.store.enqueue(
+        w.conversationId,
+        mid,
+        'Continue task with owner decision: ' + effectiveResolution,
+        cleanAttachments,
+      );
+      mail.store.patchMessage(mid, {taskId: w.id});
+      w.status = 'running';
+    }
+    mail.save(w);
+
+    if (rearmCandidate) {
+      const {parent, parentConversationId} = rearmCandidate;
+      parent.status = 'waiting_children';
+      parent.reason = 'Owner responded to child work; waiting for worker completion';
+      parent.report = undefined;
+      mail.save(parent);
+      mail.store.update(parentConversationId, {
+        status: 'waiting_children',
+        error: null,
+        ownerAttentionReport: undefined,
+      });
+      options?.onParentRearmed?.(parentConversationId);
+    }
+    return w;
+  });
+}
+
+export function recoverWorksOnStartup(mail: WorkspaceMail): void {
+  for (const w of mail.activeWorks()) {
+    if (w.origin === 'chat') continue;
+    if (!['dispatched', 'running'].includes(w.status) || !w.messageId) continue;
+    const m = mail.store.message(w.messageId);
+    if (m?.status === 'queued') continue;
+    if (m?.status === 'completed') mail.finished(m, 'completed');
+    else {
+      w.status = 'uncertain';
+      w.reason = 'Manager restarted; reconciling started attempt';
+      mail.save(w);
+    }
+  }
+}

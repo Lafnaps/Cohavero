@@ -1,0 +1,514 @@
+/* Project Folders: unified with glass/dark visual tokens */
+
+.sidebar-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 6px 5px;
+}
+
+.sidebar-section-header .eyebrow {
+  margin: 0;
+}
+
+.sidebar-folders-trigger {
+  padding: 2px 8px;
+  min-height: 22px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  border-radius: 7px;
+  border: 1px solid var(--cohavero-border-subtle, #8ab6e026);
+  background: var(--control-paint);
+  cursor: pointer;
+}
+
+.sidebar-folders-trigger:hover {
+  color: var(--ink);
+  border-color: var(--cohavero-border-strong, #90b8e94d);
+  background: var(--control-hover-paint);
+}
+
+.project-tree details.project-folder-group {
+  margin: 2px 0 4px;
+}
+
+.project-tree details.project-folder-group > summary.project-folder-summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 3px 6px 3px 8px;
+  border-radius: 9px;
+  border: 1px solid #8ab6e01a;
+  background: linear-gradient(145deg, #16283d99, #0e1c2c80);
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.project-tree details.project-folder-group > summary.project-folder-summary .project-disclosure,
+.project-tree details.project-folder-group > summary.project-folder-summary .project-status-button {
+  grid-column: auto;
+  grid-row: auto;
+  flex: 0 0 auto;
+}
+
+.project-tree details.project-folder-group > summary.project-folder-summary .project-disclosure {
+  width: 20px;
+}
+
+.project-tree details.project-folder-group > summary.project-folder-summary button {
+  flex: 0 0 auto;
+}
+
+.project-tree details.project-folder-group > summary.project-folder-summary::-webkit-details-marker {
+  display: none;
+}
+
+.project-tree details.project-folder-group > summary.project-folder-summary:hover {
+  background: linear-gradient(145deg, #1d334db8, #12243899);
+  border-color: #90b8e936;
+}
+
+.project-tree details.project-folder-group.folder-working > summary.project-folder-summary {
+  border-inline-start: 2px solid #6ec1ff70;
+}
+
+.project-tree details.project-folder-group.folder-attention > summary.project-folder-summary {
+  border-inline-start: 2px solid #e9c89a70;
+}
+
+.project-folder-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+.project-folder-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.project-folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.project-folder-count {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--muted);
+  padding: 0 5px;
+  border-radius: 99px;
+  background: #8ab6e01a;
+  line-height: 16px;
+}
+
+.project-folder-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.project-folder-rename-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.72;
+}
+
+.project-folder-group > summary.project-folder-summary:hover .project-folder-rename-btn,
+.project-folder-rename-btn:focus-visible {
+  opacity: 1;
+  color: var(--ink);
+  border-color: #8ab6e030;
+  background: #8ab6e018;
+}
+
+.project-folder-group[open] > summary.project-folder-summary .project-disclosure svg {
+  transform: rotate(90deg);
+}
+
+.project-folder-children {
+  margin-inline-start: 10px;
+  padding-inline-start: 7px;
+  border-inline-start: 1px solid #8ab6e020;
+  margin-top: 2px;
+}
+
+.project-folder-empty {
+  margin: 4px 6px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.project-folder-unassigned-label {
+  margin: 8px 6px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #829bb5;
+}
+:root:lang(ar) .project-folder-unassigned-label {
+  letter-spacing: 0;
+}
+
+/* Inline rename editor inside tree summary */
+.folder-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.folder-inline-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.folder-inline-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 7px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+.folder-inline-btn {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.folder-editor-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  background: #142b43cc;
+  border: 1px solid #8ab6e030;
+  color: var(--ink);
+}
+
+.folder-editor-notice.notice-warning {
+  background: var(--warning-wash, #383029);
+  border-color: #e9c89a55;
+  color: var(--warning, #e9c89a);
+}
+
+.folder-editor-notice.notice-danger {
+  background: var(--danger-wash, #42282f);
+  border-color: #f3aab955;
+  color: var(--danger, #f3aab9);
+}
+
+.folder-editor-notice.notice-success {
+  background: var(--success-wash, #263932);
+  border-color: #a1d5bf55;
+  color: var(--success, #a1d5bf);
+}
+
+/* Project overview compact folder selector */
+.overview-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.project-folder-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.project-folder-select {
+  min-height: 32px;
+  max-width: 210px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  border-radius: 9px;
+}
+
+/* Project Folders Management Modal */
+.project-folders-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(2, 7, 15, 0.72);
+  backdrop-filter: blur(6px);
+}
+
+.project-folders-modal {
+  width: min(680px, calc(100vw - 24px));
+  max-height: min(84vh, 760px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--cohavero-border-strong, #90b8e94d);
+  background: var(--dialog-paint);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
+  color: var(--ink);
+  overflow: hidden;
+}
+
+.project-folders-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--cohavero-border-subtle, #8ab6e026);
+}
+
+.project-folders-header h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.project-folders-header small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.project-folders-close {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 1;
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+.project-folders-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.project-folders-create-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.project-folders-create-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 36px;
+  padding: 6px 11px;
+  font-size: 13px;
+}
+
+.project-folders-create-form button {
+  flex: 0 0 auto;
+  height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.project-folders-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.project-folder-card {
+  border-radius: 12px;
+  border: 1px solid var(--cohavero-border-subtle, #8ab6e026);
+  background: var(--card-paint);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.project-folder-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.project-folder-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.project-folder-card-title strong {
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-folder-card-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.project-folder-card-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.project-folder-card-controls button {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.project-folder-card-controls button.danger {
+  color: var(--danger, #f3aab9);
+  border-color: #f3aab944;
+  background: #42282f66;
+}
+
+.project-folder-card-controls button.danger:hover:not(:disabled) {
+  background: #42282faa;
+  border-color: #f3aab980;
+}
+
+.project-folder-members-panel {
+  border-top: 1px solid #8ab6e01c;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.project-folder-members-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 6px;
+}
+
+.project-folder-member-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid #8ab6e01a;
+  background: #0c172688;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.project-folder-member-row:hover {
+  border-color: #90b8e93d;
+}
+
+.project-folder-member-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-folder-member-tag {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--muted);
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-deleted-editor {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #f3aab955;
+  background: var(--danger-wash, #42282f);
+}
+
+.project-folder-delete-confirm {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid #f3aab955;
+  background: var(--danger-wash, #42282f);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.project-folder-delete-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 600px) {
+  .project-folders-modal {
+    width: calc(100vw - 16px);
+    max-height: 90vh;
+  }
+  .project-folders-create-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .project-folder-members-grid {
+    grid-template-columns: 1fr;
+  }
+}

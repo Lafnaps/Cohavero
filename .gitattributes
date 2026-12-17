@@ -1,0 +1,2 @@
+# Preserve the exact installed source bytes across Windows clones and archives.
+* -text

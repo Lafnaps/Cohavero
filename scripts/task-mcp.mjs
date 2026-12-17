@@ -1,0 +1,264 @@
+import readline from "node:readline";
+const [port, conversationId] = process.argv.slice(2);
+const taskProxyToken = process.env.AW_TASK_PROXY_TOKEN;
+const proxyMode = process.env.AW_TASK_PROXY_MODE;
+if (proxyMode !== undefined && proxyMode !== "") {
+  process.stderr.write(`Retired or unsupported AW_TASK_PROXY_MODE: ${proxyMode}\n`);
+  process.exit(1);
+}
+const planItemSchema = {
+  type: "object",
+  properties: {
+    step: { type: "string" },
+    status: { type: "string", enum: ["pending", "in_progress", "completed"] },
+  },
+  required: ["step", "status"],
+  additionalProperties: false,
+};
+const checkItemSchema = {
+  type: "object",
+  properties: {
+    text: { type: "string" },
+    status: { type: "string", enum: ["passed", "failed", "not_run"] },
+  },
+  required: ["text", "status"],
+  additionalProperties: false,
+};
+const tools = [
+  {
+    name: "update_task",
+    description:
+      "Update the current owner task card: title, goal, plan and checks. For an incoming colleague task use report_work.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        goal: { type: "string" },
+        plan: { type: "array", items: planItemSchema },
+        checks: { type: "array", items: checkItemSchema },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_entities",
+    description: "List permanent project/entity addresses for work messages.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "send_work",
+    description:
+      "Durably send a task or informational note to another project entity. Reuse the same key on retry. A task needs a result; a note does not wake a sleeping recipient.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "project/entity address or permanent ID" },
+        key: { type: "string", description: "Stable intent key, 8-128 chars; reuse on retry" },
+        text: { type: "string" },
+        kind: { type: "string", enum: ["task", "note"] },
+        attachments: {
+          type: "array",
+          maxItems: 32,
+          description: "Attachment IDs returned by publish_result (never local file paths).",
+          items: { type: "string", minLength: 1 },
+        },
+      },
+      required: ["to", "key", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cancel_work",
+    description:
+      "Cancel an obsolete queued, waiting_children, or waiting_owner delegated work within the current active owner task tree (never cancels running, dispatched, or uncertain turns).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1 },
+        cancelQueuedChildren: { type: "boolean" },
+        reason: { type: "string", maxLength: 500 },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_work",
+    description:
+      "Read the current task, child results and userTasks for the current chat. Do not poll repeatedly.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "report_work",
+    description:
+      "Report the current incoming colleague work task, then end the turn. completed requires full result and no unfinished children; continue gives nextStep; waiting_children waits for colleagues; waiting_owner waits for owner/external input.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        status: { type: "string", enum: ["completed", "continue", "waiting_owner", "waiting_children"] },
+        waitFor: { type: "string", enum: ["owner", "external"] },
+        summary: { type: "string", maxLength: 64000 },
+        nextStep: { type: "string", maxLength: 4000 },
+        attachments: {
+          type: "array",
+          maxItems: 32,
+          description: "Attachment IDs returned by publish_result.",
+          items: { type: "string", minLength: 1 },
+        },
+      },
+      required: ["status", "summary"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "report_task",
+    description:
+      "Report progress or completion on the current owner task. completed closes the task; continue requests the next authorized step (immediately, or delayed via resumeAfterSeconds 30..3600); waiting_children waits for delegated work; waiting_owner pauses for owner/external input.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["completed", "waiting_owner", "waiting_children", "continue"] },
+        waitFor: { type: "string", enum: ["owner", "external"] },
+        summary: { type: "string", maxLength: 4000 },
+        nextStep: { type: "string", maxLength: 4000 },
+        resumeAfterSeconds: {
+          type: "integer",
+          description: "Optional delay in seconds before the next continue check: 0 (immediate) or 30..3600. Allowed only when status='continue'.",
+        },
+        progressCursor: {
+          type: "string",
+          maxLength: 160,
+          description: "Optional short progress cursor (e.g. 'checked 3/10 files' or receipt ID) when making multi-step progress within the same plan step.",
+        },
+        publishPath: { type: "string", description: "Optional local file path to publish atomically before reporting." },
+        plan: { type: "array", items: planItemSchema },
+        checks: { type: "array", items: checkItemSchema },
+      },
+      required: ["status", "summary"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "allocate_work_dir",
+    description:
+      "Allocate (or reuse for the same active task/work) a canonical host-validated Work directory with workspace-meta.json and return current Work/Scratch/Archives/Vault paths. Use on demand instead of inventing arbitrary directories.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: { type: "string", minLength: 1, maxLength: 120, description: "Short topic slug for the Work directory (e.g. 'G164-Storage-Pilot')." },
+        retention: { type: "string", enum: ["keep", "30d", "ephemeral"], description: "Review policy in Work (default '30d'; Work is preserved by default and never auto-deleted silently)." },
+        summary: { type: "string", maxLength: 300, description: "Brief purpose of this Work folder." },
+        reproducibilityBasis: { type: "string", maxLength: 160, description: "Why files are reproducible or why they must be kept." },
+        laneSubdir: { type: "boolean", description: "Allocate a lane-specific subdirectory inside the shared task Work folder." },
+      },
+      required: ["topic"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "publish_result",
+    description:
+      "Attach an existing local result file to this chat so the owner can download it (an attachment card is posted in chat automatically; if referencing it in Markdown text, use the exact returned url /api/files/<id> with no leading spaces, arrows, angle brackets, or zero-width characters). Pass the returned id to report_work/send_work attachments.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" } },
+      required: ["path"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "start_audit",
+    description:
+      "Launch an asynchronous read-only cross-model sidecar audit in this project workdir (supports Codex, Gemini, Claude; server automatically attaches owner request and git diff; default cap 2 rounds per owner request). Immediately returns auditId; end the current turn with report_task(status='waiting_children') and the manager will automatically wake this lane with the structured verdict.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: "Optional stable idempotency key (3-128 chars, e.g. 'audit-round-1')." },
+        engine: { type: "string", enum: ["auto", "codex", "gemini", "claude"], description: "Optional target engine; omit or 'auto' for automatic cross-engine selection." },
+        profile: { type: "string", description: "Optional profile ID (e.g. '.codex', '.gemini')." },
+        model: { type: "string", description: "Optional model ID or human name/alias (e.g. 'GPT-6.2-Astra', 'Gemini 4 Neon', 'Claude Opus 5.5', 'codex', 'opus', 'auto')." },
+        effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Optional reasoning effort." },
+        goal: { type: "string", description: "Short clear description of what the auditor must verify." },
+        scope: { type: "string", description: "Optional summary of changes made and checks run." },
+        criteria: { type: "array", items: { type: "string" }, maxItems: 20, description: "Optional acceptance criteria list." },
+        focusFiles: { type: "array", items: { type: "string" }, maxItems: 40, description: "Optional list of key files to prioritize." },
+        maxRounds: { type: "integer", minimum: 1, maximum: 5, description: "Optional lower cap on audit rounds for this task (default 2)." },
+        workdir: { type: "string", description: "Optional absolute path to the code repository directory when it differs from this lane's working directory (e.g. Vault-rooted lanes)." },
+        timeoutSeconds: { type: "integer", minimum: 60, maximum: 1200, description: "Optional timeout in seconds (60..1200; default 600s, or 900s for xhigh/max effort)." },
+      },
+      required: ["goal"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_audit",
+    description:
+      "Read status and structured verdict of a sidecar audit in this chat (omit id to list recent audits). Do not poll in a loop; use waiting_children instead.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" } },
+      additionalProperties: false,
+    },
+  },
+];
+function reply(id, result, error) {
+  process.stdout.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      ...(error ? { error: { code: -32603, message: String(error) } } : { result }),
+    }) + "\n",
+  );
+}
+async function handleMessage(v) {
+  try {
+    if (v.method === "initialize")
+      reply(v.id, {
+        protocolVersion: v.params.protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: "agent-workspace", version: "1.0.0" },
+      });
+    else if (v.method === "tools/list") reply(v.id, { tools });
+    else if (v.method === "ping") reply(v.id, {});
+    else if (v.method === "tools/call") {
+      if (!tools.some((tool) => tool.name === v.params?.name)) throw new Error("Unknown tool");
+      const r = await fetch(
+        `http://127.0.0.1:${Number(port)}/internal/conversations/${conversationId}/${v.params.name}`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(taskProxyToken ? { "x-aw-task-token": taskProxyToken } : {}),
+          },
+          body: JSON.stringify(v.params.arguments || {}),
+        },
+      );
+      const result = await r.json();
+      reply(v.id, {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        ...(!r.ok ? { isError: true } : {}),
+      });
+    } else reply(v.id, null, "Unsupported method");
+  } catch (e) {
+    reply(v.id, null, e.message);
+  }
+}
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  let v;
+  try {
+    v = JSON.parse(line);
+  } catch {
+    continue;
+  }
+  if (v.id === undefined) continue;
+  void handleMessage(v);
+}

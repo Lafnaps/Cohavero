@@ -1,0 +1,29 @@
+.engine-switch-dialog { box-sizing: border-box; color: inherit; background: #14212c; border: 1px solid #536575; border-radius: 14px; padding: 18px; width: min(30rem, calc(100vw - 24px)); max-height: 90dvh; overflow: auto; }
+.engine-switch-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.engine-switch-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid #8ab6e024; }
+.engine-switch-dialog h2 { margin: 0; font-size: 1.08rem; line-height: 1.25; }
+.engine-switch-current { margin-top: 4px; font-size: .82rem; color: #9eb4ca; }
+.engine-switch-current strong { color: #dce8f5; font-weight: 600; }
+.engine-switch-close { flex: 0 0 auto; min-width: 32px; min-height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.engine-switch-dialog p { font-size: .86rem; overflow-wrap: anywhere; margin: 8px 0; }
+.engine-switch-hint { color: #a7bdd2; }
+.engine-switch-dialog fieldset { border: 0; padding: 0; margin: 14px 0 10px; display: grid; gap: 9px; min-width: 0; }
+.engine-switch-dialog legend { margin-bottom: 6px; font-size: .8rem; letter-spacing: .04em; text-transform: uppercase; color: #8ea6be; font-weight: 600; }
+:root:lang(ar) .engine-switch-dialog legend { letter-spacing: 0; }
+.engine-switch-dialog fieldset:not(.engine-switch-mode) label { display: grid; grid-template-columns: 5.2rem minmax(0,1fr); align-items: center; gap: 8px; font-size: .88rem; }
+.engine-switch-dialog :is(select,textarea,input:not([type="radio"])) { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; color: inherit; }
+.engine-switch-dialog textarea { background: #0d1826; border: 1px solid #536575; border-radius: 8px; padding: 7px 9px; resize: vertical; }
+.engine-switch-mode { gap: 8px; }
+.engine-switch-option { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid #8ab6e026; background: #0d182680; cursor: pointer; }
+.engine-switch-option:hover { border-color: #8ab6e050; background: #1424388c; }
+.engine-switch-option.selected { border-color: #5b93e0; background: #1e3b6447; }
+.engine-switch-option input[type="radio"] { margin: 3px 0 0; flex: 0 0 auto; accent-color: #5b93e0; }
+.engine-switch-option span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.engine-switch-option strong { font-size: .88rem; font-weight: 600; color: #e8f1fb; }
+.engine-switch-option small { font-size: .8rem; line-height: 1.35; color: #9eb4ca; }
+.engine-switch-actions { display: grid; gap: 6px; margin-top: 12px; }
+.engine-switch-actions button { min-height: 40px; font-weight: 600; }
+.engine-switch-pending { padding: 6px 12px; font-size: .85rem; border-bottom: 1px solid #364957; overflow-wrap: anywhere; }
+.engine-switch-divider { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: center; gap: 6px; padding: 6px; border-block-start: 1px solid #364957; color: #b1c4d0; font-size: .8rem; overflow-wrap: anywhere; }
+.engine-switch-divider span { font-weight: 600; }
+@media (pointer: coarse) { .engine-switch-dialog :is(button,select,input:not([type="radio"])), .engine-switch-pending button { min-height: 44px; } }

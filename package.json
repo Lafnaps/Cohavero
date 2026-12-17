@@ -1,0 +1,43 @@
+{
+  "name": "cohavero",
+  "version": "1.12.0",
+  "description": "Local web workspace for coordinating multi-lane AI coding agents (Codex, Claude, Gemini) with durable history, explicit Stop/UNKNOWN invariants, and multilingual UI",
+  "license": "Apache-2.0",
+  "author": "Lafnaps",
+  "private": false,
+  "type": "module",
+  "engines": {
+    "node": ">=24.22.0"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "init": "node scripts/init-instance.mjs",
+    "start": "node scripts/run-cohavero.mjs",
+    "manager": "node --import tsx src/manager.ts",
+    "web": "node --import tsx src/web.ts",
+    "test": "node scripts/run-tests.mjs",
+    "browser-test": "playwright test",
+    "build:web": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test:starter": "node --import tsx --test tests/starter-kit.test.ts",
+    "check:public": "node scripts/check-public-hygiene.mjs --check-dashes"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.300",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1",
+    "tsx": "4.23.15",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "typescript": "7.0.2",
+    "vite": "8.3.4"
+  }
+}

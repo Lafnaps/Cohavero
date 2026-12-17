@@ -1,0 +1,11 @@
+.native-progress-group{margin:6px 0 8px;border-inline-start:2px solid #476476;padding-inline-start:10px}
+.native-progress-group>summary{cursor:pointer;color:#a9c7d5;font-size:13px;line-height:1.4;padding:4px 0}
+.native-progress-group .message-body,.native-message .message-body{font-size:16px;line-height:1.25}
+.native-message .message-author{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:4px;font-size:12px;color:#a9c0cc}
+.native-progress-group .native-message{margin:6px 0;padding:4px 0}
+.native-message{overflow-wrap:anywhere}
+.native-progress-group .message-body p{margin:3px 0}
+.native-history .chat-native-history{padding:0}
+.native-history .history-controls{gap:8px;flex-wrap:wrap}
+.native-message.message.user>.message-body{background:transparent;border:0;padding:0}
+.native-message.message.peer{border-inline-start:0;padding-inline-start:0}
