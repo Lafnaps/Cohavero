@@ -19,7 +19,8 @@ const cfg:any={testMode:true,port,managerPort:(upstream.address() as any).port,h
 for(const key of ['runtime','work','cache','projects','userRoot','kit','assets']){cfg[key]=path.join(root,key);fs.mkdirSync(cfg[key]);}
 fs.writeFileSync(path.join(cfg.assets,'index.html'),'fixture');
 const config=path.join(root,'config.json');fs.writeFileSync(config,JSON.stringify(cfg));
-const child=spawn('C:\\Program Files\\Python314\\python.exe',['-B',path.resolve('scripts/guardian.py'),'--config',config,'--role','web'],{windowsHide:true,stdio:'pipe'});
+const python=process.env.AW_TEST_PYTHON||(process.platform==='win32'?'C:\\Program Files\\Python314\\python.exe':'python3');
+const child=spawn(python,['-B',path.resolve('scripts/guardian.py'),'--config',config,'--role','web'],{windowsHide:true,stdio:'pipe'});
 let logs='';child.stdout.on('data',b=>logs+=b);child.stderr.on('data',b=>logs+=b);
 const exit=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('exit',resolve);});
 const base='http://127.0.0.1:'+port;

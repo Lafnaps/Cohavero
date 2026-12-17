@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
-const pwsh='C:/Program Files/PowerShell/7/pwsh.exe',python='C:/Program Files/Python314/python.exe';
+const pwsh=process.env.AW_TEST_PWSH||(fs.existsSync('C:/Program Files/PowerShell/7/pwsh.exe')?'C:/Program Files/PowerShell/7/pwsh.exe':'pwsh'),python=process.env.AW_TEST_PYTHON||(process.platform==='win32'?'C:/Program Files/Python314/python.exe':'python3');
 const root=process.env.AW_TEST_ROOT!;assert(root);fs.mkdirSync(root,{recursive:true});
 const scripts=path.resolve(process.env.AW_INSTALLER_SCRIPTS || 'scripts');
 async function run(args:string[],env:NodeJS.ProcessEnv={}){

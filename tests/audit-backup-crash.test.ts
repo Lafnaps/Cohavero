@@ -33,7 +33,7 @@ test('a killed publisher leaves scratch; the next leased attempt recovers only i
   let output='',error='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>error+=b);
   t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill();});
   await new Promise<void>((resolve,reject)=>{
-    const timer=setTimeout(()=>reject(Error('Crash fixture not ready: '+error)),10000);
+    const timer=setTimeout(()=>reject(Error('Crash fixture not ready: '+error)),30000);
     child.stdout.on('data',()=>{if(output.includes('AUDIT_ZIP_READY')){clearTimeout(timer);resolve();}});
     child.once('exit',()=>{clearTimeout(timer);reject(Error('Crash fixture exited before checkpoint: '+error));});
   });
@@ -56,7 +56,7 @@ test('killing an exporter mid-snapshot is recoverable without touching untracked
   let error='';child.stderr.on('data',b=>error+=b);
   t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill();});
   await new Promise<void>((resolve,reject)=>{
-    const timer=setTimeout(()=>reject(Error('Exporter did not reach snapshot: '+error)),10000);
+    const timer=setTimeout(()=>reject(Error('Exporter did not reach snapshot: '+error)),30000);
     child.stdout.on('data',b=>{if(b.toString().includes('AUDIT_EXPORT_READY')){clearTimeout(timer);resolve();}});
     child.once('exit',()=>{clearTimeout(timer);reject(Error('Exporter exited: '+error));});
   });

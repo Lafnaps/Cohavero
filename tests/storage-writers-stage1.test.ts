@@ -24,7 +24,7 @@ import {WorkspaceMail} from '../src/workspace-mail.ts';
 import {clearStorageReadCache} from '../src/storage-codec.ts';
 import {readConfig} from '../src/config.ts';
 
-const PYTHON = 'C:\\Program Files\\Python314\\python.exe';
+const PYTHON = process.env.AW_TEST_PYTHON || (process.platform === 'win32' ? 'C:\\Program Files\\Python314\\python.exe' : 'python3');
 const sha256 = (b: string | Buffer) => createHash('sha256').update(b).digest('hex');
 
 function mkDir(prefix: string): string {

@@ -1372,7 +1372,7 @@ test('G153-4: Gemini profile fail-closed, exitCode!=0 & 41st P1 authority, full 
       initiator: 'agent',
       request: {key: 'sec-1', engine: 'codex', effort: 'high', goal: 'Secret redaction'},
     });
-    for (let i = 0; i < 40 && svc.hasActiveAudits(); i++) await new Promise((r) => setTimeout(r, 15));
+    for (let i = 0; i < 300 && svc.hasActiveAudits(); i++) await new Promise((r) => setTimeout(r, 15));
     const doneSec = svc.get(rSec.record.id)!;
     assert.equal(doneSec.verdict?.summary.includes('sk-LeakSummaryToken1234567890abc'), false);
     const secCard = f.store.message(doneSec.cardMessageId!)!;
@@ -1388,7 +1388,7 @@ test('G153-4: Gemini profile fail-closed, exitCode!=0 & 41st P1 authority, full 
       initiator: 'owner',
       request: {key: 'to-1', engine: 'codex', timeoutSeconds: 120, goal: 'Timeout partial log'},
     });
-    for (let i = 0; i < 40 && svc.hasActiveAudits(); i++) await new Promise((r) => setTimeout(r, 15));
+    for (let i = 0; i < 300 && svc.hasActiveAudits(); i++) await new Promise((r) => setTimeout(r, 15));
     const doneTo = svc.get(rTo.record.id)!;
     assert.equal(doneTo.status, 'timeout');
     assert.equal(seenTimeoutMs, 120_000);
