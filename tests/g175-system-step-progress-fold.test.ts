@@ -411,4 +411,21 @@ test('G175-3: completedProgress folds finished system continuation triggers imme
   const merged = mergeProgressMessage(dbEntry, {...s1, taskDispatch: undefined});
   const fromDbEntry = completedProgress([merged, s1Final], true, [runningTask], new Set([s1.id]));
   assert.equal(fromDbEntry.get(s1.id), 1);
+
+  // Sanitized Gemini/Claude ?view=chat payloads put the turn ID in adapterTurnId (nativeTurnId=null).
+  const sanitizedStep = mergeProgressMessage(
+    dbEntry,
+    {...s1, nativeTurnId: null, adapterTurnId: s1.nativeTurnId},
+  );
+  const sanitizedProg = {...s1Prog, nativeTurnId: null, adapterTurnId: s1.nativeTurnId};
+  const sanitizedFinal = {...s1Final, nativeTurnId: null, adapterTurnId: s1.nativeTurnId};
+  const geminiRunningFold = completedProgress(
+    [sanitizedStep, sanitizedProg, sanitizedFinal],
+    true,
+    [runningTask],
+    new Set([s1.id, s1Prog.id]),
+  );
+  assert.equal(geminiRunningFold.get(s1.id), 2, 'Sanitized Gemini step + turnProgress must fold immediately while task is running');
+  assert.equal(geminiRunningFold.get(s1Prog.id), 0);
+  assert.equal(geminiRunningFold.has(sanitizedFinal.id), false);
 });
