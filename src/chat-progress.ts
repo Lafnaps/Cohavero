@@ -5,7 +5,7 @@ import { progressOrder } from "./progress-order.ts";
 import { workspaceDatabase, type Config } from "./config.ts";
 import { progressEvents, progressEventEntry } from './progress-events.ts';
 import { chatProgressScope } from './chat-context.ts';
-import { mergePublicProgress, publicProgressKind, completedWorkspaceProgress } from './public-progress.ts';
+import { mergePublicProgress, publicProgressKind, completedWorkspaceProgress, workspaceProgressType } from './public-progress.ts';
 import { hasStreamingDraftsTable } from './harness-workflow/canonical-store.ts';
 import {historyVersionsTable} from './harness-history/shared-content.ts';
 import {chatProgressVersion} from './history-revision.ts';
@@ -19,7 +19,7 @@ export function readProgressRows(db: DatabaseSync, id: string, before = 0): any[
   // canonical bodies. The exact version PK join still excludes missing references
   // before LIMIT 61, while content blocks are resolved ONLY for the final <= 61 rows.
   const fields = ['role','status','kind','authorKind','authorPath','taskId','workId',
-    'nativeTurnId','parentTurnId','purpose','sender','recipient','completionPending','progressScopeConflict','deliveryMode','updateResumeRequest','turnProgress'];
+    'nativeTurnId','parentTurnId','purpose','sender','recipient','completionPending','progressScopeConflict','deliveryMode','updateResumeRequest','turnProgress','taskDispatch','selfContinue'];
   if (!progressUdfRegistered.has(db)) {
     const hydrateVerifiedRow = (values: any[]) => {
       const row: any = Object.fromEntries(['id','conversationId','factCode','factFingerprint',...fields].map((field,i)=>[field,values[i]]));
@@ -98,7 +98,7 @@ export async function chatProgress(cfg: Config, id: string, encoded = "", dbSour
     const conv = JSON.parse(row.data);
     const src = createHash("sha256")
       .update(
-        JSON.stringify(['progress-v6', id, conv.engine, conv.profile, conv.nativeId, conv.createdAt]),
+        JSON.stringify(['progress-v7', id, conv.engine, conv.profile, conv.nativeId, conv.createdAt]),
       )
       .digest("hex");
     let parsedCursor: any;
@@ -170,13 +170,16 @@ export async function chatProgress(cfg: Config, id: string, encoded = "", dbSour
   }
   const entries = new Map<string, any>();
   // Common native item IDs join streaming Codex messages with their transcript records.
-  for (const m of records)
+  for (const m of records) {
+    const wsCompleted = completedWorkspaceProgress(m);
+    const wsType = wsCompleted ? workspaceProgressType(m) : null;
     entries.set(m.id, {
       id: m.id,
       text: m.text,
       createdAt: m.createdAt,
       source: m.source,
-      role: m.role, status: m.status, kind: m.kind || (completedWorkspaceProgress(m) ? 'notice' : m.kind),
+      role: m.role, status: m.status, kind: m.kind || (wsCompleted ? 'notice' : m.kind),
+      ...(wsType ? {progressType: wsType} : {}),
       ...(m.factCode ? {factCode: m.factCode} : {}),
       authorKind: m.authorKind, authorPath: m.authorPath,
       taskId: m.taskId, workId: m.workId, nativeTurnId: m.nativeTurnId,
@@ -188,6 +191,7 @@ export async function chatProgress(cfg: Config, id: string, encoded = "", dbSour
       fullText:m.characters>64000 ? `/api/conversations/${id}/message-text/${encodeURIComponent(m.id)}` : undefined,
       order: [1, m.position, 0],
     });
+  }
   for (const m of native.messages)
     entries.set(m.id, mergePublicProgress(entries.get(m.id), {
       id: m.id,
@@ -218,7 +222,7 @@ export async function chatProgress(cfg: Config, id: string, encoded = "", dbSour
     entries: [...entries.values()]
       .filter(entry => publicProgressKind(entry))
       .sort(progressOrder)
-      .map(({factCode: _factCode, ...publicEntry}) => publicEntry),
+      .map(({factCode, ...publicEntry}) => (factCode ? {...publicEntry, originCode: factCode} : publicEntry)),
     warning:warning || native.warning || '',
     nativeAvailable: !warning && !!c.nativeId,
     hasMore: dbMore || eventMore || native.hasMore,

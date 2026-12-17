@@ -404,12 +404,12 @@ export const ChatProgress = React.memo(function ChatProgress({
                     <ProgressTime value={e.createdAt} />
                     <strong className="progress-entry-author">{e.authorPath || context.messages[e.id]?.author || tI18n('common.assistant')}{e.status==='completed' ? tI18n('progress.resultSuffix') : ''}</strong>
                   </div>
-                ) : e.role === 'system' && (e.sender || e.factCode) ? (
+                ) : e.role === 'system' && (e.sender || e.originCode || e.factCode) ? (
                   <div className="progress-entry-meta">
                     <ProgressTime value={e.createdAt} />
                     <strong className="progress-entry-author">
                       {serviceAuthorLabel(
-                        {role: e.role, sender: e.sender, text: e.text || '', originCode: e.factCode},
+                        {role: e.role, sender: e.sender, text: e.text || '', originCode: e.originCode || e.factCode},
                         tI18n,
                       ) || e.sender}
                       {e.purpose === 'workspace_result' ? tI18n('progress.resultSuffix') : ''}

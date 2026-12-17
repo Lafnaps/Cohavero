@@ -2,14 +2,68 @@
 // this projection; a primary final remains a result in the conversation.
 // Keep this module browser-pure (zero Node built-in imports) so Vite can bundle it cleanly.
 const SYSTEM_SENDER_CONTINUATION = 'AgentWorkspace · continuation';
+const SYSTEM_SENDER_TASK = 'AgentWorkspace · task';
 const SYSTEM_SENDER_UPDATE = 'AgentWorkspace · update';
+const SYSTEM_SENDER_HANDOVER = 'AgentWorkspace · handover';
+const SYSTEM_SENDER_AUDIT = 'AgentWorkspace · audit';
+
+const OPERATIONAL_ORIGIN_CODES = new Set([
+  'owner_continuation',
+  'task_continuation',
+  'update_continuation',
+  'handover_continuation',
+  'audit_continuation',
+]);
 
 const scopeId = (value: unknown) => typeof value === 'string' && /^[\w-]{1,100}$/.test(value);
 const entityLabel = (value: unknown) => typeof value === 'string' && /^[^/\r\n]{1,160}\/[^/\r\n]{1,160}$/.test(value);
 
 function verifiedFactCode(row: any): string | null {
-  if (typeof row?.factCode !== 'string' || !row.factCode) return null;
-  return row.factCode;
+  if (typeof row?.factCode === 'string' && OPERATIONAL_ORIGIN_CODES.has(row.factCode)) return row.factCode;
+  if (typeof row?.originCode === 'string' && OPERATIONAL_ORIGIN_CODES.has(row.originCode)) return row.originCode;
+  return null;
+}
+
+function parseReceiptObject(value: unknown): Record<string, any> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, any>;
+  if (typeof value !== 'string' || !value.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function taskStepContinuation(row: any): boolean {
+  if (typeof row.id !== 'string' || !/^task-step-[0-9a-f]{24}$/i.test(row.id) || row.recipient) return false;
+  const originCode = verifiedFactCode(row);
+  if (originCode !== 'task_continuation' && row.sender !== SYSTEM_SENDER_TASK) return false;
+  const td = parseReceiptObject(row.taskDispatch);
+  if (!td || td.version !== 1 || td.id !== row.id || td.taskId !== row.taskId) return false;
+  return td.kind === 'immediate' || td.kind === 'scheduled';
+}
+
+function handoverContinuation(row: any): boolean {
+  if (typeof row.id !== 'string' || !/^[\w-]{8,100}$/.test(row.id) || row.recipient) return false;
+  const originCode = verifiedFactCode(row);
+  if (originCode !== 'handover_continuation' && row.sender !== SYSTEM_SENDER_HANDOVER) return false;
+  const sc = parseReceiptObject(row.selfContinue);
+  if (!sc || sc.version !== 1 || sc.kind !== 'handover_resume') return false;
+  if (sc.taskId && sc.taskId !== row.taskId) return false;
+  if (sc.resumeId && sc.resumeId !== row.id) return false;
+  return true;
+}
+
+function auditContinuation(row: any): boolean {
+  if (typeof row.id !== 'string' || !/^[\w-]{8,100}$/.test(row.id) || row.recipient) return false;
+  const originCode = verifiedFactCode(row);
+  if (originCode !== 'audit_continuation' && row.sender !== SYSTEM_SENDER_AUDIT) return false;
+  const sc = parseReceiptObject(row.selfContinue);
+  if (!sc || sc.version !== 1 || sc.kind !== 'audit_resume') return false;
+  if (!scopeId(sc.auditId) || sc.taskId !== row.taskId) return false;
+  if (sc.resumeId && sc.resumeId !== row.id) return false;
+  return true;
 }
 
 // The manager persists this canonical v2 acceptance receipt. A sender label or
@@ -50,10 +104,13 @@ export function workspaceProgressType(row: any): 'result' | 'continuation' | nul
   const continuationSenderOk =
     originCode === 'owner_continuation' ||
     row.sender === SYSTEM_SENDER_CONTINUATION;
-  if (/^children-[0-9a-f]{40}$/i.test(row.id || '') && !row.purpose &&
-      continuationSenderOk && scopeId(row.nativeTurnId) &&
-      !row.parentTurnId && !row.authorKind) return 'continuation';
-  if (!row.purpose && scopeId(row.nativeTurnId) && !row.parentTurnId && !row.authorKind && updateContinuation(row)) return 'continuation';
+  if (!row.purpose && scopeId(row.nativeTurnId) && !row.parentTurnId && !row.authorKind) {
+    if (/^children-[0-9a-f]{40}$/i.test(row.id || '') && continuationSenderOk) return 'continuation';
+    if (updateContinuation(row)) return 'continuation';
+    if (taskStepContinuation(row)) return 'continuation';
+    if (handoverContinuation(row)) return 'continuation';
+    if (auditContinuation(row)) return 'continuation';
+  }
   return null;
 }
 

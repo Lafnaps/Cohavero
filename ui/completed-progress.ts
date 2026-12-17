@@ -1,4 +1,4 @@
-import {publicProgressKind} from '../src/public-progress';
+import {completedWorkspaceProgress, publicProgressKind, workspaceProgressType} from '../src/public-progress';
 
 type Stage = {id:string;title:string;status:string;startedAt:number;completedAt?:number;startMessageId?:string;endMessageId?:string;branch?:string;turnIds?:string[]};
 type TaskState = {id: string; status: string; createdAt?: number | string; updatedAt?: number | string; stages?: Stage[]};
@@ -26,10 +26,21 @@ export function completedProgress(messages: any[], enabled = true, tasks: readon
   const finishedTurns = new Set(messages.filter(m =>
     m.role === 'assistant' && m.status === 'completed' && m.authorKind === 'primary' &&
     typeof m.nativeTurnId === 'string' && m.nativeTurnId.length > 0).map(m => m.nativeTurnId as string));
+  const isFinishedTurnContinuation = (m: any, kind: ReturnType<typeof publicProgressKind>): boolean => {
+    if (m.role !== 'system' || kind !== 'notice' || m.kind === 'question' || m.progressScopeConflict ||
+        m.attachments?.length || m.attachmentCount > 0) return false;
+    if (availableIds && !availableIds.has(m.id)) return false;
+    if (typeof m.nativeTurnId !== 'string' || !finishedTurns.has(m.nativeTurnId)) return false;
+    if (workspaceProgressType(m) === 'continuation' && completedWorkspaceProgress(m)) return true;
+    return m.source === 'database' && m.progressType === 'continuation' && m.status === 'completed' && !m.completionPending;
+  };
   if (tasks === null) {
     const turnGroups = new Map<string, any[]>();
     for (const m of messages) {
-      if (m.turnProgress === true && publicProgressKind(m) === 'commentary' && typeof m.nativeTurnId === 'string' && finishedTurns.has(m.nativeTurnId)) {
+      const kind = publicProgressKind(m);
+      const isFinishedTurnProgress = m.turnProgress === true && kind === 'commentary' &&
+        typeof m.nativeTurnId === 'string' && finishedTurns.has(m.nativeTurnId);
+      if (isFinishedTurnProgress || isFinishedTurnContinuation(m, kind)) {
         const key = 'turn:' + m.nativeTurnId, group = turnGroups.get(key) || [];
         group.push(m); turnGroups.set(key, group);
       }
@@ -57,9 +68,10 @@ export function completedProgress(messages: any[], enabled = true, tasks: readon
     const kind = publicProgressKind(m);
     const isFinishedTurnProgress = m.turnProgress === true && kind === 'commentary' &&
       typeof m.nativeTurnId === 'string' && finishedTurns.has(m.nativeTurnId);
+    const isFinishedContinuation = isFinishedTurnContinuation(m, kind);
     if (!kind || kind === 'error' || m.kind === 'question' || m.progressScopeConflict || m.attachments?.length || m.attachmentCount > 0 ||
       (!isFinishedTurnProgress && availableIds && !availableIds.has(m.id))) continue;
-    if (isFinishedTurnProgress) {
+    if (isFinishedTurnProgress || isFinishedContinuation) {
       const stage = scope(m) ? completedStage(m, tasks) : undefined;
       const key = stage ? 'stage:' + scope(m) + ':' + stage.id : scope(m) && completed.has(scope(m)) ? 'task:' + scope(m) : 'turn:' + m.nativeTurnId;
       const group = groups.get(key) || [];

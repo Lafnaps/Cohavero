@@ -232,7 +232,7 @@ async function childFiles(profile: string, rootId: string) {
 }
 
 export function readContextPrompts(db: DatabaseSync, id: string): any[] {
-  const fields=['role','status','kind','taskId','workId','nativeTurnId','parentTurnId','authorKind','purpose','sender','completionPending','progressScopeConflict','recipient','deliveryMode','updateResumeRequest'];
+  const fields=['role','status','kind','taskId','workId','nativeTurnId','parentTurnId','authorKind','purpose','sender','completionPending','progressScopeConflict','recipient','deliveryMode','updateResumeRequest','taskDispatch','selfContinue'];
   if (!contextUdfRegistered.has(db)) {
     db.function('owner_continuation', {deterministic:true,varargs:true}, (...values:any[]) => {
       const row: any = Object.fromEntries(['id','conversationId','factCode','factFingerprint',...fields].map((field,i)=>[field,values[i]]));
@@ -297,7 +297,9 @@ export async function chatContext(cfg: Config, id: string, requestedIds: readonl
             ? 'Shift handover'
             : originCode === 'task_continuation'
               ? 'Task continuation'
-              : 'Continuation after colleague results';
+              : originCode === 'audit_continuation'
+                ? 'Audit continuation'
+                : 'Continuation after colleague results';
       prompt.text = prompt.displayText;
     }
     return { c: conv, prompts, key, targets };
