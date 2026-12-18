@@ -102,8 +102,9 @@ export function ActivityDetailsButton({state,name,chatId,chatIds=[],count,title,
   const activeAudit = env.phase==='ready' ? actual.activeAudit : null;
   const openLinkedChat = (targetId:string)=>{setOpen(false);onOpenChat?.(targetId);};
   const auditAriaSuffix = activeAudit ? ` · ${activeAudit.status==='stopping' ? t('tree.auditStopping') : t('tree.auditRunning')}: ${activeAudit.modelLabel}` : '';
+  const hasCount = count !== undefined && env.phase === 'ready';
   return <>
-    <button type="button" ref={trigger} className="project-status-button" aria-haspopup="dialog" aria-label={`${t('indicator.statusAria', { name, label: actual.label })}${auditAriaSuffix}${actual.ownerRequired && actual.waitKind!=='owner'?' · '+t('indicator.ownerRequired'):''}`} title={env.phase==='ready'?(title || [actual.label,actual.detail,actual.ownerDetail].filter(Boolean).join('\n')):actual.detail}
+    <button type="button" ref={trigger} className={'project-status-button' + (hasCount ? ' has-count' : '')} aria-haspopup="dialog" aria-label={`${t('indicator.statusAria', { name, label: actual.label })}${auditAriaSuffix}${actual.ownerRequired && actual.waitKind!=='owner'?' · '+t('indicator.ownerRequired'):''}`} title={env.phase==='ready'?(title || [actual.label,actual.detail,actual.ownerDetail].filter(Boolean).join('\n')):actual.detail}
       onClick={event=>{event.preventDefault();event.stopPropagation();setOpen(true);}}
       onKeyDown={event=>{if(event.key==='Enter' || event.key===' ')event.stopPropagation();}}>
       <ActivityIndicator className="project-indicator" state={state} chatId={chatId} chatIds={chatIds} count={count} title={title}/>

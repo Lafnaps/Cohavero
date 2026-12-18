@@ -427,7 +427,8 @@ input:focus, select:focus, textarea:focus { border-color: #90b8e985; }
 .project-tree .entity-row {
   position: relative;
   min-height: 30px;
-  padding: 3px 6px 3px 9px;
+  padding-block: 3px;
+  padding-inline: 7px 6px;
   margin: 1px 0;
   border-radius: 9px;
   border: 1px solid transparent;
@@ -505,6 +506,17 @@ input:focus, select:focus, textarea:focus { border-color: #90b8e985; }
 }
 .lane-delegation-chip.chip-origin { color: #a4f0e7; background: #1a545866; border: 1px solid #5ed4c64a; }
 .lane-delegation-chip.chip-waiting { color: #b4e0fb; background: #1d4a6e66; border: 1px solid #7ec8f24a; }
+.project-tree .entity-subline .lane-delegation-chip {
+  max-width: 100%;
+  font-size: 10px;
+  line-height: 14px;
+  padding: 1px 6px;
+}
+.project-tree .entity-subline .lane-audit-chip {
+  font-size: 10px;
+  line-height: 14px;
+  padding: 1px 6px;
+}
 .project-tree .entity-row.has-active-audit,
 .project-tree .project-auditing > summary {
   border-inline-start: 1px solid rgba(88, 166, 255, 0.45);
@@ -712,8 +724,9 @@ input:focus, select:focus, textarea:focus { border-color: #90b8e985; }
 .project-tree .entity-row .entity-link { background: transparent; border: 0; box-shadow: none; color: #cddaec; }
 .project-tree .entity-name { font-size: 13px; line-height: 20px; }
 .project-tree details > .entity-tree:before { background: #8cb6e024; }
-.project-tree .project-disclosure:hover, .project-tree .project-status-button:hover { background: #90b8e922; color: var(--ink); }
-.project-tree .project-status-button { box-shadow: none; }
+.project-tree .project-disclosure-trigger,
+.project-tree .project-status-button { background: transparent; border: 0; box-shadow: none; }
+.project-tree .project-disclosure-trigger:hover, .project-tree .project-status-button:hover { background: #90b8e922; color: var(--ink); }
 .sidebar .chat-card { border-radius: 9px; padding: 7px 9px; border: 1px solid transparent; background: transparent; box-shadow: none; }
 .sidebar .chat-card:hover { background: #7da3cb17; border-color: #8cb6e01a; }
 .sidebar .chat-card.selected { background: var(--selected-paint); border-color: #90b8e940; box-shadow: var(--glint); }
@@ -3565,9 +3578,6 @@ pre {
 }
 [dir="rtl"] .rtl-flip {
   transform: scaleX(-1);
-}
-[dir="rtl"] .project-tree details > .entity-tree::before {
-  inset-inline-start: 5px;
 }
 .i18n-switcher {
   display: inline-flex;

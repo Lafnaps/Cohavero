@@ -206,3 +206,39 @@ test('LanguageSwitcher is removed from sidebar footer and placed in View section
 
   assert.match(themeCss, /\.chat-menu-content\s+\.i18n-switcher\.chat-menu-language\s*\{/);
 });
+
+test('sidebar tree uses unified arrow-inside-folder icon, compact status column, hover rename, and subline chips', () => {
+  const treeSrc = fs.readFileSync(path.resolve('ui/project-tree.tsx'), 'utf8');
+  const appearanceSrc = fs.readFileSync(path.resolve('ui/project-appearance.tsx'), 'utf8');
+  const appearanceCss = fs.readFileSync(path.resolve('ui/project-appearance.css'), 'utf8');
+  const indicatorSrc = fs.readFileSync(path.resolve('ui/activity-indicator.tsx'), 'utf8');
+  const baseCss = fs.readFileSync(path.resolve('ui/base.css'), 'utf8');
+  const foldersCss = fs.readFileSync(path.resolve('ui/project-folders.css'), 'utf8');
+
+  // FolderDisclosureIcon supports empty (no arrow), collapsed, and expanded states
+  assert.match(appearanceSrc, /export function FolderDisclosureIcon\(/);
+  assert.match(appearanceSrc, /state !== "empty" &&[\s\S]*?folder-disclosure-arrow/);
+  assert.match(appearanceSrc, /project-glyph-disclosure-badge/);
+
+  // RTL mirroring and expanded rotation rules exist in project-appearance.css
+  assert.match(appearanceCss, /\[dir="rtl"\]\s+\.folder-disclosure-icon\.state-collapsed\s+\.folder-disclosure-arrow/);
+  assert.match(appearanceCss, /\.folder-disclosure-icon\.state-expanded\s+\.folder-disclosure-arrow/);
+
+  // ProjectTree removes separate right-hand .project-disclosure span and uses FolderDisclosureIcon + project-disclosure-trigger
+  assert.doesNotMatch(treeSrc, /className="project-disclosure"/);
+  assert.match(treeSrc, /className="project-disclosure-trigger"/);
+  assert.match(treeSrc, /<FolderDisclosureIcon state=\{folderIconState\} \/>/);
+  assert.match(treeSrc, /disclosure="empty"/);
+  assert.match(treeSrc, /className="entity-subline"/);
+  assert.match(treeSrc, /has-subline-chips/);
+
+  // ActivityDetailsButton marks counted indicators with has-count so idle buttons stay compact (24px)
+  assert.match(indicatorSrc, /project-status-button'\s*\+\s*\(hasCount \? ' has-count' : ''\)/);
+  assert.match(baseCss, /\.project-tree\s+\.project-status-button\s*\{[^}]*width:\s*var\(--project-status-icon\);/s);
+  assert.match(baseCss, /\.project-tree\s+\.project-status-button\.has-count\s*\{/);
+
+  // Folder rename pencil is hover/focus overlay rather than permanently occupying row width
+  assert.match(foldersCss, /\.project-folder-actions\s*\{[^}]*position:\s*absolute;[^}]*opacity:\s*0;/s);
+  assert.match(foldersCss, /summary\.project-folder-summary:hover\s+\.project-folder-actions/);
+  assert.match(foldersCss, /summary\.project-folder-summary:focus-within\s+\.project-folder-actions/);
+});

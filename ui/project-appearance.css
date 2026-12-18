@@ -1,6 +1,48 @@
 .project-icon { display:block; width:18px; height:18px; flex:none; }
-.project-appearance-glyph { display:inline-flex; align-items:center; justify-content:center; position:relative; width:16px; height:18px; flex:none; }
-.project-appearance-glyph .project-icon { width:16px; height:16px; }
+.project-appearance-glyph { display:inline-flex; align-items:center; justify-content:center; position:relative; width:20px; height:20px; flex:none; }
+.project-appearance-glyph .project-icon { width:17px; height:17px; }
+.project-appearance-glyph.has-folder-disclosure .folder-disclosure-icon,
+.folder-disclosure-icon { width:20px; height:20px; display:block; flex:none; }
+.folder-disclosure-icon .folder-disclosure-arrow {
+  transform-origin: 12px 13.3px;
+  transition: transform 0.14s ease;
+}
+[dir="rtl"] .folder-disclosure-icon.state-collapsed .folder-disclosure-arrow {
+  transform: scaleX(-1);
+}
+.folder-disclosure-icon.state-expanded .folder-disclosure-arrow,
+[dir="rtl"] .folder-disclosure-icon.state-expanded .folder-disclosure-arrow {
+  transform: rotate(90deg);
+}
+.project-glyph-disclosure-badge {
+  position: absolute;
+  inset-inline-end: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: #0d1a29;
+  border: 1px solid #8ab6e04d;
+  color: currentColor;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.project-glyph-disclosure-badge .folder-disclosure-arrow {
+  transform-origin: 5px 5px;
+  transition: transform 0.14s ease;
+}
+[dir="rtl"] .project-glyph-disclosure-badge.state-collapsed .folder-disclosure-arrow {
+  transform: scaleX(-1);
+}
+.project-glyph-disclosure-badge.state-expanded .folder-disclosure-arrow,
+[dir="rtl"] .project-glyph-disclosure-badge.state-expanded .folder-disclosure-arrow {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .folder-disclosure-icon .folder-disclosure-arrow,
+  .project-glyph-disclosure-badge .folder-disclosure-arrow { transition: none; }
+}
 .entity-appearance-glyph { color:#9eb5c4; }
 /* Muted low-contrast vendor brand tints (easily switchable to monochrome via --vendor-* vars). */
 .entity-appearance-glyph.vendor-google { color: var(--vendor-google, #7ca6d8); }

@@ -1,4 +1,4 @@
-.project-tree .entity-tree .entity-row .entity-link { grid-column:1 / 3; grid-template-columns:16px minmax(0,1fr); }
+.project-tree .entity-tree .entity-row .entity-link { grid-column:1 / 3; grid-template-columns:20px minmax(0,1fr); }
 .project-tree .entity-row > .entity-row-badges {
   grid-column:3; grid-row:1; display:inline-flex; align-items:center; gap:4px; min-width:0; justify-self:end;
 }

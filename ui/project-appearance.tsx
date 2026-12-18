@@ -70,14 +70,91 @@ function ProjectIcon({ name }: { name: IconName }) {
   return <svg className="project-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{shapes[name]}</svg>;
 }
 
-export function ProjectGlyph({ project, pinned = false, className = "" }: { project: ProjectRef; pinned?: boolean; className?: string }) {
+export type FolderDisclosureState = "empty" | "collapsed" | "expanded";
+
+export function FolderDisclosureIcon({
+  state,
+  className = "project-icon folder-disclosure-icon",
+}: {
+  state: FolderDisclosureState;
+  className?: string;
+}) {
+  const fillOpacity = state === "expanded" ? 0.15 : state === "collapsed" ? 0.07 : 0;
+  return (
+    <svg
+      className={`${className} state-${state}`}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.55"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path
+        d="M2.5 6.4a2 2 0 0 1 2-2h4.7l2 2.1h8.3a2 2 0 0 1 2 2v9.4a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2Z"
+        fill="currentColor"
+        fillOpacity={fillOpacity}
+      />
+      {state !== "empty" && (
+        <path
+          className="folder-disclosure-arrow"
+          d="M9.9 10.2 L15.0 13.3 L9.9 16.4 Z"
+          fill="currentColor"
+          stroke="none"
+        />
+      )}
+    </svg>
+  );
+}
+
+export function ProjectGlyph({
+  project,
+  pinned = false,
+  disclosure,
+  className = "",
+}: {
+  project: ProjectRef;
+  pinned?: boolean;
+  disclosure?: FolderDisclosureState;
+  className?: string;
+}) {
   const { t } = useI18n();
   const id = typeof project === "string" ? project : project.id;
   const appearance = useAppearance(id);
-  return <span className={"project-appearance-glyph " + className} style={{ color: colors.find(([color]) => color === appearance.color)![2] }} data-project-icon={appearance.icon} data-project-color={appearance.color} aria-hidden="true">
-    <ProjectIcon name={appearance.icon} />
-    {pinned && <span className="project-pinned-glyph" title={t('appearance.pinned')}>★</span>}
-  </span>;
+  const useFolderDisclosure = Boolean(disclosure && appearance.icon === "folder");
+  const showCornerDisclosure = Boolean(
+    disclosure && disclosure !== "empty" && appearance.icon !== "folder",
+  );
+  return (
+    <span
+      className={
+        "project-appearance-glyph" +
+        (useFolderDisclosure ? " has-folder-disclosure" : "") +
+        (className ? " " + className : "")
+      }
+      style={{ color: colors.find(([color]) => color === appearance.color)![2] }}
+      data-project-icon={appearance.icon}
+      data-project-color={appearance.color}
+      data-disclosure-state={disclosure}
+      aria-hidden="true"
+    >
+      {useFolderDisclosure ? (
+        <FolderDisclosureIcon state={disclosure!} />
+      ) : (
+        <ProjectIcon name={appearance.icon} />
+      )}
+      {showCornerDisclosure && (
+        <span className={"project-glyph-disclosure-badge state-" + disclosure}>
+          <svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true" focusable="false">
+            <path className="folder-disclosure-arrow" d="M3 2 L8 5 L3 8 Z" fill="currentColor" />
+          </svg>
+        </span>
+      )}
+      {pinned && <span className="project-pinned-glyph" title={t('appearance.pinned')}>★</span>}
+    </span>
+  );
 }
 
 function VendorIcon({ vendor }: { vendor: LaneIconKind }) {

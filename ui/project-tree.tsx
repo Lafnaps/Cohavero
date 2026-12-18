@@ -3,7 +3,7 @@ import {getActiveI18n, isImeComposing, useI18n} from "./i18n/index.ts";
 import {entityView} from "./workbench";
 import {sameLaneUI} from "./lane-presentation";
 import {ActivityDetailsButton} from "./activity-indicator";
-import {EntityGlyph,ProjectGlyph} from "./project-appearance";
+import {EntityGlyph,FolderDisclosureIcon,ProjectGlyph,type FolderDisclosureState} from "./project-appearance";
 import {groupUnread,matchesUnreadFilter,readyForOwner,resultBucket} from "./unread-groups";
 import {ReadMarkIcon,UnreadSummary} from "./unread-summary";
 import {projectActivity} from "./activity-state";
@@ -287,7 +287,20 @@ export function ProjectTree({
               disclosure.toggle(p.id, !expanded);
             }}
           >
-            <ProjectGlyph project={p.id}/>
+            <button
+              type="button"
+              className="project-disclosure-trigger"
+              aria-expanded={expanded}
+              aria-label={t('tree.projectEntitiesAria', {name: projectLabel})}
+              title={t('tree.projectEntitiesTitle')}
+              onClick={event => {
+                event.preventDefault();
+                event.stopPropagation();
+                disclosure.toggle(p.id, !expanded);
+              }}
+            >
+              <ProjectGlyph project={p.id} disclosure={expanded ? "expanded" : "collapsed"} />
+            </button>
             <button
               className={
                 "project-group-name " + (currentProject === p.id && !currentEntity ? "selected" : "")
@@ -312,7 +325,6 @@ export function ProjectTree({
               </span>}
               {colleagueCount > 0 && auditingCount === 0 && <span className="project-result-count result-colleague-count" title={t('tree.colleagueUnreadTitle')} aria-label={t('tree.colleagueUnreadAria', {count: fmt.number(colleagueCount)})}><ReadMarkIcon kind="colleague"/>{colleagueCount}</span>}
             </button>
-            <span className="project-disclosure" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 4 4 4-4 4"/></svg></span>
             <ActivityDetailsButton
               name={projectLabel}
               state={groupActivity}
@@ -383,12 +395,15 @@ export function ProjectTree({
                   max: activeAudit.maxRounds,
                 })
               : '';
+            const hasWaitingChip = !isDelegatedRunning && isWaitingChildren && Boolean(waitingOn && waitingOn.total > 0);
+            const hasSublineChips = Boolean(activeAudit || isDelegatedRunning || hasWaitingChip);
             const rowClasses = [
               "entity-row",
               "state-" + state.activity.kind,
               isDelegatedRunning ? "state-running-delegated" : "",
               isWaitingChildren ? "state-waiting-children" : "",
               activeAudit ? "has-active-audit" : "",
+              hasSublineChips ? "has-subline-chips" : "",
               isPeerHighlighted ? "delegation-peer-highlight" : "",
               results.ready ? "ready-for-owner" : "",
               isSelected ? "selected" : "",
@@ -418,33 +433,37 @@ export function ProjectTree({
                   onClick={() => onEntity(p.id, e.entity)}
                 >
                   {single
-                    ? <ProjectGlyph project={p.id} pinned={state.pinned} className="project-symbol"/>
+                    ? <ProjectGlyph project={p.id} pinned={state.pinned} disclosure="empty" className="project-symbol"/>
                     : <EntityGlyph pinned={state.pinned} model={state.model} engine={state.chat?.engine || state.run?.engine || e.lastEngine || e.defaultEngine} className="project-symbol"/>}
                   <span className="entity-name">
                     {single ? projectLabel : entityDisplayName}
                   </span>
+                  {hasSublineChips && (
+                    <span className="entity-subline">
+                      {activeAudit && (
+                        <span
+                          className={'lane-audit-chip' + (auditStopping ? ' is-stopping' : '')}
+                          title={auditHint}
+                          aria-label={auditHint}
+                        >
+                          <span className="lane-audit-chip-dot" aria-hidden="true" />
+                          {auditStopping ? t('tree.auditStoppingShort') : t('tree.auditBadge')}
+                        </span>
+                      )}
+                      {isDelegatedRunning && (
+                        <span className="lane-delegation-chip chip-origin" title={originHint} aria-label={originHint}>
+                          ↳ {originLabel || t('tree.colleagueFallback')}
+                        </span>
+                      )}
+                      {hasWaitingChip && waitingOn && (
+                        <span className="lane-delegation-chip chip-waiting" title={waitingSummaryTitle || state.activity.label} aria-label={t('tree.reportsProgressAria', {completed: fmt.number(waitingOn.completed), total: fmt.number(waitingOn.total)})}>
+                          {waitingOn.completed}/{waitingOn.total}
+                        </span>
+                      )}
+                    </span>
+                  )}
                 </button>
                 <div className="entity-row-badges">
-                  {activeAudit && (
-                    <span
-                      className={'lane-audit-chip' + (auditStopping ? ' is-stopping' : '')}
-                      title={auditHint}
-                      aria-label={auditHint}
-                    >
-                      <span className="lane-audit-chip-dot" aria-hidden="true" />
-                      {auditStopping ? t('tree.auditStoppingShort') : t('tree.auditBadge')}
-                    </span>
-                  )}
-                  {isDelegatedRunning && (
-                    <span className="lane-delegation-chip chip-origin" title={originHint} aria-label={originHint}>
-                      ↳ {originLabel || t('tree.colleagueFallback')}
-                    </span>
-                  )}
-                  {!isDelegatedRunning && isWaitingChildren && waitingOn && waitingOn.total > 0 && (
-                    <span className="lane-delegation-chip chip-waiting" title={waitingSummaryTitle || state.activity.label} aria-label={t('tree.reportsProgressAria', {completed: fmt.number(waitingOn.completed), total: fmt.number(waitingOn.total)})}>
-                      {waitingOn.completed}/{waitingOn.total}
-                    </span>
-                  )}
                   <UnreadSummary
                     items={results.items}
                     ready={results.ready}
@@ -595,6 +614,8 @@ export function ProjectTree({
 
       const isEditing = renameEditor.state?.folderId === canonicalId;
       const rs = isEditing ? renameEditor.state! : null;
+      const folderIconState: FolderDisclosureState =
+        renderedMembers.length === 0 ? "empty" : folderExpanded ? "expanded" : "collapsed";
 
       return (
         <details
@@ -619,9 +640,7 @@ export function ProjectTree({
             }}
           >
             <span className="project-folder-icon" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
-              </svg>
+              <FolderDisclosureIcon state={folderIconState} />
             </span>
 
             {rs ? (
@@ -797,11 +816,6 @@ export function ProjectTree({
                       </svg>
                     </button>
                   )}
-                </span>
-                <span className="project-disclosure" aria-hidden="true">
-                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="m6 4 4 4-4 4" />
-                  </svg>
                 </span>
                 {folderEntities.length > 0 && (
                   <ActivityDetailsButton

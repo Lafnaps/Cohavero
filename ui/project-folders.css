@@ -35,11 +35,13 @@
 }
 
 .project-tree details.project-folder-group > summary.project-folder-summary {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 5px;
-  min-height: 30px;
-  padding: 3px 6px 3px 8px;
+  gap: 6px;
+  min-height: 32px;
+  padding-block: 4px;
+  padding-inline: 7px 6px;
   border-radius: 9px;
   border: 1px solid #8ab6e01a;
   background: linear-gradient(145deg, #16283d99, #0e1c2c80);
@@ -49,15 +51,10 @@
   user-select: none;
 }
 
-.project-tree details.project-folder-group > summary.project-folder-summary .project-disclosure,
 .project-tree details.project-folder-group > summary.project-folder-summary .project-status-button {
   grid-column: auto;
   grid-row: auto;
   flex: 0 0 auto;
-}
-
-.project-tree details.project-folder-group > summary.project-folder-summary .project-disclosure {
-  width: 20px;
 }
 
 .project-tree details.project-folder-group > summary.project-folder-summary button {
@@ -85,14 +82,16 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
   color: var(--accent);
 }
 
 .project-folder-title-wrap {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -101,7 +100,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--ink);
 }
@@ -114,13 +113,31 @@
   border-radius: 99px;
   background: #8ab6e01a;
   line-height: 16px;
+  font-variant-numeric: tabular-nums;
 }
 
 .project-folder-actions {
+  position: absolute;
+  inset-inline-end: 30px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex: 0 0 auto;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.project-folder-group > summary.project-folder-summary:not(:has(.project-status-button)) .project-folder-actions {
+  inset-inline-end: 8px;
+}
+
+.project-folder-group > summary.project-folder-summary:hover .project-folder-actions,
+.project-folder-group > summary.project-folder-summary:focus-within .project-folder-actions {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .project-folder-rename-btn {
@@ -131,28 +148,27 @@
   height: 22px;
   padding: 0;
   border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
+  border: 1px solid #8ab6e035;
+  background: #14273ef0;
+  box-shadow: -8px 0 12px #0e1c2c;
   color: var(--muted);
   cursor: pointer;
-  opacity: 0.72;
 }
 
-.project-folder-group > summary.project-folder-summary:hover .project-folder-rename-btn,
+[dir="rtl"] .project-folder-rename-btn {
+  box-shadow: 8px 0 12px #0e1c2c;
+}
+
+.project-folder-rename-btn:hover,
 .project-folder-rename-btn:focus-visible {
-  opacity: 1;
   color: var(--ink);
-  border-color: #8ab6e030;
-  background: #8ab6e018;
-}
-
-.project-folder-group[open] > summary.project-folder-summary .project-disclosure svg {
-  transform: rotate(90deg);
+  border-color: #90b8e966;
+  background: #1c3553f5;
 }
 
 .project-folder-children {
-  margin-inline-start: 10px;
-  padding-inline-start: 7px;
+  margin-inline-start: 8px;
+  padding-inline-start: 6px;
   border-inline-start: 1px solid #8ab6e020;
   margin-top: 2px;
 }
