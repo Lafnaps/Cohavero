@@ -4,7 +4,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MessageContent, entityView } from "./workbench";
 import { sameLaneUI } from "./lane-presentation";
 import {ChatHistory} from './chat-history';
-import {isImeComposing, useI18n} from './i18n/index.ts';
+import {LanguageSwitcher, isImeComposing, useI18n} from './i18n/index.ts';
 import { EntityDispatcher } from "./dispatcher";
 import { HistoryArchives } from './history-archives';
 import {ActivityIndicator} from './activity-indicator';
@@ -684,25 +684,24 @@ export function ProjectOverview({
                       </div>
                     </section>
                   )}
-                  {(hasArchiveMessages || typeof onWideChange === "function") && (
-                    <section className="chat-menu-section" aria-label={t('projects.sectionView')}>
-                      <h3>{t('projects.sectionView')}</h3>
-                      {hasArchiveMessages && (
-                        <ChatMode mode={chatMode} onChange={setChatMode} />
-                      )}
-                      {typeof onWideChange === "function" && (
-                        <label className="check switch-row">
-                          <span>{t('projects.fullWidth')}</span>
-                          <input
-                            type="checkbox"
-                            role="switch"
-                            checked={!!wide}
-                            onChange={(e) => onWideChange(e.target.checked)}
-                          />
-                        </label>
-                      )}
-                    </section>
-                  )}
+                  <section className="chat-menu-section" aria-label={t('projects.sectionView')}>
+                    <h3>{t('projects.sectionView')}</h3>
+                    {hasArchiveMessages && (
+                      <ChatMode mode={chatMode} onChange={setChatMode} />
+                    )}
+                    <LanguageSwitcher className="chat-menu-language" />
+                    {typeof onWideChange === "function" && (
+                      <label className="check switch-row">
+                        <span>{t('projects.fullWidth')}</span>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          checked={!!wide}
+                          onChange={(e) => onWideChange(e.target.checked)}
+                        />
+                      </label>
+                    )}
+                  </section>
                   <section className="chat-menu-section" aria-label={t('projects.sectionService')}>
                     <h3>{t('projects.sectionService')}</h3>
                     <EntityDispatcher

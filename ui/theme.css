@@ -3594,6 +3594,24 @@ pre {
   background: var(--control-hover-paint);
   border-color: #9bc3ea48;
 }
+.chat-menu-content .i18n-switcher.chat-menu-language {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  font-size: 12px;
+  color: inherit;
+  white-space: nowrap;
+}
+.chat-menu-content .i18n-switcher.chat-menu-language .i18n-switcher-select {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 26px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
 .i18n-load-banner {
   position: fixed;
   inset-block-start: var(--visible-top, 0px);

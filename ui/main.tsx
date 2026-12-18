@@ -1911,7 +1911,6 @@ function App() {
           <span className="connection-label">
             {networkState.phase === 'ready' ? (online ? t('app.connected') : t('app.reconnecting')) : networkState.phase === 'paused' ? t('app.offline') : t('app.connecting')}
           </span>
-          <LanguageSwitcher compact />
         </div>
       </aside>
       <SidebarResize width={sidebarWidth} setWidth={setSavedWidth} />
@@ -2179,6 +2178,7 @@ function App() {
                   <section className="chat-menu-section" aria-label={t('main.menuSectionView')}>
                     <h3>{t('main.menuViewHeading')}</h3>
                     <ChatMode mode={chatMode} onChange={setChatMode}/>
+                    <LanguageSwitcher className="chat-menu-language" />
                     <label className="check switch-row"><span>{t('main.menuFullWidth')}</span><input type="checkbox" role="switch" checked={wide} onChange={e=>setWide(e.target.checked)}/></label>
                     {c && <label className="check switch-row"><span>{t('main.menuCollapseStages')}</span><input type="checkbox" role="switch" checked={collapseProgress} onChange={e=>setCollapseProgress(e.target.checked)}/></label>}
                   </section>

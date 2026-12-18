@@ -170,3 +170,39 @@ test('folder member picker i18n keys exist across all four locales without long 
     assert.ok(catalog['folders.addMatchingBtn'].includes('{count}'), `${locale} missing {count}`);
   }
 });
+
+test('LanguageSwitcher is removed from sidebar footer and placed in View section of chat actions menu', () => {
+  const mainSrc = fs.readFileSync(path.resolve('ui/main.tsx'), 'utf8');
+  const projectsSrc = fs.readFileSync(path.resolve('ui/projects.tsx'), 'utf8');
+  const themeCss = fs.readFileSync(path.resolve('ui/theme.css'), 'utf8');
+
+  const connMatch = mainSrc.match(/<div className="connection">[\s\S]*?<\/div>/);
+  assert.ok(connMatch, 'sidebar .connection footer must exist in ui/main.tsx');
+  assert.doesNotMatch(
+    connMatch[0],
+    /LanguageSwitcher/,
+    'LanguageSwitcher must not render in the left sidebar footer',
+  );
+
+  const mainViewMatch = mainSrc.match(
+    /<section className="chat-menu-section" aria-label=\{t\('main\.menuSectionView'\)\}>[\s\S]*?<\/section>/,
+  );
+  assert.ok(mainViewMatch, 'View section must exist in main .chat-actions-menu');
+  assert.match(
+    mainViewMatch[0],
+    /<LanguageSwitcher\s+className="chat-menu-language"\s*\/>/,
+    'LanguageSwitcher must render inside View section of main .chat-actions-menu',
+  );
+
+  const projViewMatch = projectsSrc.match(
+    /<section className="chat-menu-section" aria-label=\{t\('projects\.sectionView'\)\}>[\s\S]*?<\/section>/,
+  );
+  assert.ok(projViewMatch, 'View section must exist in entity .chat-actions-menu');
+  assert.match(
+    projViewMatch[0],
+    /<LanguageSwitcher\s+className="chat-menu-language"\s*\/>/,
+    'LanguageSwitcher must render inside View section of entity .chat-actions-menu',
+  );
+
+  assert.match(themeCss, /\.chat-menu-content\s+\.i18n-switcher\.chat-menu-language\s*\{/);
+});
