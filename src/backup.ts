@@ -29,7 +29,7 @@ export async function backupNativeHistory(cfg:Config,c:Conversation,all:Profile[
   // can still read its exact original account until RUN performs the first copy.
   // Use projection-free resolution so large compressed transcripts flow directly
   // into backupLocalNative's streaming verification without viewing size caps.
-  const reading=await resolveConversationNativeSourceAsync(cfg,c);
+  const reading=await resolveConversationNativeSourceAsync(cfg,c,{signal:options.signal,deadline:options.deadline});
   const source=all.find(p=>p.id===reading.profile && p.engine===c.engine);
   if(!source)throw Error('Backup: source profile missing '+reading.profile);
   return backupLocalNative(c,source,{...selected,path:path.join(root,'native',selected.id)},path.join(root,'transfer-receipts'),options);
@@ -300,7 +300,7 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
           const destFull = await copy(srcFull, relPosix.split("/").join(path.sep));
           const [st, sha256] = await Promise.all([
             fs.promises.stat(destFull),
-            fileDigest(destFull),
+            fileDigest(destFull, {signal, deadline}),
           ]);
           seen.add(relPosix);
           out.push({
@@ -493,7 +493,7 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
         manifest.push({
           path: path.relative(root, f).replaceAll("\\", "/"),
           bytes,
-          sha256: await fileDigest(f),
+          sha256: await fileDigest(f, {signal, deadline}),
         });
       }
     }

@@ -57,7 +57,29 @@ test('abort after worker result but before worker exit still rejects after actua
   assert.equal(closed,true);
 });
 
-test('workspace snapshot worker and exportBackup honor pre-start abort, mid-copy abort, and deadline without leaked files or WAL locks',async()=>{
+test('worker failure preserves BACKUP_TIMEOUT and BACKUP_ABORTED metadata across both race orders',async()=>{
+  // 1. Worker sends BACKUP_TIMEOUT failure BEFORE parent timer fires -> code survives.
+  const w1=new Worker("const {parentPort}=require('node:worker_threads');parentPort.postMessage({kind:'failure',message:'Backup export worker timeout',code:'BACKUP_TIMEOUT'});process.exit(1);",{eval:true,execArgv:[]});
+  const err1:any=await settleBackupExportWorker(w1).catch(e=>e);
+  assert.equal(err1.code,'BACKUP_TIMEOUT');
+  assert.match(err1.message,/timeout/i);
+
+  // 2. Worker sends BACKUP_ABORTED failure -> code and name survive.
+  const w2=new Worker("const {parentPort}=require('node:worker_threads');parentPort.postMessage({kind:'failure',message:'Backup export cancelled',name:'AbortError',code:'BACKUP_ABORTED'});process.exit(1);",{eval:true,execArgv:[]});
+  const err2:any=await settleBackupExportWorker(w2).catch(e=>e);
+  assert.equal(err2.code,'BACKUP_ABORTED');
+  assert.equal(err2.name,'AbortError');
+
+  // 3. Parent timeout fires BEFORE worker exits -> code is BACKUP_TIMEOUT.
+  const w3=new Worker("setInterval(()=>{},1000);",{eval:true,execArgv:[]});
+  const p3:{error?:Error}={};
+  const out3=settleBackupExportWorker(w3,undefined,p3);
+  setTimeout(()=>{p3.error??=Object.assign(Error('Backup export worker timeout'),{code:'BACKUP_TIMEOUT'});void w3.terminate();},15);
+  const err3:any=await out3.catch(e=>e);
+  assert.equal(err3.code,'BACKUP_TIMEOUT');
+});
+
+test('workspace snapshot worker and exportBackup honor pre-start abort, deterministic mid-copy abort, and deadline without leaked files or WAL locks',async()=>{
   assert(process.env.AW_TEST_ROOT);
   const root=fs.mkdtempSync(path.join(process.env.AW_TEST_ROOT,'lossless-workspace-cancel-'));
   const cfg:any={testMode:true,work:path.join(root,'work'),runtime:path.join(root,'runtime'),assets:path.join(root,'assets'),userRoot:path.join(root,'users'),cache:path.join(root,'cache')};
@@ -66,7 +88,7 @@ test('workspace snapshot worker and exportBackup honor pre-start abort, mid-copy
   const dbPath=path.join(cfg.runtime,'workspace.sqlite');
   const store=new Store(dbPath,{sqliteStorageWrites:false,eventBodyCompression:false});
   const c=store.create({engine:'codex',profile:'mock',cwd:root});
-  // Seed ~12 MB of WAL data so mid-copy cancellation exercises real backup steps.
+  // Seed ~12 MB of WAL data so mid-copy cancellation deterministically hits active backup steps.
   const payload='w'.repeat(4000);
   store.db.exec('BEGIN');
   try{
@@ -80,22 +102,39 @@ test('workspace snapshot worker and exportBackup honor pre-start abort, mid-copy
     const preAbort=new AbortController();
     preAbort.abort();
     const preDest=path.join(root,'pre-aborted.sqlite');
-    await assert.rejects(exportWorkspaceSnapshotWorker({source:dbPath,destination:preDest},{signal:preAbort.signal}),/cancel/i);
+    const preErr:any=await exportWorkspaceSnapshotWorker({source:dbPath,destination:preDest},{signal:preAbort.signal}).catch(e=>e);
+    assert.equal(preErr.code,'BACKUP_ABORTED');
     assert.equal(fs.existsSync(preDest),false);
 
-    // 2. Expired deadline before start creates no snapshot file.
+    // 2. Expired deadline before start creates no snapshot file and preserves BACKUP_TIMEOUT code.
     const expDest=path.join(root,'expired.sqlite');
-    await assert.rejects(exportWorkspaceSnapshotWorker({source:dbPath,destination:expDest},{deadline:Date.now()-1}),/timeout/i);
+    const expErr:any=await exportWorkspaceSnapshotWorker({source:dbPath,destination:expDest},{deadline:Date.now()-1}).catch(e=>e);
+    assert.equal(expErr.code,'BACKUP_TIMEOUT');
     assert.equal(fs.existsSync(expDest),false);
 
-    // 3. Mid-copy abort exits worker cleanly, leaves no locked handles, and releases WAL reader mark.
+    // 3. Deterministic mid-copy abort triggered on first observed active backup step (remainingPages > 0).
     const midDir=path.join(root,'mid-cancel');
     fs.mkdirSync(midDir,{recursive:true});
     const midDest=path.join(midDir,'workspace.sqlite');
     const midAbort=new AbortController();
-    const midTask=exportWorkspaceSnapshotWorker({source:dbPath,destination:midDest,rate:16},{signal:midAbort.signal});
-    setTimeout(()=>midAbort.abort(),15);
-    await assert.rejects(midTask,/cancel/i);
+    let sawActiveStep=false;
+    let observedRemaining=0;
+    const midErr:any=await exportWorkspaceSnapshotWorker(
+      {source:dbPath,destination:midDest,rate:16},
+      {
+        signal:midAbort.signal,
+        onSnapshotProgress:({remainingPages})=>{
+          if(!sawActiveStep&&remainingPages>0){
+            sawActiveStep=true;
+            observedRemaining=remainingPages;
+            midAbort.abort();
+          }
+        },
+      },
+    ).catch(e=>e);
+    assert.equal(sawActiveStep,true,'Abort must fire after first active SQLite backup step');
+    assert(observedRemaining>0,'Must abort while pages still remain to copy');
+    assert.equal(midErr.code,'BACKUP_ABORTED');
     // Must be immediately removable on Windows (proves worker exited and closed file handles).
     fs.rmSync(midDir,{recursive:true,force:true});
     assert.equal(fs.existsSync(midDir),false);
@@ -103,11 +142,30 @@ test('workspace snapshot worker and exportBackup honor pre-start abort, mid-copy
     const ckpt=store.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as any;
     assert.equal(ckpt.busy,0);
 
-    // 4. Full exportBackup aborted via AbortSignal cleans up backup-exports completely.
+    // 4. Deterministic mid-copy abort of full exportBackup cleans up backup-exports completely.
     const exportAbort=new AbortController();
-    const exportTask=exportBackup(cfg,store,undefined,exportAbort.signal);
-    setTimeout(()=>exportAbort.abort(),25);
-    await assert.rejects(exportTask,/abort|cancel/i);
+    let sawExportStep=false;
+    const origSnapshot=store.snapshot.bind(store);
+    store.snapshot=async(destination,control)=>{
+      await exportWorkspaceSnapshotWorker(
+        {source:dbPath,destination,rate:16},
+        {
+          ...control,
+          onSnapshotProgress:({remainingPages})=>{
+            if(!sawExportStep&&remainingPages>0){
+              sawExportStep=true;
+              exportAbort.abort();
+            }
+          },
+        },
+      );
+    };
+    try{
+      await assert.rejects(exportBackup(cfg,store,undefined,exportAbort.signal),/abort|cancel/i);
+    }finally{
+      store.snapshot=origSnapshot;
+    }
+    assert.equal(sawExportStep,true,'Full exportBackup abort must trigger during active workspace snapshot step');
     assert.deepEqual(fs.readdirSync(path.join(cfg.work,'backup-exports')),[]);
   }finally{
     store.close();

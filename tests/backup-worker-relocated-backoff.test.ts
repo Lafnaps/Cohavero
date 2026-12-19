@@ -4,12 +4,14 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import {createHash, randomUUID} from 'node:crypto';
+import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {DatabaseSync} from 'node:sqlite';
 import {Store} from '../src/store.ts';
 import {exportBackup} from '../src/backup.ts';
+import {fileDigest} from '../src/data-limits.ts';
+import {locateNativeSourceFileAsync, resolveConversationNativeSourceAsync} from '../src/native-read.ts';
 import {
   backupLocalNative,
   createNativeBackupCapture,
@@ -236,19 +238,22 @@ test('AUD-01/AUD-02: :memory: Store fallback and WAL-pinned snapshotContentStore
     checkMem.close();
   }
 
-  // 2. snapshotContentStore pins WAL read transaction under concurrent publishes and releases reader.
+  // 2. snapshotContentStore pins WAL read transaction under real concurrent publishes on incompressible data.
   const contentDbPath = path.join(root, 'content.sqlite');
   const refs = [];
-  for (let i = 0; i < 40; i++) {
-    refs.push(publishContentBuffer(contentDbPath, Buffer.from(`seed-object-${i}-` + 'a'.repeat(16_384))));
+  for (let i = 0; i < 96; i++) {
+    refs.push(publishContentBuffer(contentDbPath, randomBytes(128 * 1024)));
   }
   const storeId = refs[0].storeId;
-  let extraPublished = 0;
-  const writeTimer = setInterval(() => {
-    try {
-      publishContentBuffer(contentDbPath, Buffer.from(`concurrent-object-${++extraPublished}-` + 'b'.repeat(4096)));
-    } catch {}
-  }, 5);
+  let concurrentPublished = 0;
+  let snapshotActive = true;
+  const writeLoop = (async () => {
+    while (snapshotActive) {
+      publishContentBuffer(contentDbPath, randomBytes(8192));
+      concurrentPublished++;
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  })();
   const contentSnapPath = path.join(root, 'content-snapshot.sqlite');
   try {
     const proof = await snapshotContentStore(contentDbPath, contentSnapPath, refs, {
@@ -258,14 +263,160 @@ test('AUD-01/AUD-02: :memory: Store fallback and WAL-pinned snapshotContentStore
     assert.equal(proof.storeId, storeId);
     assert.equal(proof.objects, refs.length);
   } finally {
-    clearInterval(writeTimer);
+    snapshotActive = false;
+    await writeLoop;
   }
+  assert(concurrentPublished > 0, `Expected real concurrent content.sqlite publishes during active snapshot, got ${concurrentPublished}`);
   const verifyContentDb = new ContentStore(contentDbPath, {write: true, expectedStoreId: storeId});
   try {
     const ckpt = verifyContentDb.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as any;
     assert.equal(ckpt.busy, 0, 'Content WAL reader must be released after snapshotContentStore');
   } finally {
     verifyContentDb.close();
+  }
+});
+
+test('R2-01: Store opened with relative databasePath snapshots and exports cleanly via worker', async () => {
+  const root = mkTmp('relative-db-path');
+  const scriptPath = path.join(root, 'run-relative-export.mts');
+  const storeModuleUrl = new URL('../src/store.ts', import.meta.url).href;
+  const backupModuleUrl = new URL('../src/backup.ts', import.meta.url).href;
+  fs.writeFileSync(
+    scriptPath,
+    `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {Store} from ${JSON.stringify(storeModuleUrl)};
+import {exportBackup} from ${JSON.stringify(backupModuleUrl)};
+
+const root = process.cwd();
+const cfg: any = {
+  testMode: true,
+  work: path.join(root, 'work'),
+  cache: path.join(root, 'cache'),
+  runtime: path.join(root, 'runtime'),
+  assets: path.join(root, 'assets'),
+  projects: path.join(root, 'projects'),
+  userRoot: path.join(root, 'profiles'),
+  databasePath: path.join('runtime', 'workspace.sqlite'),
+};
+for (const dir of [cfg.work, cfg.cache, cfg.runtime, cfg.assets, cfg.projects, cfg.userRoot]) {
+  fs.mkdirSync(dir, {recursive: true});
+}
+fs.writeFileSync(path.join(cfg.assets, 'index.html'), '<html>ok</html>');
+
+const relDbPath = path.join('runtime', 'workspace.sqlite');
+assert.equal(path.isAbsolute(relDbPath), false);
+const store = new Store(relDbPath, {sqliteStorageWrites: false, eventBodyCompression: false});
+try {
+  assert.equal(path.isAbsolute(store.databasePath), true);
+  store.create({engine: 'codex', profile: '.codex', cwd: root});
+  const directSnap = path.join(root, 'direct-snap.sqlite');
+  await store.snapshot(directSnap, {deadline: Date.now() + 30_000});
+  const check = new DatabaseSync(directSnap, {readOnly: true});
+  try {
+    assert.equal((check.prepare('PRAGMA quick_check').get() as any).quick_check, 'ok');
+    assert.equal((check.prepare('SELECT count(*) AS n FROM conversations').get() as any).n, 1);
+  } finally {
+    check.close();
+  }
+  const exported = await exportBackup(cfg, store);
+  assert.equal(fs.existsSync(path.join(exported.root, 'workspace.sqlite')), true);
+  assert.equal(fs.existsSync(path.join(exported.root, 'manifest.json')), true);
+} finally {
+  store.close();
+}
+console.log('RELATIVE_EXPORT_OK');
+`,
+  );
+  try {
+    const tsxImport = import.meta.resolve('tsx');
+    const {stdout} = await promisify(execFile)(
+      process.execPath,
+      ['--import', tsxImport, scriptPath],
+      {cwd: root, windowsHide: true, timeout: 60_000},
+    );
+    assert.match(stdout, /RELATIVE_EXPORT_OK/);
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('R2-02: abort and deadline interrupt async native directory walk and streaming fileDigest and close handles', async () => {
+  const root = mkTmp('r2-02-abort-walk-digest');
+  try {
+    // 1. Native directory traversal aborts mid-walk and respects expired deadline (including fallback).
+    const profileDir = path.join(root, '.codex');
+    const sessionsDir = path.join(profileDir, 'sessions');
+    for (let i = 0; i < 60; i++) {
+      const sub = path.join(sessionsDir, '2026', '10', String(i).padStart(2, '0'));
+      fs.mkdirSync(sub, {recursive: true});
+      fs.writeFileSync(path.join(sub, 'filler.txt'), 'x');
+    }
+    const targetId = randomUUID();
+    const profile = makeProfile('.codex', profileDir);
+
+    const walkAbort = new AbortController();
+    const origReaddir = fs.promises.readdir;
+    let readdirCount = 0;
+    (fs.promises as any).readdir = async (...args: any[]) => {
+      readdirCount++;
+      if (readdirCount === 5) walkAbort.abort();
+      return (origReaddir as any).apply(fs.promises, args);
+    };
+    try {
+      const walkErr = await locateNativeSourceFileAsync(profile, targetId, {signal: walkAbort.signal}).catch((e) => e);
+      assert.equal(walkErr.code, 'BACKUP_ABORTED');
+      assert(readdirCount >= 5 && readdirCount < 50, `Expected early abort during walk, saw ${readdirCount} readdirs`);
+    } finally {
+      (fs.promises as any).readdir = origReaddir;
+    }
+
+    const deadlineWalkErr = await resolveConversationNativeSourceAsync(
+      {userRoot: root},
+      makeConversation(randomUUID(), targetId, '.codex'),
+      {deadline: Date.now() - 1},
+    ).catch((e) => e);
+    assert.equal(deadlineWalkErr.code, 'BACKUP_TIMEOUT');
+
+    // 2. Streaming fileDigest aborts mid-hash on a large file and closes OS file descriptor cleanly.
+    const bigFile = path.join(root, 'large-file.bin');
+    fs.writeFileSync(bigFile, randomBytes(16 * 1024 * 1024));
+    const digestAbort = new AbortController();
+    const origCreateReadStream = fs.createReadStream;
+    let chunksSeen = 0;
+    (fs as any).createReadStream = (...args: any[]) => {
+      const stream = (origCreateReadStream as any).apply(fs, args);
+      const origIter = stream[Symbol.asyncIterator].bind(stream);
+      stream[Symbol.asyncIterator] = async function* () {
+        for await (const chunk of origIter()) {
+          chunksSeen++;
+          if (chunksSeen === 2) digestAbort.abort();
+          yield chunk;
+        }
+      };
+      return stream;
+    };
+    try {
+      const digestErr = await fileDigest(bigFile, {signal: digestAbort.signal}).catch((e) => e);
+      assert.equal(digestErr.code, 'BACKUP_ABORTED');
+      assert(chunksSeen >= 2 && chunksSeen < 200, `Expected early abort during fileDigest, saw ${chunksSeen} chunks`);
+    } finally {
+      (fs as any).createReadStream = origCreateReadStream;
+    }
+
+    // Immediate deletion on Windows proves the file handle was closed before fileDigest settled.
+    fs.rmSync(bigFile, {force: true});
+    assert.equal(fs.existsSync(bigFile), false);
+
+    const expiredFile = path.join(root, 'expired.bin');
+    fs.writeFileSync(expiredFile, Buffer.from('abc'));
+    const expDigestErr = await fileDigest(expiredFile, {deadline: Date.now() - 1}).catch((e) => e);
+    assert.equal(expDigestErr.code, 'BACKUP_TIMEOUT');
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
   }
 });
 

@@ -102,7 +102,14 @@ export class Store {
   readonly dispatchPolicy: StoreOptions;
   private mutationListeners = new Set<(event: StoreMutationEvent) => void>();
   private geminiContextCache = new Map<string, CachedGeminiContext | null>();
+  private readonly resolvedFile: string | null;
   constructor(private file: string, options: StoreOptions = {}) {
+    const isMemory =
+      !file ||
+      file === ":memory:" ||
+      file.startsWith("file::memory:") ||
+      (file.startsWith("file:") && /[?&]mode=memory(?:&|$)/i.test(file));
+    this.resolvedFile = isMemory ? null : path.resolve(file);
     this.dispatchPolicy = {
       ...(options.eventBodyCompression !== undefined ? {eventBodyCompression: options.eventBodyCompression} : {}),
       ...(options.sqliteStorageWrites !== undefined ? {sqliteStorageWrites: options.sqliteStorageWrites} : {}),
@@ -1093,11 +1100,14 @@ export class Store {
       .run(id, JSON.stringify(state));
   }
   get databasePath(): string {
-    return this.file;
+    return this.resolvedFile ?? this.file;
   }
   async snapshot(destination: string, control?: BackupExportControl) {
-    if (this.file && this.file !== ":memory:" && !this.file.startsWith("file::memory:")) {
-      await exportWorkspaceSnapshotWorker({source: this.file, destination}, control);
+    if (this.resolvedFile) {
+      await exportWorkspaceSnapshotWorker(
+        {source: this.resolvedFile, destination: path.resolve(destination)},
+        control,
+      );
       return;
     }
     const checkInMemoryControl = () => {

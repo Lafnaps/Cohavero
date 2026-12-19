@@ -22,6 +22,9 @@ const cancelFlag = workerData?.cancelBuffer instanceof SharedArrayBuffer
   ? new Int32Array(workerData.cancelBuffer)
   : null;
 
+const ALLOWED_ERROR_CODES = new Set(['BACKUP_TIMEOUT', 'BACKUP_ABORTED']);
+const ALLOWED_ERROR_NAMES = new Set(['AbortError', 'Error']);
+
 function checkControl(deadline) {
   if (cancelFlag && Atomics.load(cancelFlag, 0) !== 0) {
     throw Object.assign(Error('Backup export cancelled'), { name: 'AbortError', code: 'BACKUP_ABORTED' });
@@ -64,6 +67,14 @@ try {
         rate,
         progress: (info) => {
           if (info && Number.isSafeInteger(info.totalPages)) totalPages = info.totalPages;
+          if (request.reportProgress === true && info &&
+              Number.isSafeInteger(info.remainingPages) && Number.isSafeInteger(info.totalPages)) {
+            parentPort.postMessage({
+              kind: 'snapshot_progress',
+              remainingPages: info.remainingPages,
+              totalPages: info.totalPages,
+            });
+          }
           checkControl(request.deadline);
         },
       });
@@ -95,7 +106,12 @@ try {
   checkControl(request.deadline);
   parentPort.postMessage({ kind: 'result', value });
 } catch (error) {
-  parentPort?.postMessage({ kind: 'failure', message: String(error?.message || error) });
+  parentPort?.postMessage({
+    kind: 'failure',
+    message: String(error?.message || error),
+    ...(typeof error?.code === 'string' && ALLOWED_ERROR_CODES.has(error.code) ? { code: error.code } : {}),
+    ...(typeof error?.name === 'string' && ALLOWED_ERROR_NAMES.has(error.name) ? { name: error.name } : {}),
+  });
   process.exitCode = 1;
 } finally {
   await unregister();

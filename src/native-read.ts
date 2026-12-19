@@ -28,17 +28,38 @@ export function locateNativeSourceFile(profile:Profile,id:string):{file:string;c
   return {file:compressed[0],compressed:true};
 }
 
+export interface NativeLocateControl {
+  signal?: AbortSignal;
+  deadline?: number;
+}
+function checkNativeLocateControl(options?: NativeLocateControl): void {
+  if (options?.signal?.aborted) {
+    throw Object.assign(Error('Backup request aborted by client'), {name: 'AbortError', code: 'BACKUP_ABORTED'});
+  }
+  if (options?.deadline !== undefined && Date.now() >= options.deadline) {
+    throw Object.assign(Error('Backup export timeout'), {code: 'BACKUP_TIMEOUT'});
+  }
+}
+
 /** Async variant of locateNativeSourceFile to avoid blocking the manager event loop during backup. */
-export async function locateNativeSourceFileAsync(profile:Profile,id:string):Promise<{file:string;compressed:boolean}> {
+export async function locateNativeSourceFileAsync(
+  profile:Profile,
+  id:string,
+  options?:NativeLocateControl,
+):Promise<{file:string;compressed:boolean}> {
+  checkNativeLocateControl(options);
   if(profile.engine==='gemini')throw Object.assign(Error('Gemini original is opaque SQLite; use retained ACP observations'),{code:'NATIVE_FORMAT_UNSUPPORTED'});
   if(!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))throw Error('Invalid history ID');
   const root=path.join(profile.path,profile.engine==='codex'?'sessions':'projects');
   const plain:string[]=[],compressed:string[]=[];
   async function walk(dir:string) {
+    checkNativeLocateControl(options);
     let entries:fs.Dirent[];
     try { entries = await fs.promises.readdir(dir,{withFileTypes:true}); }
     catch(error:any){ if(error?.code==='ENOENT')return; throw error; }
+    checkNativeLocateControl(options);
     for(const entry of entries) {
+      checkNativeLocateControl(options);
       if(entry.isSymbolicLink())continue;
       const name=path.join(dir,entry.name);
       if(entry.isDirectory())await walk(name);
@@ -47,6 +68,7 @@ export async function locateNativeSourceFileAsync(profile:Profile,id:string):Pro
     }
   }
   await walk(root);
+  checkNativeLocateControl(options);
   if(plain.length===1)return {file:plain[0],compressed:false};
   if(plain.length>1||compressed.length>1)throw Error('Multiple files found for the same session');
   if(!compressed.length)throw Object.assign(Error('Saved session file is missing on the server'),{code:'NATIVE_HISTORY_MISSING'});
@@ -101,10 +123,13 @@ function resolveWithCanonicalFallback<T>(
 async function resolveWithCanonicalFallbackAsync<T>(
   c:Conversation,
   probe:(profileId:string)=>Promise<T>,
+  options?:NativeLocateControl,
 ):Promise<{result:T;profile:string}> {
+  checkNativeLocateControl(options);
   if(c.engine==='gemini')throw Object.assign(Error('Gemini original is opaque SQLite; no JSONL/profile fallback'),{code:'NATIVE_FORMAT_UNSUPPORTED'});
   try{return {result:await probe(c.profile),profile:c.profile};}
   catch(error:any){
+    checkNativeLocateControl(options);
     if(error.code!=='NATIVE_HISTORY_MISSING'||c.runFile||c.nativePath||!c.project||!c.entity)throw error;
     let binding:any;
     try{binding=JSON.parse(c.canonicalBinding||'');}catch{throw error;}
@@ -123,9 +148,15 @@ export function resolveConversationNativeSource(cfg:{userRoot:string},c:Conversa
 }
 
 /** Async variant of resolveConversationNativeSource for non-blocking backup exports. */
-export async function resolveConversationNativeSourceAsync(cfg:{userRoot:string},c:Conversation) {
-  const {result,profile}=await resolveWithCanonicalFallbackAsync(c,(id)=>
-    locateNativeSourceFileAsync({id,engine:c.engine,path:path.join(cfg.userRoot,id),hasLogin:false,model:'',effort:''},c.nativeId!),
+export async function resolveConversationNativeSourceAsync(
+  cfg:{userRoot:string},
+  c:Conversation,
+  options?:NativeLocateControl,
+) {
+  const {result,profile}=await resolveWithCanonicalFallbackAsync(
+    c,
+    (id)=>locateNativeSourceFileAsync({id,engine:c.engine,path:path.join(cfg.userRoot,id),hasLogin:false,model:'',effort:''},c.nativeId!,options),
+    options,
   );
   return {...result,profile};
 }

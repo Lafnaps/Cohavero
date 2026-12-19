@@ -4,14 +4,26 @@ import type {CanonicalBackup} from './storage-backup.ts';
 import type {SqliteBackupClosure} from './sqlite-storage-backup.ts';
 
 type CanonicalRequest={operation:'canonical';snapshot:string;root:string;dataRoot:string;inventory:{original:string;relative:string}[];deadline?:number};
-type WorkspaceSnapshotRequest={operation:'workspace_snapshot';source:string;destination:string;deadline?:number;rate?:number};
+type WorkspaceSnapshotRequest={operation:'workspace_snapshot';source:string;destination:string;deadline?:number;rate?:number;reportProgress?:boolean};
 type Request=CanonicalRequest|WorkspaceSnapshotRequest;
-export interface BackupExportControl {signal?:AbortSignal;timeoutMs?:number;deadline?:number;}
+export interface BackupExportControl {
+  signal?:AbortSignal;
+  timeoutMs?:number;
+  deadline?:number;
+  onSnapshotProgress?:(info:{remainingPages:number;totalPages:number})=>void;
+}
 export const BACKUP_EXPORT_BUDGET_MS=40*60*1000;
 const WORKER_GRACEFUL_STOP_MS=150;
+const ALLOWED_WORKER_ERROR_CODES=new Set(['BACKUP_TIMEOUT','BACKUP_ABORTED']);
+const ALLOWED_WORKER_ERROR_NAMES=new Set(['AbortError','Error']);
 
 /** A message is not completion: the owning exporter may clean up only after exit. */
-export function settleBackupExportWorker<T>(worker:Worker,traceId?:string,primary:{error?:Error}={}):Promise<T> {
+export function settleBackupExportWorker<T>(
+  worker:Worker,
+  traceId?:string,
+  primary:{error?:Error}={},
+  onSnapshotProgress?:(info:{remainingPages:number;totalPages:number})=>void,
+):Promise<T> {
   return new Promise((resolve,reject)=>{
     let received=false,result:T;
     const phases=new Map<string,ReturnType<typeof diagnosticPhase>>();
@@ -26,10 +38,19 @@ export function settleBackupExportWorker<T>(worker:Worker,traceId?:string,primar
         (message.bytes===undefined||Number.isSafeInteger(message.bytes)&&message.bytes>=0)&&
         Number.isFinite(message.durationMs)&&message.durationMs>=0) {
         diagnosticEvent(message.name,{traceId,count:message.count,bytes:message.bytes,durationMs:message.durationMs});
+      } else if(message?.kind==='snapshot_progress'&&
+        Number.isSafeInteger(message.remainingPages)&&message.remainingPages>=0&&
+        Number.isSafeInteger(message.totalPages)&&message.totalPages>=0) {
+        try { onSnapshotProgress?.({remainingPages:message.remainingPages,totalPages:message.totalPages}); } catch {}
       } else if(message?.kind==='result') {
         if(received)primary.error??=Error('Backup worker returned multiple results');
         received=true;result=message.value;
-      } else if(message?.kind==='failure')primary.error??=Error(String(message.message||'Backup export worker failed'));
+      } else if(message?.kind==='failure') {
+        const err=Error(String(message.message||'Backup export worker failed')) as Error & {code?:string};
+        if(typeof message.name==='string'&&ALLOWED_WORKER_ERROR_NAMES.has(message.name))err.name=message.name;
+        if(typeof message.code==='string'&&ALLOWED_WORKER_ERROR_CODES.has(message.code))err.code=message.code;
+        primary.error??=err;
+      }
     });
     worker.once('error',error=>{primary.error??=error instanceof Error?error:Error(String(error));});
     worker.once('exit',code=>{
@@ -73,7 +94,7 @@ async function run<T>(request:Request,control:BackupExportControl={}) {
   control.signal?.addEventListener('abort',abort,{once:true});
   if(control.signal?.aborted)abort();
   try {
-    return await settleBackupExportWorker<T>(worker,traceId,primary);
+    return await settleBackupExportWorker<T>(worker,traceId,primary,control.onSnapshotProgress);
   }finally{
     clearTimeout(timer);
     if(forceKillTimer)clearTimeout(forceKillTimer);
@@ -85,7 +106,12 @@ export function exportWorkspaceSnapshotWorker(
   control?:BackupExportControl,
 ) {
   return run<{destination:string;totalPages:number}>(
-    {operation:'workspace_snapshot',...request,deadline:control?.deadline??Date.now()+(control?.timeoutMs??BACKUP_EXPORT_BUDGET_MS)},
+    {
+      operation:'workspace_snapshot',
+      ...request,
+      ...(control?.onSnapshotProgress?{reportProgress:true}:{}),
+      deadline:control?.deadline??Date.now()+(control?.timeoutMs??BACKUP_EXPORT_BUDGET_MS),
+    },
     control,
   );
 }
