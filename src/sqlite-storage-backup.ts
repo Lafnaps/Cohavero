@@ -39,8 +39,8 @@ export interface SqliteBackupClosure {
 /** Copy exactly the committed prefix, not the provider's later tail. Archive
  * writers only append; no truncation or overwrite is a permitted operation. */
 async function copyPrefix(file:string,target:string,bytes:number,sealed:boolean,sha256:string|undefined,
-  identities:{dev:string;ino:string}[],deadline:number) {
-  checkContentOperation({deadline});noLinks(file);
+  identities:{dev:string;ino:string}[],deadline:number,validate?:()=>void) {
+  checkContentOperation({deadline,validate});noLinks(file);
   if(sealed&&file.endsWith('.cvo')){
     const desc=inspectEncodedFile(file);
     if(desc.logicalBytes!==bytes||sha256&&desc.logicalSha256!==sha256)throw Error('Compressed archive logical identity mismatch');
@@ -49,7 +49,7 @@ async function copyPrefix(file:string,target:string,bytes:number,sealed:boolean,
       const before=await input.stat({bigint:true}),physBytes=Number(before.size);
       if(!before.isFile()||physBytes!==desc.storedBytes||identities.some(id=>!sameFileIdentity(before,id)))throw Error('Compressed archive physical identity changed');
       output=await fs.promises.open(target,'wx');const physHash=createHash('sha256'),buffer=Buffer.alloc(Math.min(1048576,physBytes)||1);let at=0;
-      while(at<physBytes){checkContentOperation({deadline});const n=(await input.read(buffer,0,Math.min(buffer.length,physBytes-at),at)).bytesRead;if(!n)throw Error('Compressed archive short read');physHash.update(buffer.subarray(0,n));let written=0;while(written<n){const count=(await output.write(buffer,written,n-written,at+written)).bytesWritten;if(!count)throw Error('Archive copy made no progress');written+=count;}at+=n;}
+      while(at<physBytes){checkContentOperation({deadline,validate});const n=(await input.read(buffer,0,Math.min(buffer.length,physBytes-at),at)).bytesRead;if(!n)throw Error('Compressed archive short read');physHash.update(buffer.subarray(0,n));let written=0;while(written<n){const count=(await output.write(buffer,written,n-written,at+written)).bytesWritten;if(!count)throw Error('Archive copy made no progress');written+=count;}at+=n;}
       await output.sync();await output.close();output=undefined;
       const targetDesc=inspectEncodedFile(target);if(targetDesc.logicalBytes!==bytes||targetDesc.logicalSha256!==desc.logicalSha256)throw Error('Copied compressed archive logical mismatch');
       noLinks(file);const after=await input.stat({bigint:true}),current=fs.statSync(file,{bigint:true});
@@ -63,7 +63,7 @@ async function copyPrefix(file:string,target:string,bytes:number,sealed:boolean,
     if(!before.isFile()||before.size<BigInt(bytes)||sealed&&before.size!==BigInt(bytes)||
       identities.some(id=>!sameFileIdentity(before,id)))throw Error('Archive source/prefix identity changed');
     output=await fs.promises.open(target,'wx');const hash=createHash('sha256'),buffer=Buffer.alloc(Math.min(1048576,bytes)||1);let at=0;
-    while(at<bytes){checkContentOperation({deadline});const n=(await input.read(buffer,0,Math.min(buffer.length,bytes-at),at)).bytesRead;if(!n)throw Error('Archive prefix short read');hash.update(buffer.subarray(0,n));let written=0;while(written<n){const count=(await output.write(buffer,written,n-written,at+written)).bytesWritten;if(!count)throw Error('Archive copy made no progress');written+=count;}at+=n;}
+    while(at<bytes){checkContentOperation({deadline,validate});const n=(await input.read(buffer,0,Math.min(buffer.length,bytes-at),at)).bytesRead;if(!n)throw Error('Archive prefix short read');hash.update(buffer.subarray(0,n));let written=0;while(written<n){const count=(await output.write(buffer,written,n-written,at+written)).bytesWritten;if(!count)throw Error('Archive copy made no progress');written+=count;}at+=n;}
     await output.sync();await output.close();output=undefined;
     const hashValue=hash.digest('hex');if(sha256&&hashValue!==sha256)throw Error('Sealed archive checksum differs');
     noLinks(file);const after=await input.stat({bigint:true}),current=fs.statSync(file,{bigint:true});
@@ -74,7 +74,8 @@ async function copyPrefix(file:string,target:string,bytes:number,sealed:boolean,
 }
 /** The DB is the completed main backup. Content is append-only in format1, so
  * a later content snapshot is safe only after exact roots/UUID verification. */
-export async function exportSqliteStorage(db:DatabaseSync,root:string,dataRoot:string,deadline:number):Promise<SqliteBackupClosure> {
+export async function exportSqliteStorage(db:DatabaseSync,root:string,dataRoot:string,deadline:number,validate?:()=>void):Promise<SqliteBackupClosure> {
+  checkContentOperation({deadline,validate});
   const references:TypedStorageRoot[]=[];
   for(const row of enumerateStorageReferences(db))if(row.ref.version===4||row.ref.version===5||row.ref.format==='cohavero-sqlite'||row.ref.format==='cohavero-native-archive'){
     validateTyped(row.ref);
@@ -94,7 +95,7 @@ export async function exportSqliteStorage(db:DatabaseSync,root:string,dataRoot:s
     const relative='cold/cold-history.sqlite';
     const proof=await snapshotColdHistoryStore(expectedColdSource,path.join(root,relative),{
       mainUuid:coldBinding.main_uuid,coldUuid:coldBinding.cold_uuid,generation:coldBinding.generation,indexSha256:coldBinding.index_sha256,
-    },{deadline});
+    },{deadline,validate});
     result.coldStore={
       original:coldBinding.database_path,relative,mainUuid:coldBinding.main_uuid,coldUuid:coldBinding.cold_uuid,
       generation:coldBinding.generation,indexSha256:coldBinding.index_sha256,
@@ -114,13 +115,13 @@ export async function exportSqliteStorage(db:DatabaseSync,root:string,dataRoot:s
     if(path.resolve(original)!==source)throw Error('Main content store path differs');
     if(content.some(r=>path.resolve(r.database)!==source||r.database!==original||r.storeId!==storeId))throw Error('Conflicting authoritative content store');
     noLinks(source);fs.mkdirSync(path.join(root,'content'));
-    const relative='content/content.sqlite',proof=await snapshotContentStore(source,path.join(root,relative),content,{deadline,expectedStoreId:storeId});
+    const relative='content/content.sqlite',proof=await snapshotContentStore(source,path.join(root,relative),content,{deadline,expectedStoreId:storeId,validate});
     if(proof.storeId!==storeId)throw Error('Main/content snapshot UUID differs');
     result.stores.push({original,relative,storeId,objects:proof.objects,logicalBytes:proof.logicalBytes});
   }
   const archives=new Map<string,{file:string;archiveId:string;bytes:number;sealed:boolean;sha256?:string;identities:{dev:string;ino:string}[];refs:StorageRef[]}>();
   const add=(file:string,archiveId:string,bytes:number,sealed:boolean,sha256:string|undefined,identity?:{dev:string;ino:string},ref?:StorageRef)=>{
-    checkContentOperation({deadline});if(!Number.isSafeInteger(bytes)||bytes<0)throw Error('Invalid archive backup bound');
+    checkContentOperation({deadline,validate});if(!Number.isSafeInteger(bytes)||bytes<0)throw Error('Invalid archive backup bound');
     contained(path.resolve(dataRoot,'../archive/native'),file);const key=file+'\0'+archiveId;
     let row=archives.get(key);if(!row){row={file,archiveId,bytes,sealed,sha256,identities:[],refs:[]};archives.set(key,row);}
     else {
@@ -152,10 +153,10 @@ export async function exportSqliteStorage(db:DatabaseSync,root:string,dataRoot:s
   for(const row of archives.values()){
     const extension=row.file.endsWith('.jsonl.cvo')?'.jsonl.cvo':(/^\.[a-zA-Z0-9]{1,12}$/.test(path.extname(row.file))?path.extname(row.file):'.bin');
     const relative='native-archives/'+digest(row.file+'\0'+row.archiveId)+extension,target=path.join(root,relative);
-    const copied=await copyPrefix(row.file,target,row.bytes,row.sealed,row.sha256,row.identities,deadline);
+    const copied=await copyPrefix(row.file,target,row.bytes,row.sealed,row.sha256,row.identities,deadline,validate);
     const sha256=copied.sha256;
     const seen=new Set<string>();
-    for(const ref of row.refs){checkContentOperation({deadline});const value=ref as any,key=JSON.stringify([value.archiveOffset,value.logicalBytes,value.logicalSha256]);if(seen.has(key))continue;seen.add(key);
+    for(const ref of row.refs){checkContentOperation({deadline,validate});const value=ref as any,key=JSON.stringify([value.archiveOffset,value.logicalBytes,value.logicalSha256]);if(seen.has(key))continue;seen.add(key);
       if(value.archiveOffset===0&&value.logicalBytes===row.bytes){if(value.logicalSha256!==sha256)throw Error('Whole archive root differs');}
       else verifyEncodedFile({...value,file:target});
     }

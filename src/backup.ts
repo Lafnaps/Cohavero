@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { profiles } from "./catalog.ts";
 import { modelConnections } from "./models.ts";
 import { backupLocalNative, nativeBackupRequirements, createNativeBackupCapture, type NativeBackupOptions } from "./backup-local-native.ts";
-import { resolveConversationNativeSource } from "./native-read.ts";
+import { resolveConversationNativeSourceAsync } from "./native-read.ts";
 import {backupGeminiNative} from './backup-gemini-native.ts';
 import { fileDigest } from "./data-limits.ts";
 import {exportCanonicalStorageWorker,BACKUP_EXPORT_BUDGET_MS} from './backup-export-worker.ts';
@@ -29,7 +29,7 @@ export async function backupNativeHistory(cfg:Config,c:Conversation,all:Profile[
   // can still read its exact original account until RUN performs the first copy.
   // Use projection-free resolution so large compressed transcripts flow directly
   // into backupLocalNative's streaming verification without viewing size caps.
-  const reading=resolveConversationNativeSource(cfg,c);
+  const reading=await resolveConversationNativeSourceAsync(cfg,c);
   const source=all.find(p=>p.id===reading.profile && p.engine===c.engine);
   if(!source)throw Error('Backup: source profile missing '+reading.profile);
   return backupLocalNative(c,source,{...selected,path:path.join(root,'native',selected.id)},path.join(root,'transfer-receipts'),options);
@@ -182,9 +182,14 @@ function verifyHistoryCatalogStateForBackup(cfg: Config, snapshot: DatabaseSync)
 }
 
 async function writeExport(cfg:Config,store:Store,root:string,deadline:number,signal?:AbortSignal) {
-  const checkAborted=()=>{if(signal?.aborted)throw Object.assign(Error('Backup request aborted by client'),{code:'BACKUP_ABORTED'});};
+  const checkAborted=()=>{
+    if(signal?.aborted)throw Object.assign(Error('Backup request aborted by client'),{code:'BACKUP_ABORTED'});
+    if(Date.now()>deadline)throw Object.assign(Error('Backup export timeout'),{code:'BACKUP_TIMEOUT'});
+  };
   checkAborted();
-  await backupDiagnosticAsync('backup.workspace.snapshot',()=>store.snapshot(path.join(root, "workspace.sqlite")));
+  const workspaceSnapshotDest=path.join(root, "workspace.sqlite");
+  await backupDiagnosticAsync('backup.workspace.snapshot',()=>store.snapshot(workspaceSnapshotDest,{signal,deadline}));
+  checkAborted();
   const baselines = {present: false as const};
   let historyCatalog: {present: false} = {present: false};
   const snapshot = new DatabaseSync(path.join(root, "workspace.sqlite"), {
@@ -222,7 +227,9 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
     return to;
   }
   async function tree(from: string, to: string, skip = new Set<string>()) {
+    checkAborted();
     for (const d of await fs.promises.readdir(from, { withFileTypes: true })) {
+      checkAborted();
       if (skip.has(d.name) || d.isSymbolicLink()) continue;
       const a = path.join(from, d.name),
         b = path.join(to, d.name);
@@ -256,8 +263,8 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
       engineRefs.push({ id: r.id, engine: r.engine, ...r.backup });
     }
   }
-  fs.mkdirSync(path.join(root, "engines"), { recursive: true });
-  fs.writeFileSync(
+  await fs.promises.mkdir(path.join(root, "engines"), { recursive: true });
+  await fs.promises.writeFile(
     path.join(root, "engines", "index.json"),
     JSON.stringify(engineRefs, null, 2),
   );
@@ -277,6 +284,7 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
       seen: Set<string>,
     ) => {
       for (const entry of await fs.promises.readdir(srcDir, { withFileTypes: true })) {
+        checkAborted();
         if (
           entry.isSymbolicLink() ||
           entry.name.startsWith(".staging-") ||
@@ -359,17 +367,19 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
     }
   }
   if (s5ManifestEntries.length) {
-    fs.writeFileSync(
+    await fs.promises.writeFile(
       path.join(root, "engines", "s5-manifest.json"),
       JSON.stringify({ version: 1, engines: s5ManifestEntries }, null, 2),
     );
   }
   });
+  checkAborted();
   await backupDiagnosticAsync('backup.model_config.copy',async()=>{for (const connection of modelConnections(cfg))
     await copy(
       path.join(cfg.userRoot, connection.profile, "config.toml"),
       path.join("native", connection.profile, "config.toml"),
     );});
+  checkAborted();
   await backupDiagnosticAsync('backup.runtime_state.copy',async()=>{for (const name of [
     "model-connections.json",
     "entity-creations",
@@ -378,6 +388,7 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
     "task-generations",
     "event-bodies",
   ]) {
+    checkAborted();
     const from = path.join(name === "event-bodies" ? path.dirname(workspaceDatabase(cfg)) : cfg.runtime, name);
     if (fs.existsSync(from)) {
       if (fs.statSync(from).isDirectory())
@@ -386,9 +397,11 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
     }
   }
   });
+  checkAborted();
   const canonical=await backupDiagnosticAsync('backup.canonical_storage.export',()=>exportCanonicalStorageWorker({
-    snapshot:path.join(root,'workspace.sqlite'),root,dataRoot:path.dirname(workspaceDatabase(cfg)),inventory,
-  },{deadline}));
+    snapshot:workspaceSnapshotDest,root,dataRoot:path.dirname(workspaceDatabase(cfg)),inventory,
+  },{signal,deadline}));
+  checkAborted();
   const canonicalStorage=canonical.canonicalStorage;
   inventory=canonical.inventory;
   const remoteNative:unknown[]=[];
@@ -431,11 +444,12 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
     ]),
   ));
   await backupDiagnosticAsync('backup.web.copy',()=>tree(cfg.assets, "web"));
-  fs.writeFileSync(
+  checkAborted();
+  await fs.promises.writeFile(
     path.join(root, "config.json"),
     JSON.stringify(cfg, null, 2),
   );
-  fs.writeFileSync(
+  await fs.promises.writeFile(
     path.join(root, "restore-map.json"),
     JSON.stringify(
       {
@@ -470,12 +484,12 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
   const manifest: any[] = [];
   async function scan(dir: string) {
     checkAborted();
-    for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+    for (const d of await fs.promises.readdir(dir, { withFileTypes: true })) {
       checkAborted();
       const f = path.join(dir, d.name);
       if (d.isDirectory()) await scan(f);
       else {
-        const bytes = fs.statSync(f).size;
+        const bytes = (await fs.promises.stat(f)).size;
         manifest.push({
           path: path.relative(root, f).replaceAll("\\", "/"),
           bytes,
@@ -485,7 +499,8 @@ async function writeExport(cfg:Config,store:Store,root:string,deadline:number,si
     }
   }
   await backupDiagnosticAsync('backup.manifest.hash',()=>scan(root));
-  fs.writeFileSync(
+  checkAborted();
+  await fs.promises.writeFile(
     path.join(root, "manifest.json"),
     JSON.stringify({ version: 1, files: manifest }, null, 2),
   );

@@ -28,6 +28,31 @@ export function locateNativeSourceFile(profile:Profile,id:string):{file:string;c
   return {file:compressed[0],compressed:true};
 }
 
+/** Async variant of locateNativeSourceFile to avoid blocking the manager event loop during backup. */
+export async function locateNativeSourceFileAsync(profile:Profile,id:string):Promise<{file:string;compressed:boolean}> {
+  if(profile.engine==='gemini')throw Object.assign(Error('Gemini original is opaque SQLite; use retained ACP observations'),{code:'NATIVE_FORMAT_UNSUPPORTED'});
+  if(!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))throw Error('Invalid history ID');
+  const root=path.join(profile.path,profile.engine==='codex'?'sessions':'projects');
+  const plain:string[]=[],compressed:string[]=[];
+  async function walk(dir:string) {
+    let entries:fs.Dirent[];
+    try { entries = await fs.promises.readdir(dir,{withFileTypes:true}); }
+    catch(error:any){ if(error?.code==='ENOENT')return; throw error; }
+    for(const entry of entries) {
+      if(entry.isSymbolicLink())continue;
+      const name=path.join(dir,entry.name);
+      if(entry.isDirectory())await walk(name);
+      else if(profile.engine==='codex'?entry.name.endsWith('-'+id+'.jsonl'):entry.name===id+'.jsonl')plain.push(name);
+      else if(profile.engine==='codex' && entry.name.endsWith('-'+id+'.jsonl.zst'))compressed.push(name);
+    }
+  }
+  await walk(root);
+  if(plain.length===1)return {file:plain[0],compressed:false};
+  if(plain.length>1||compressed.length>1)throw Error('Multiple files found for the same session');
+  if(!compressed.length)throw Object.assign(Error('Saved session file is missing on the server'),{code:'NATIVE_HISTORY_MISSING'});
+  return {file:compressed[0],compressed:true};
+}
+
 // Reading history needs no login. Compressed sources stay unchanged; only the
 // reading projection is materialized in the application's Cache.
 export function readableNativeFile(cfg:{cache:string},profile:Profile,id:string) {
@@ -73,10 +98,34 @@ function resolveWithCanonicalFallback<T>(
   }
 }
 
+async function resolveWithCanonicalFallbackAsync<T>(
+  c:Conversation,
+  probe:(profileId:string)=>Promise<T>,
+):Promise<{result:T;profile:string}> {
+  if(c.engine==='gemini')throw Object.assign(Error('Gemini original is opaque SQLite; no JSONL/profile fallback'),{code:'NATIVE_FORMAT_UNSUPPORTED'});
+  try{return {result:await probe(c.profile),profile:c.profile};}
+  catch(error:any){
+    if(error.code!=='NATIVE_HISTORY_MISSING'||c.runFile||c.nativePath||!c.project||!c.entity)throw error;
+    let binding:any;
+    try{binding=JSON.parse(c.canonicalBinding||'');}catch{throw error;}
+    const source=binding?.[2];
+    if(!Array.isArray(binding)||binding[1]!==c.nativeId||typeof source!=='string'||source===c.profile||!new RegExp('^\\.'+c.engine+'(?:-[\\w-]+)?$').test(source))throw error;
+    return {result:await probe(source),profile:source};
+  }
+}
+
 /** Resolve source profile and physical representation for streaming backup without viewing size caps. */
 export function resolveConversationNativeSource(cfg:{userRoot:string},c:Conversation) {
   const {result,profile}=resolveWithCanonicalFallback(c,(id)=>
     locateNativeSourceFile({id,engine:c.engine,path:path.join(cfg.userRoot,id),hasLogin:false,model:'',effort:''},c.nativeId!),
+  );
+  return {...result,profile};
+}
+
+/** Async variant of resolveConversationNativeSource for non-blocking backup exports. */
+export async function resolveConversationNativeSourceAsync(cfg:{userRoot:string},c:Conversation) {
+  const {result,profile}=await resolveWithCanonicalFallbackAsync(c,(id)=>
+    locateNativeSourceFileAsync({id,engine:c.engine,path:path.join(cfg.userRoot,id),hasLogin:false,model:'',effort:''},c.nativeId!),
   );
   return {...result,profile};
 }

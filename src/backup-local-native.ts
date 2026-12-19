@@ -341,6 +341,53 @@ async function captureBoundary(file:string,fd:fs.promises.FileHandle,initial:fs.
 async function exists(file:string) {
   try{await io.lstat(file);return true;}catch(error:any){if(error.code==='ENOENT')return false;throw error;}
 }
+function isOutsideRoot(root:string,file:string):boolean {
+  const rel=path.relative(norm(root),norm(file));
+  return rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel);
+}
+async function assertMissingViaLstat(file:string,label:string):Promise<void> {
+  try{await io.lstat(file);}catch(error:any){if(error?.code==='ENOENT')return;throw error;}
+  throw Error(label);
+}
+async function verifyRelocatedExternalEquivalents(
+  dest:string,
+  expectedDestinationStamp:string,
+  relocated:NativeBackupRequirement[],
+  deadline:number,
+  signal?:AbortSignal,
+):Promise<void> {
+  if(!relocated.length)return;
+  for(const r of relocated){
+    check(deadline,signal);
+    await assertMissingViaLstat(r.file,'Snapshot-required external raw representation still exists');
+    await assertMissingViaLstat(r.file+'.zst','Snapshot-required external compressed representation still exists');
+  }
+  const destBefore=await plain(dest);
+  if(stamp(destBefore)!==expectedDestinationStamp)throw Error('Sealed native destination changed');
+  const fd=await io.open(dest,'r');
+  try{
+    for(const r of relocated){
+      check(deadline,signal);
+      if(destBefore.size<BigInt(r.bytes)){
+        throw Error(`Native snapshot-required relocated source size smaller than required bytes (${r.engine}/${r.profile}/${r.nativeId}: size ${destBefore.size}<${r.bytes})`);
+      }
+      // Verify full cryptographic range unconditionally regardless of inode equality.
+      const verifiedBytes=await verifyFullRangeProof(fd,destBefore,r,deadline,'relocated',signal);
+      if(verifiedBytes===null){
+        throw Error(`Snapshot-required relocated representation lacks complete identity proof (${r.engine}/${r.profile}/${r.nativeId})`);
+      }
+      if(destBefore.size>BigInt(verifiedBytes)&&verifiedBytes>0&&(await readExact(fd,verifiedBytes-1,1,deadline,signal))[0]!==10){
+        throw Error(`Native snapshot-required relocated source prefix boundary is not LF (${r.engine}/${r.profile}/${r.nativeId})`);
+      }
+      for(const a of r.anchors){
+        if(createHash('sha256').update(await readExact(fd,a.offset,a.bytes,deadline,signal)).digest('hex')!==a.sha256){
+          throw Error(`Native snapshot-required relocated prefix anchor differs (${r.engine}/${r.profile}/${r.nativeId} at ${a.offset}+${a.bytes})`);
+        }
+      }
+    }
+  }finally{await fd.close();}
+  if(stamp(await plain(dest))!==expectedDestinationStamp)throw Error('Native destination changed during relocated verification');
+}
 async function walk(root:string,strictLinks=false,deadline=Date.now()+65000,signal?:AbortSignal):Promise<string[]> {
   check(deadline,signal);
   if(!await exists(root))return [];
@@ -549,7 +596,28 @@ export async function backupLocalNative(c:Conversation,source:Profile,target:Pro
   const descendants:any[]=[],copied:{file:string;proof:Awaited<ReturnType<typeof publish>>}[]=[],files:any[]=[];
   const discoveryHeaders=new Map<string,{identity:string;headerSha256:string}>(),unparsed=new Map<string,string>();
   const verifiedEquivalents=new Set<NativeBackupRequirement>();
+  const verifiedRelocated=new Set<NativeBackupRequirement>();
   const equivalentRequirements=(file:string,id:string)=>(options.requirements??[]).filter(r=>source.engine==='codex'&&r.engine===source.engine&&r.profile===source.id&&r.nativeId===id&&r.file.endsWith('.jsonl')&&norm(r.file+'.zst')===norm(file)&&!inventory.some(x=>norm(x)===norm(r.file)));
+  // Historical external cache paths (e.g. decompressed native-reading cache files outside
+  // the Codex profile root) may no longer exist once the live canonical rollout in
+  // source.path is active. Accept them only for healthy, non-superseded, non-mutated root
+  // Codex sources after proving absence via lstat (ENOENT only) and verifying the full
+  // cryptographic prefix, all anchors, and LF append boundary directly on the saved copy.
+  const relocatedExternalRequirements=(file:string,id:string,parent:string|null)=>
+    source.engine==='codex'&&file.endsWith('.jsonl')&&id===c.nativeId&&parent===null
+      ?(options.requirements??[]).filter(r=>
+        r.engine==='codex'&&
+        r.profile===source.id&&
+        r.nativeId===id&&
+        Boolean(r.allowRestoredIdentity)&&
+        !r.superseded&&
+        !r.mutationProofRequired&&
+        r.file.endsWith('.jsonl')&&
+        norm(r.file)!==norm(file)&&
+        isOutsideRoot(source.path,r.file)&&
+        !inventory.some(x=>norm(x)===norm(r.file)),
+      )
+      :[];
   let root:any;
   async function save(file:string,id:string,parent:string|null,expected?:Header) {
     check(deadline,signal);
@@ -557,7 +625,12 @@ export async function backupLocalNative(c:Conversation,source:Profile,target:Pro
     if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative))throw Error('Native capture belongs to another export');
     const cached=capture.entries.get(norm(dest));
     const equivalents=equivalentRequirements(file,id);
+    const relocated=relocatedExternalRequirements(file,id,parent);
     for(const r of equivalents)if(await exists(r.file))throw Error('Snapshot-required raw representation exists outside captured inventory');
+    for(const r of relocated){
+      await assertMissingViaLstat(r.file,'Snapshot-required external raw representation still exists');
+      await assertMissingViaLstat(r.file+'.zst','Snapshot-required external compressed representation still exists');
+    }
     if(cached){
       if(norm(cached.file)!==norm(file)||cached.nativeId!==id||cached.parent!==parent||expected&&(cached.header?.identity!==expected.identity||cached.header.headerSha256!==expected.headerSha256))throw Error('Native captured representation identity/provenance collision');
       const required=(options.requirements??[]).filter(r=>norm(r.file)===norm(file));
@@ -566,6 +639,7 @@ export async function backupLocalNative(c:Conversation,source:Profile,target:Pro
       await recheckCapture(file,cached.proof,deadline,signal);
       if(stamp(await plain(dest))!==cached.destinationStamp)throw Error('Sealed native destination changed');
       if(equivalents.length){await decodedIdentity(dest,deadline,equivalents,signal);if(stamp(await plain(dest))!==cached.destinationStamp)throw Error('Sealed native destination changed');for(const r of equivalents){verifiedEquivalents.add(r);capture.verifiedRequirements.add(r);}}
+      if(relocated.length){await verifyRelocatedExternalEquivalents(dest,cached.destinationStamp,relocated,deadline,signal);for(const r of relocated){verifiedEquivalents.add(r);verifiedRelocated.add(r);capture.verifiedRequirements.add(r);}}
       copied.push({file,proof:cached.proof});files.push({...cached.item});return {...cached.result};
     }
     if(await exists(dest))throw Error('Existing native destination lacks this export capture proof');
@@ -575,6 +649,7 @@ export async function backupLocalNative(c:Conversation,source:Profile,target:Pro
     const logical:{decodedSha256?:string;decodedBytes?:number}=format==='jsonl.zst'?await decodedIdentity(dest,deadline,equivalents,signal):format==='jsonl'?{decodedSha256:result.sha256,decodedBytes:result.bytes}:{};
     if(stamp(await plain(dest))!==destinationStamp)throw Error('Native destination changed during verification');
     for(const r of equivalents){verifiedEquivalents.add(r);capture.verifiedRequirements.add(r);}
+    if(relocated.length){await verifyRelocatedExternalEquivalents(dest,destinationStamp,relocated,deadline,signal);for(const r of relocated){verifiedEquivalents.add(r);verifiedRelocated.add(r);capture.verifiedRequirements.add(r);}}
     const item=Object.freeze({nativeId:id,parent,sourceRelative:relativeFile(source.path,file).replaceAll('\\','/'),relative:path.join('native',target.id,relativeFile(target.path,dest)).replaceAll('\\','/'),format,...result,...logical});
     const saved=Object.freeze({...result,...logical,destination:dest});
     capture.entries.set(norm(dest),{file,nativeId:id,parent,header:expected,proof:Object.freeze(proof),destinationStamp,item,result:saved});
@@ -635,6 +710,11 @@ export async function backupLocalNative(c:Conversation,source:Profile,target:Pro
   for(const [file,before] of unparsed)if(stamp(await plain(file))!==before)throw Error('Native unparsed discovery changed before acceptance');
   const after=(await walk(base,false,deadline,signal)).filter(file=>file.endsWith('.jsonl')||(source.engine==='codex'&&file.endsWith('.jsonl.zst'))).sort();
   if(JSON.stringify(inventory)!==JSON.stringify(after))throw Error('Native inventory changed before backup acceptance');
+  for(const r of verifiedRelocated){
+    check(deadline,signal);
+    await assertMissingViaLstat(r.file,'Snapshot-required external raw representation appeared before acceptance');
+    await assertMissingViaLstat(r.file+'.zst','Snapshot-required external compressed representation appeared before acceptance');
+  }
   check(deadline,signal);const receipt={version:2,chatId:c.id,sessionId:c.nativeId,nativeId:c.nativeId,engine:c.engine,source:source.id,target:target.id,sourceRoot:source.path,sourceFile,destination,sha256:root.sha256,bytes:root.bytes,family:[c.nativeId,...descendants.map(x=>x.id)],descendants,files,at:new Date().toISOString()};
   await io.writeFile(path.join(evidence,'receipt.json'),JSON.stringify(receipt,null,2),{flag:'wx'});
   check(deadline,signal);return receipt;

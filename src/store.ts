@@ -17,6 +17,7 @@ export type MessageMetadata = Omit<Message, 'text' | 'attachments' | 'displayTex
 import { DatabaseSync, backup } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import fs from 'node:fs';
+import {exportWorkspaceSnapshotWorker, type BackupExportControl} from './backup-export-worker.ts';
 import {installHistoryRevisions,installArchiveRevisions} from './history-revision.ts';
 import {installStorageReferenceRevision, bumpStorageReferenceRevision} from './storage-reference-revision.ts';
 import {installNativeIdentity} from './harness-history/native-identity.ts';
@@ -1091,8 +1092,24 @@ export class Store {
       )
       .run(id, JSON.stringify(state));
   }
-  async snapshot(destination: string) {
-    await backup(this.db, destination, {rate: 100});
+  get databasePath(): string {
+    return this.file;
+  }
+  async snapshot(destination: string, control?: BackupExportControl) {
+    if (this.file && this.file !== ":memory:" && !this.file.startsWith("file::memory:")) {
+      await exportWorkspaceSnapshotWorker({source: this.file, destination}, control);
+      return;
+    }
+    const checkInMemoryControl = () => {
+      if (control?.signal?.aborted) {
+        throw Object.assign(Error("Backup request aborted by client"), {name: "AbortError", code: "BACKUP_ABORTED"});
+      }
+      if (control?.deadline !== undefined && Date.now() >= control.deadline) {
+        throw Object.assign(Error("Backup export worker timeout"), {code: "BACKUP_TIMEOUT"});
+      }
+    };
+    checkInMemoryControl();
+    await backup(this.db, destination, {rate: 100, progress: checkInMemoryControl});
   }
   close() {
     this.db.close();

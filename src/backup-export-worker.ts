@@ -4,9 +4,11 @@ import type {CanonicalBackup} from './storage-backup.ts';
 import type {SqliteBackupClosure} from './sqlite-storage-backup.ts';
 
 type CanonicalRequest={operation:'canonical';snapshot:string;root:string;dataRoot:string;inventory:{original:string;relative:string}[];deadline?:number};
-type Request=CanonicalRequest;
+type WorkspaceSnapshotRequest={operation:'workspace_snapshot';source:string;destination:string;deadline?:number;rate?:number};
+type Request=CanonicalRequest|WorkspaceSnapshotRequest;
 export interface BackupExportControl {signal?:AbortSignal;timeoutMs?:number;deadline?:number;}
 export const BACKUP_EXPORT_BUDGET_MS=40*60*1000;
+const WORKER_GRACEFUL_STOP_MS=150;
 
 /** A message is not completion: the owning exporter may clean up only after exit. */
 export function settleBackupExportWorker<T>(worker:Worker,traceId?:string,primary:{error?:Error}={}):Promise<T> {
@@ -45,23 +47,47 @@ async function run<T>(request:Request,control:BackupExportControl={}) {
       control.deadline!==undefined&&!Number.isSafeInteger(control.deadline))throw Error('Invalid backup worker timeout');
   const timeoutMs=Math.min(requested,control.deadline===undefined?requested:control.deadline-Date.now());
   if(timeoutMs<=0)throw Object.assign(Error('Backup export worker timeout'),{code:'BACKUP_TIMEOUT'});
-  control.signal?.throwIfAborted();
+  if(control.signal?.aborted)throw Object.assign(Error('Backup export cancelled'),{name:'AbortError',code:'BACKUP_ABORTED'});
   const traceId=currentDiagnosticTraceId();
-  // A thread is owned by this process. Cancellation terminates that writer and
-  // waits for actual exit before callers can clean up or publish a result.
+  const cancelBuffer=new SharedArrayBuffer(4);
+  const cancelFlag=new Int32Array(cancelBuffer);
+  // A thread is owned by this process. Cancellation signals the worker cooperatively
+  // so SQLite read transactions roll back cleanly, with worker.terminate() as a hard cap,
+  // and always waits for actual exit before callers can clean up or publish a result.
   const worker=new Worker(new URL('./backup-export-worker.mjs',import.meta.url),{
-    execArgv:[],workerData:{backupExport:true,request},
+    execArgv:[],workerData:{backupExport:true,request,cancelBuffer},
   });
   diagnosticEvent('backup.worker.spawned',{traceId});
   const primary:{error?:Error}={};let stopping=false;
-  const stop=(reason:Error)=>{if(stopping)return;stopping=true;primary.error??=reason;void worker.terminate().catch(()=>{});};
-  const abort=()=>stop(Object.assign(Error('Backup export cancelled'),{name:'AbortError'}));
+  let forceKillTimer:ReturnType<typeof setTimeout>|undefined;
+  const stop=(reason:Error)=>{
+    if(stopping)return;
+    stopping=true;
+    primary.error??=reason;
+    Atomics.store(cancelFlag,0,1);
+    forceKillTimer=setTimeout(()=>{void worker.terminate().catch(()=>{});},WORKER_GRACEFUL_STOP_MS);
+    forceKillTimer.unref();
+  };
+  const abort=()=>stop(Object.assign(Error('Backup export cancelled'),{name:'AbortError',code:'BACKUP_ABORTED'}));
   const timer=setTimeout(()=>stop(Object.assign(Error('Backup export worker timeout'),{code:'BACKUP_TIMEOUT'})),timeoutMs);
   control.signal?.addEventListener('abort',abort,{once:true});
   if(control.signal?.aborted)abort();
   try {
     return await settleBackupExportWorker<T>(worker,traceId,primary);
-  }finally{clearTimeout(timer);control.signal?.removeEventListener('abort',abort);}
+  }finally{
+    clearTimeout(timer);
+    if(forceKillTimer)clearTimeout(forceKillTimer);
+    control.signal?.removeEventListener('abort',abort);
+  }
+}
+export function exportWorkspaceSnapshotWorker(
+  request:Omit<WorkspaceSnapshotRequest,'operation'>,
+  control?:BackupExportControl,
+) {
+  return run<{destination:string;totalPages:number}>(
+    {operation:'workspace_snapshot',...request,deadline:control?.deadline??Date.now()+(control?.timeoutMs??BACKUP_EXPORT_BUDGET_MS)},
+    control,
+  );
 }
 export function exportCanonicalStorageWorker(request:Omit<CanonicalRequest,'operation'>,control?:BackupExportControl) {
   return run<{canonicalStorage:CanonicalBackup;sqliteStorage:SqliteBackupClosure;inventory:CanonicalRequest['inventory']}>({operation:'canonical',...request,deadline:control?.deadline??Date.now()+(control?.timeoutMs??BACKUP_EXPORT_BUDGET_MS)},control);

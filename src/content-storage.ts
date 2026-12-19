@@ -415,8 +415,17 @@ export function verifyContentReferences(database:string,refs:SqliteContentRef[],
 export async function snapshotContentStore(database:string,destination:string,refs:SqliteContentRef[],options:ContentOptions={}) {
   checkContentOperation(options);noLinks(destination,true);if(fs.existsSync(destination))fail('snapshot destination exists');
   const s=new ContentStore(database,{expectedStoreId:options.expectedStoreId});try{
-    for(const ref of refs)s.inspect(ref);
-    await backup(s.db,destination,{rate:256,progress:()=>{checkContentOperation(options);}});
+    s.db.exec('PRAGMA busy_timeout=15000;');
+    // Pin a WAL read snapshot before inspecting refs and backing up so concurrent
+    // writers on another connection cannot force SQLite online backup restarts.
+    s.db.exec('BEGIN DEFERRED');
+    try{
+      s.db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+      for(const ref of refs){checkContentOperation(options);s.inspect(ref);}
+      await backup(s.db,destination,{rate:256,progress:()=>{checkContentOperation(options);}});
+    }finally{
+      try{s.db.exec('ROLLBACK');}catch{}
+    }
     checkContentOperation(options);const closure=verifyContentReferences(destination,refs,options);
     return {database:path.resolve(destination),storeId:s.storeId,...closure};
   }finally{s.close();}
