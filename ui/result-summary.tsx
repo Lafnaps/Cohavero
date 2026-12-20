@@ -181,12 +181,22 @@ function formatFeedEventText(e: any, locale: SupportedLocale, t: (k: CoreMessage
     const msg = typeof err.message === 'string' ? err.message.trim() : '';
     const extra = typeof err.additionalDetails === 'string' ? err.additionalDetails.trim() : '';
     const code = typeof err.codexErrorInfo === 'string' ? err.codexErrorInfo.trim() : '';
+    const errCode = typeof err.code === 'string' ? err.code.trim() : '';
+    const errKind = typeof err.kind === 'string' ? err.kind.trim() : '';
+    const resetIn = typeof err.resetIn === 'string' ? err.resetIn.trim() : '';
     const detail = extra && !msg.includes(extra) ? (msg ? `${msg} - ${extra}` : extra) : msg;
     if (code === 'cyberPolicy' || /possible cybersecurity risk/i.test(detail)) {
       return (
         translateServerKey('progress.cyberPolicy', undefined, locale) +
         (detail ? `\n${t('feed.providerDetails', {detail})}` : '')
       );
+    }
+    if (errKind === 'third_party_quota' || errCode === 'THIRD_PARTY_QUOTA') {
+      const head =
+        resetIn && /^(?:\d{1,3}[dhms]){1,4}$/.test(resetIn)
+          ? translateServerKey('progress.thirdPartyQuotaReset', {resetIn}, locale)
+          : translateServerKey('progress.thirdPartyQuota', undefined, locale);
+      return head + (detail ? `\n${t('feed.providerDetails', {detail})}` : '');
     }
     if (detail) return code ? `(${code}) ${detail}` : detail;
     if (code) return code;

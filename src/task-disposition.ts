@@ -12,7 +12,7 @@ import type {UserTaskInspection} from './owner-task-list.ts';
 import {nextQueued} from './delivery.ts';
 import {latestOwnerInstructionId} from './manual-self-continue.ts';
 import {settingsIdentity} from './execution-settings.ts';
-import {buildMissingReportDetails, type GeminiApiErrorInfo} from './gemini-api-error.ts';
+import {buildMissingReportDetails, type GeminiApiErrorInfo, type GeminiApiErrorKind} from './gemini-api-error.ts';
 import {resolveMessageOriginCode, SYSTEM_SENDER_TASK} from './system-facts.ts';
 
 export const DEFAULT_MAX_IMMEDIATE_STEPS = 8;
@@ -53,7 +53,7 @@ export interface ScheduledTaskDispatch {
 export type TaskDispositionOutcomeKind = 'scheduled' | 'paused_limit' | 'paused_guard' | 'single_step_pause' | 'missing_report';
 export interface TaskDispositionOutcome {
   version: 1; kind: TaskDispositionOutcomeKind; inputId: string; turnId: string; ownerInputId: string | null;
-  reason: string; nextStep?: string; unfinishedSteps?: number; apiError?: {code: string; httpStatus?: number; summary: string};
+  reason: string; nextStep?: string; unfinishedSteps?: number; apiError?: {code: string; httpStatus?: number; kind?: GeminiApiErrorKind; resetIn?: string; resetAt?: number; summary: string};
   limitKind?: 'immediate' | 'scheduled' | 'tree' | 'deadline'; used?: number; limit?: number; recordedAt: number;
 }
 export interface TaskContinuationDecision {
@@ -545,7 +545,7 @@ export class TaskDispositionEngine {
         const unfinishedSteps = (w.plan || []).filter((step) => step.status !== 'completed').length;
         const hasOpenAgentPlan = unfinishedSteps > 0 && w.planProvenance?.updatedBy === 'agent' && !!latestOwner && w.planProvenance.ownerInputId === latestOwner;
         if (!options?.fromReconcile && !options?.emptyFinalResponse && !options?.suppressAutoContinue && !journal.hasQueuedDirectOwner && !journal.hasQueuedNonOwner && !this.hasRuntimeBlockers(journal, c, w.id) && !openChildren && (hasOpenAgentPlan || (!!options?.geminiApiError && !!latestOwner))) {
-          const detail = buildMissingReportDetails(unfinishedSteps, hasOpenAgentPlan, options?.geminiApiError);
+          const detail = buildMissingReportDetails(unfinishedSteps, hasOpenAgentPlan, options?.geminiApiError, now);
           clearArtifacts(makeOutcome('missing_report', inputId, turnId, latestOwner, detail.reason, now, detail.extra));
           this.mail.save(w);
         } else if (w.taskDisposition?.outcome) { clearArtifacts(); this.mail.save(w); }

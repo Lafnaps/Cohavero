@@ -1,7 +1,7 @@
 // Shared server-to-client i18n machine allowlist & strict wire validator (F1 / F2).
 // Pure TypeScript with zero UI dictionary imports so both manager/web and UI share one contract.
 
-type Rule = 'count' | 'model' | 'effort' | 'apiSummary';
+type Rule = 'count' | 'model' | 'effort' | 'apiSummary' | 'duration';
 
 const rules = {
   'command.EMPTY_INPUT': {},
@@ -144,6 +144,10 @@ const rules = {
   'progress.RUN_CONFLICT': {},
   'progress.lastAttempt': {},
   'progress.cyberPolicy': {},
+  'progress.thirdPartyQuota': {},
+  'progress.thirdPartyQuotaReset': { resetIn: 'duration' },
+  'progress.geminiApiError': { summary: 'apiSummary' },
+  'progress.geminiApiErrorReset': { summary: 'apiSummary', resetIn: 'duration' },
   'progress.missing': {},
   'progress.native': {},
   'proxy.tooLarge': {},
@@ -216,8 +220,13 @@ const rules = {
   'wait.single_step_pause': {},
   'wait.missing_report': {},
   'wait.gemini': {},
+  'wait.third_party_quota': {},
   'wait.gemini.invalid_argument': { summary: 'apiSummary' },
   'wait.gemini.generic': { summary: 'apiSummary' },
+  'wait.gemini.third_party_quota': {},
+  'wait.gemini.third_party_quota_reset': { resetIn: 'duration' },
+  'wait.gemini.quota': { summary: 'apiSummary' },
+  'wait.gemini.quota_reset': { summary: 'apiSummary', resetIn: 'duration' },
   'wait.external': {},
   'wait.owner_decision': {},
   'settings.noEffort': { model: 'model' },
@@ -259,6 +268,9 @@ function accepts(rule: Rule, value: unknown): value is string | number {
   }
   if (rule === 'apiSummary') {
     return typeof value === 'string' && value.length <= 64 && /^[A-Z][A-Z0-9_]{2,40}(?: \(HTTP \d{3}\))?$/u.test(value);
+  }
+  if (rule === 'duration') {
+    return typeof value === 'string' && value.length > 0 && value.length <= 24 && /^(?:\d{1,3}[dhms]){1,4}$/u.test(value);
   }
   // Only short public identifiers. Opaque/private model IDs keep the legacy fallback.
   return (
@@ -309,6 +321,10 @@ function isAllowedChannelKey(key: ServerMessageKey, channel: 'error' | 'event'):
     return [
       'progress.RUN_CONFLICT',
       'progress.cyberPolicy',
+      'progress.thirdPartyQuota',
+      'progress.thirdPartyQuotaReset',
+      'progress.geminiApiError',
+      'progress.geminiApiErrorReset',
       'progress.repeats',
       'progress.runTitle',
       'progress.lastAttempt',

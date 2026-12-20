@@ -596,6 +596,34 @@ export function useComposerActions(opts: UseComposerActionsOptions) {
           }
         : undefined,
       onResumeBlockingWork: active ? () => resumeBlockingWork(active) : undefined,
+      onQuickRetryFailure:
+        active?.failureKind === 'cyberPolicy'
+          ? () =>
+              resumeBlockingWork(
+                active,
+                active.hadExternalToolCalls === false
+                  ? 'Retry after OpenAI cyberPolicy false positive (no external commands executed). Continue the assignment in neutral phrasing.'
+                  : 'Retry after verifying receipt following OpenAI cyberPolicy false positive. Continue the assignment in neutral phrasing without repeating completed steps.',
+              )
+          : active?.failureKind === 'thirdPartyQuota'
+            ? () =>
+                resumeBlockingWork(
+                  active,
+                  active.hadExternalToolCalls === false
+                    ? 'Retry after third-party model usage limit (no external commands executed). Continue the assignment.'
+                    : 'Retry after checking saved progress following third-party model usage limit. Continue the assignment without repeating completed steps.',
+                )
+            : active?.failureKind === 'geminiApiError'
+              ? () => {
+                  const tag = active.failureDetail?.summary ? ` (${active.failureDetail.summary})` : '';
+                  return resumeBlockingWork(
+                    active,
+                    active.hadExternalToolCalls === false
+                      ? `Retry after Gemini API error${tag} (no external commands executed). Continue the assignment.`
+                      : `Retry after checking saved progress following Gemini API error${tag}. Continue the assignment without repeating completed steps.`,
+                  );
+                }
+              : undefined,
       onQuickRetryCyberPolicy:
         active?.failureKind === 'cyberPolicy'
           ? () =>

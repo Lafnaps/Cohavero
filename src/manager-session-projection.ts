@@ -505,7 +505,24 @@ export function createSessionProjector(ctx: ManagerContext) {
         blockingIncomingRows,
       )
         ? 'cyberPolicy'
-        : undefined;
+        : blockingIncomingRow.status === 'uncertain' &&
+            (blockingIncomingRow.failureKind === 'thirdPartyQuota' ||
+              blockingIncomingRow.failureKind === 'geminiApiError')
+          ? blockingIncomingRow.failureKind
+          : undefined;
+      const rawDetail = failureKind ? blockingIncomingRow.failureDetail : undefined;
+      const failureDetail: BlockingIncomingWorkView['failureDetail'] =
+        rawDetail &&
+        (rawDetail.code || rawDetail.summary || rawDetail.resetIn || typeof rawDetail.resetAt === 'number')
+          ? {
+              ...(typeof rawDetail.code === 'string' && rawDetail.code ? {code: rawDetail.code} : {}),
+              ...(typeof rawDetail.summary === 'string' && rawDetail.summary ? {summary: rawDetail.summary} : {}),
+              ...(typeof rawDetail.resetIn === 'string' && rawDetail.resetIn ? {resetIn: rawDetail.resetIn} : {}),
+              ...(typeof rawDetail.resetAt === 'number' && Number.isFinite(rawDetail.resetAt)
+                ? {resetAt: rawDetail.resetAt}
+                : {}),
+            }
+          : undefined;
       blockingIncomingWork = {
         id: blockingIncomingRow.id,
         status: blockingIncomingRow.status === 'uncertain' ? 'uncertain' : 'waiting_owner',
@@ -522,6 +539,7 @@ export function createSessionProjector(ctx: ManagerContext) {
         reportMessageId: blockingIncomingRow.report?.messageId || '',
         nextStep: blockingIncomingRow.report?.nextStep || '',
         ...(failureKind ? {failureKind} : {}),
+        ...(failureDetail ? {failureDetail} : {}),
         ...(typeof blockingIncomingRow.hadExternalToolCalls === 'boolean'
           ? {hadExternalToolCalls: blockingIncomingRow.hadExternalToolCalls}
           : {}),

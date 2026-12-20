@@ -60,13 +60,17 @@ function validTaskWait(tw: LaneView['taskWait']): boolean {
         typeof tw.apiError.code === 'string' &&
         !!tw.apiError.code &&
         typeof tw.apiError.summary === 'string' &&
-        !!tw.apiError.summary))
+        !!tw.apiError.summary &&
+        (tw.apiError.kind === undefined || ['api_error', 'third_party_quota', 'quota'].includes(tw.apiError.kind)) &&
+        (tw.apiError.resetIn === undefined || typeof tw.apiError.resetIn === 'string') &&
+        (tw.apiError.resetAt === undefined || (typeof tw.apiError.resetAt === 'number' && Number.isFinite(tw.apiError.resetAt)))))
   );
 }
 
 function validBlockingIncomingWork(w: LaneView['blockingIncomingWork']): boolean {
   if (w === undefined) return true;
   const oa = w.overrideActions;
+  const fd = w.failureDetail;
   const validActions =
     oa === undefined ||
     (!!oa &&
@@ -76,6 +80,16 @@ function validBlockingIncomingWork(w: LaneView['blockingIncomingWork']): boolean
       (oa.resumeReason === undefined || typeof oa.resumeReason === 'string') &&
       (oa.cancelReason === undefined || typeof oa.cancelReason === 'string') &&
       (oa.cancelAndSendReason === undefined || typeof oa.cancelAndSendReason === 'string'));
+  const validFailureKind =
+    w.failureKind === undefined || ['cyberPolicy', 'thirdPartyQuota', 'geminiApiError'].includes(w.failureKind);
+  const validFailureDetail =
+    fd === undefined ||
+    (!!fd &&
+      typeof fd === 'object' &&
+      (fd.code === undefined || typeof fd.code === 'string') &&
+      (fd.summary === undefined || typeof fd.summary === 'string') &&
+      (fd.resetIn === undefined || typeof fd.resetIn === 'string') &&
+      (fd.resetAt === undefined || (typeof fd.resetAt === 'number' && Number.isFinite(fd.resetAt))));
   return (
     !!w &&
     typeof w.id === 'string' &&
@@ -93,6 +107,8 @@ function validBlockingIncomingWork(w: LaneView['blockingIncomingWork']): boolean
     typeof w.reportStatus === 'string' &&
     typeof w.reportMessageId === 'string' &&
     typeof w.nextStep === 'string' &&
+    validFailureKind &&
+    validFailureDetail &&
     validActions
   );
 }
@@ -212,6 +228,8 @@ export function localizeLaneLabel(lane: LaneView, i18n: Pick<I18nContextValue, '
       return translateServerKey('wait.missing_report', undefined, locale);
     case 'task_wait_gemini_error':
       return translateServerKey('wait.gemini', undefined, locale);
+    case 'task_wait_third_party_quota':
+      return translateServerKey('wait.third_party_quota', undefined, locale);
     case 'ready':
       return t('status.idle');
     default:
@@ -238,6 +256,35 @@ export function localizeLaneReason(lane: LaneView, i18n: Pick<I18nContextValue, 
   const {locale} = i18n;
   const tw = lane.taskWait;
   if (tw?.kind === 'missing_report' && tw.apiError?.summary && lane.reason === tw.reason) {
+    const isThirdPartyQuota =
+      tw.apiError.kind === 'third_party_quota' || tw.apiError.code === 'THIRD_PARTY_QUOTA';
+    const resetIn = tw.apiError.resetIn;
+    if (isThirdPartyQuota) {
+      if (resetIn) {
+        const valid = validateServerParams('wait.gemini.third_party_quota_reset', {resetIn});
+        if (valid) {
+          const localized = translateServerKey('wait.gemini.third_party_quota_reset', valid, locale);
+          if (localized) return localized;
+        }
+      }
+      const localized = translateServerKey('wait.gemini.third_party_quota', undefined, locale);
+      if (localized) return localized;
+    }
+    if (tw.apiError.kind === 'quota') {
+      if (resetIn) {
+        const valid = validateServerParams('wait.gemini.quota_reset', {summary: tw.apiError.summary, resetIn});
+        if (valid) {
+          const localized = translateServerKey('wait.gemini.quota_reset', valid, locale);
+          if (localized) return localized;
+        }
+      }
+      const valid = validateServerParams('wait.gemini.quota', {summary: tw.apiError.summary});
+      if (valid) {
+        const localized = translateServerKey('wait.gemini.quota', valid, locale);
+        if (localized) return localized;
+      }
+      return lane.reason;
+    }
     const key = tw.apiError.code === 'INVALID_ARGUMENT' ? 'wait.gemini.invalid_argument' : 'wait.gemini.generic';
     const valid = validateServerParams(key, {summary: tw.apiError.summary});
     if (valid) {

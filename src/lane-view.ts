@@ -1,6 +1,7 @@
 import type {Conversation} from './types.ts';
 import type {CurrentSessionObservation} from './current-session.ts';
-import type {Work} from './workspace-mail.ts';
+import type {Work, WorkFailureDetail, WorkFailureKind} from './workspace-mail.ts';
+import type {GeminiApiErrorKind} from './gemini-api-error.ts';
 
 function messageTurnIdentity(m: any): string {
   if (typeof m?.adapterTurnId === 'string' && m.adapterTurnId.length > 0) return m.adapterTurnId;
@@ -84,6 +85,7 @@ export type LaneLabelCode =
   | 'task_wait_single_step_pause'
   | 'task_wait_missing_report'
   | 'task_wait_gemini_error'
+  | 'task_wait_third_party_quota'
   | 'unstarted'
   | 'ready';
 
@@ -140,8 +142,10 @@ export interface BlockingIncomingWorkView {
   reportStatus: string;
   reportMessageId: string;
   nextStep: string;
-  /** Structured failure classification when an incoming work was aborted by provider policy (e.g. OpenAI cyberPolicy). */
-  failureKind?: 'cyberPolicy';
+  /** Structured failure classification when an incoming work was halted by a known provider error (e.g. OpenAI cyberPolicy, Gemini third-party quota, or Gemini API error). */
+  failureKind?: WorkFailureKind;
+  /** Structured details for known provider failures (error code/summary and optional quota reset info). */
+  failureDetail?: WorkFailureDetail;
   /** Whether any external/side-effect tool executed before the failure (false = aborted before any external command). */
   hadExternalToolCalls?: boolean;
   /** Server-authoritative override permissions so the UI never duplicates Stop/uncertain/reconciling logic. */
@@ -183,7 +187,13 @@ export interface TaskWaitView {
   label: string;
   reason: string;
   isApiError?: boolean;
-  apiError?: {code: string; summary: string};
+  apiError?: {
+    code: string;
+    summary: string;
+    kind?: GeminiApiErrorKind;
+    resetIn?: string;
+    resetAt?: number;
+  };
   nextStep?: string;
   resumeAt?: string;
   resumeAfterSeconds?: number;
@@ -266,13 +276,32 @@ export function projectTaskWait(
       };
     }
     if (outcome.kind === 'missing_report') {
+      const isThirdPartyQuota =
+        outcome.apiError?.kind === 'third_party_quota' ||
+        outcome.apiError?.code === 'THIRD_PARTY_QUOTA';
       return {
         version: 1,
         kind: 'missing_report',
         taskId: activeTask.id,
-        label: outcome.apiError ? 'Gemini API error' : 'Turn ended without a report',
+        label: outcome.apiError
+          ? isThirdPartyQuota
+            ? 'Third-party model limit'
+            : 'Gemini API error'
+          : 'Turn ended without a report',
         ...(outcome.apiError
-          ? {isApiError: true, apiError: {code: outcome.apiError.code, summary: outcome.apiError.summary}}
+          ? {
+              isApiError: true,
+              apiError: {
+                code: outcome.apiError.code,
+                summary: outcome.apiError.summary,
+                ...(outcome.apiError.kind ? {kind: outcome.apiError.kind} : {}),
+                ...(outcome.apiError.resetIn ? {resetIn: outcome.apiError.resetIn} : {}),
+                ...(typeof outcome.apiError.resetAt === 'number' &&
+                Number.isFinite(outcome.apiError.resetAt)
+                  ? {resetAt: outcome.apiError.resetAt}
+                  : {}),
+              },
+            }
           : {}),
         reason: outcome.reason || 'The turn ended without report_task while the task plan is still open.',
         ...(typeof outcome.unfinishedSteps === 'number' && outcome.unfinishedSteps > 0
@@ -681,7 +710,13 @@ export function projectLaneView(
     if (taskWait.kind === 'paused_guard') labelCode = 'task_wait_paused_guard';
     else if (taskWait.kind === 'paused_limit') labelCode = 'task_wait_paused_limit';
     else if (taskWait.kind === 'single_step_pause') labelCode = 'task_wait_single_step_pause';
-    else labelCode = taskWait.isApiError ? 'task_wait_gemini_error' : 'task_wait_missing_report';
+    else if (taskWait.isApiError) {
+      labelCode =
+        taskWait.apiError?.kind === 'third_party_quota' ||
+        taskWait.apiError?.code === 'THIRD_PARTY_QUOTA'
+          ? 'task_wait_third_party_quota'
+          : 'task_wait_gemini_error';
+    } else labelCode = 'task_wait_missing_report';
     label = taskWait.label;
     reason = taskWait.reason;
   } else if (unstarted) {

@@ -88,6 +88,31 @@ export function SessionStatus({chat,api,post,openRequest=0,bannerVisible=true,on
     {control.laneView?.blockingIncomingWork?.failureKind === 'cyberPolicy' && (
       <p className="control-reason" data-testid="cyberpolicy-status-hint">{t('sessionStatus.cyberPolicyHint')}</p>
     )}
+    {control.laneView?.blockingIncomingWork?.failureKind === 'thirdPartyQuota' && (() => {
+      const detail = control.laneView.blockingIncomingWork.failureDetail;
+      const resetIn = detail?.resetIn || '';
+      const resetTime = typeof detail?.resetAt === 'number' && Number.isFinite(detail.resetAt)
+        ? fmt.time(detail.resetAt, false, '')
+        : '';
+      const resetText = resetIn ? (resetTime ? `${resetIn}, ~${resetTime}` : resetIn) : '';
+      return (
+        <p className="control-reason" data-testid="third-party-quota-status-hint">
+          {resetText
+            ? t('sessionStatus.thirdPartyQuotaResetHint', { reset: resetText })
+            : t('sessionStatus.thirdPartyQuotaHint')}
+        </p>
+      );
+    })()}
+    {control.laneView?.blockingIncomingWork?.failureKind === 'geminiApiError' && (() => {
+      const summary = control.laneView.blockingIncomingWork.failureDetail?.summary || '';
+      return (
+        <p className="control-reason" data-testid="gemini-api-error-status-hint">
+          {summary
+            ? t('sessionStatus.geminiApiErrorHint', { summary })
+            : t('sessionStatus.geminiApiErrorHintNoSummary')}
+        </p>
+      );
+    })()}
     {taskWait?.nextStep && taskWait.nextStep !== control.reason && <p className="control-reason">{t('sessionStatus.nextStepPrefix', { step: taskWait.nextStep })}</p>}
     {taskWait?.kind === 'missing_report' && typeof taskWait.unfinishedSteps === 'number' && taskWait.unfinishedSteps > 0 && (
       <p className="control-reason">{t('sessionStatus.unfinishedSteps', { count: taskWait.unfinishedSteps })}</p>

@@ -69,7 +69,13 @@ for (const locale of Object.keys(catalogs) as SupportedLocale[]) {
         const params = Object.fromEntries(
           ids.map((s) => [
             s,
-            s === 'summary' ? 'INVALID_ARGUMENT (HTTP 400)' : ['model', 'effort'].includes(s) ? 'public-id' : 3,
+            s === 'summary'
+              ? 'INVALID_ARGUMENT (HTTP 400)'
+              : s === 'resetIn'
+                ? '3h56m0s'
+                : ['model', 'effort'].includes(s)
+                  ? 'public-id'
+                  : 3,
           ]),
         );
         assert.ok(validateServerParams(key, params), key);
@@ -187,4 +193,40 @@ test('taskWait Gemini API error localizes title and reason from structured apiEr
   };
   assert.equal(validateServerParams('wait.gemini.generic', {summary: 'bad<script>summary'}), null);
   assert.equal(localizeLaneReason(badLane, {t: fakeT, locale: 'en'}), legacyReason);
+
+  // Third-party quota taskWait localizes title and reset duration across locales and fails closed on untrusted resetIn
+  const quotaLane = {
+    ...lane,
+    labelCode: 'task_wait_third_party_quota',
+    taskWait: {
+      ...lane.taskWait,
+      apiError: {
+        code: 'THIRD_PARTY_QUOTA',
+        kind: 'third_party_quota',
+        resetIn: '3h56m0s',
+        summary: 'THIRD_PARTY_QUOTA (HTTP 429)',
+      },
+    },
+  };
+  assert.equal(localizeLaneLabel(quotaLane, {t: fakeT, locale: 'en'}), 'Third-party model limit');
+  assert.match(
+    localizeLaneReason(quotaLane, {t: fakeT, locale: 'en'}),
+    /third-party model usage limit \(resets in 3h56m0s\)/i,
+  );
+  assert.match(
+    localizeLaneReason(quotaLane, {t: fakeT, locale: 'ru'}),
+    /3h56m0s/,
+  );
+  assert.equal(validateServerParams('wait.gemini.third_party_quota_reset', {resetIn: '3h<script>'}), null);
+  const badResetLane = {
+    ...quotaLane,
+    taskWait: {
+      ...quotaLane.taskWait,
+      apiError: {...quotaLane.taskWait.apiError, resetIn: 'bad<script>'},
+    },
+  };
+  assert.match(
+    localizeLaneReason(badResetLane, {t: fakeT, locale: 'en'}),
+    /third-party model usage limit\. Switch to a Gemini model/i,
+  );
 });

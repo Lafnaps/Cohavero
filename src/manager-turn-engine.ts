@@ -19,8 +19,11 @@ import { observeNativeChild } from "./manual-parent-wake.ts";
 import { recordGeminiObservation } from "./gemini-history.ts";
 import {
   detectGeminiApiErrorText,
+  extractThirdPartyQuotaInfo,
+  formatGeminiApiInterruptionReason,
   formatGeminiSilenceTimeoutNotice,
 } from "./gemini-api-error.ts";
+import type { WorkTurnFailureMeta } from "./workflow/mail-lifecycle.ts";
 import { captureNativeUsage } from "./harness-runtime/native-usage.ts";
 import { recordNativeUsage } from "./harness-workflow/native-observations.ts";
 import { nextQueued, interruptedByInput } from "./delivery.ts";
@@ -442,33 +445,79 @@ export function createTurnEngine(ctx: ManagerContext) {
         turn.status !== "completed" &&
         (turn.error?.codexErrorInfo === "cyberPolicy" ||
           /possible cybersecurity risk/i.test(String(turn.error?.message || "")));
+      const geminiFailedThirdPartyQuota =
+        c.engine === "gemini" && turn.status !== "completed"
+          ? extractThirdPartyQuotaInfo(turn.error?.message)
+          : null;
+      const toGeminiMailFailureMeta = (
+        info: NonNullable<typeof geminiApiError>,
+      ): WorkTurnFailureMeta => {
+        const now = Date.now();
+        return {
+          failureKind:
+            info.kind === "third_party_quota" || info.code === "THIRD_PARTY_QUOTA"
+              ? "thirdPartyQuota"
+              : "geminiApiError",
+          ...(typeof hadExternalToolCalls === "boolean" ? { hadExternalToolCalls } : {}),
+          failureDetail: {
+            code: info.code,
+            summary: info.summary,
+            ...(info.resetIn ? { resetIn: info.resetIn } : {}),
+            ...(typeof info.resetAfterMs === "number" &&
+            Number.isFinite(info.resetAfterMs) &&
+            info.resetAfterMs > 0
+              ? { resetAt: now + info.resetAfterMs }
+              : {}),
+          },
+        };
+      };
+      const nonCompletedMailFailureMeta: WorkTurnFailureMeta | undefined = isCyberPolicy
+        ? {
+            failureKind: "cyberPolicy",
+            ...(typeof hadExternalToolCalls === "boolean" ? { hadExternalToolCalls } : {}),
+          }
+        : geminiFailedThirdPartyQuota
+          ? toGeminiMailFailureMeta(geminiFailedThirdPartyQuota)
+          : undefined;
+      const completedMailFailureMeta: WorkTurnFailureMeta | undefined =
+        turn.status === "completed" && geminiApiError
+          ? toGeminiMailFailureMeta(geminiApiError)
+          : undefined;
+      if (turn.status === "completed" && geminiApiError && finishOptions?.fromReconcile !== true) {
+        const isThirdParty =
+          geminiApiError.kind === "third_party_quota" ||
+          geminiApiError.code === "THIRD_PARTY_QUOTA";
+        event(
+          id,
+          "error",
+          isThirdParty ? "Third-party model usage limit" : "Gemini API error",
+          {
+            turnId: turn.id || m.nativeTurnId || undefined,
+            ...(m.workId ? { workId: m.workId } : {}),
+            ...(m.taskId ? { taskId: m.taskId } : {}),
+            error: {
+              code: geminiApiError.code,
+              summary: geminiApiError.summary,
+              kind: geminiApiError.kind || "api_error",
+              ...(geminiApiError.resetIn ? { resetIn: geminiApiError.resetIn } : {}),
+              message: geminiApiError.message,
+            },
+          },
+        );
+      }
       if (c.status === "paused_by_owner") {
         if (m.workId) {
           workspaceMail.finished(
             m,
             turn.status,
-            isCyberPolicy
-              ? {
-                  failureKind: "cyberPolicy",
-                  ...(typeof hadExternalToolCalls === "boolean" ? { hadExternalToolCalls } : {}),
-                }
-              : undefined,
+            turn.status === "completed" ? completedMailFailureMeta : nonCompletedMailFailureMeta,
           );
         }
         notify(id);
         return;
       }
       if (m.workId && turn.status !== "completed") {
-        workspaceMail.finished(
-          m,
-          turn.status,
-          isCyberPolicy
-            ? {
-                failureKind: "cyberPolicy",
-                ...(typeof hadExternalToolCalls === "boolean" ? { hadExternalToolCalls } : {}),
-              }
-            : undefined,
-        );
+        workspaceMail.finished(m, turn.status, nonCompletedMailFailureMeta);
       }
       if (m.sender && !ownerContinuation && turn.status !== "completed") {
         patch(id, {
@@ -477,13 +526,15 @@ export function createTurnEngine(ctx: ManagerContext) {
             ? hadExternalToolCalls === false
               ? "Mail turn was blocked by the OpenAI safety filter (cyberPolicy) before any external commands ran. Start a new session or temporarily switch models and retry the work item."
               : "Mail turn was blocked by the OpenAI safety filter (cyberPolicy). Check the receipt before continuing; when retrying, start a new session or temporarily switch models."
-            : "Mail turn was interrupted or failed. Check the receipt and outcome before retrying.",
+            : geminiFailedThirdPartyQuota
+              ? formatGeminiApiInterruptionReason(geminiFailedThirdPartyQuota)
+              : "Mail turn was interrupted or failed. Check the receipt and outcome before retrying.",
         });
         return;
       }
       if (turn.status === "completed") {
         // Execution outcome is durable independently of charter metadata updates.
-        if (m.workId) workspaceMail.finished(m, "completed");
+        if (m.workId) workspaceMail.finished(m, "completed", completedMailFailureMeta);
         // G164-R2-12: Finalize standalone/cross-project incoming Work ONLY after workspaceMail.finished commits status='completed'!
         const finalizeConfirmedWork = () => {
           try {
@@ -608,6 +659,16 @@ export function createTurnEngine(ctx: ManagerContext) {
         const task = m.workId ? workspaceMail.get(m.workId) : ownerTasks.current(id);
         if (task?.progressGuard?.blocked) {
           patch(id, { status: "waiting_owner", error: task.progressGuard.blocked, retryAt: null });
+          return;
+        }
+        if (geminiFailedThirdPartyQuota) {
+          // Third-party model limits (e.g. 5-hour Claude bucket inside Antigravity)
+          // must NOT block the shared .gemini profile quota used by native Gemini models.
+          patch(id, {
+            status: "waiting_owner",
+            retryAt: null,
+            error: formatGeminiApiInterruptionReason(geminiFailedThirdPartyQuota),
+          });
           return;
         }
         const kind = classifyFailure(turn.error);

@@ -36,6 +36,7 @@ export interface ChatComposerProps {
   onOpenParentChat?: (conversationId: string, transferDraft: boolean) => void;
   onRotateSession?: () => void;
   onResumeBlockingWork?: () => void | Promise<void>;
+  onQuickRetryFailure?: () => void | Promise<void>;
   onQuickRetryCyberPolicy?: () => void | Promise<void>;
   onCancelAndSendBlockingWork?: () => void | Promise<void>;
   onCancelBlockingWork?: () => void | Promise<void>;
@@ -84,6 +85,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
     onOpenParentChat,
     onRotateSession,
     onResumeBlockingWork,
+    onQuickRetryFailure,
     onQuickRetryCyberPolicy,
     onCancelAndSendBlockingWork,
     onCancelBlockingWork,
@@ -107,7 +109,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
   const fileInputRef = useRef<HTMLInputElement>(null);
   const desktopOpenedForRef = useRef('');
   const editorRef = useRef<HTMLTextAreaElement>(null);
-  const { t } = useI18n();
+  const { t, fmt } = useI18n();
   const draft = useSyncExternalStore(subscribeDraft, getDraft, getDraft);
   const recipientLabel = useMemo(
     () => (recipient ? formatEntityValueLabel(buildEntityTree(projects, entities), recipient, recipient) : ''),
@@ -251,21 +253,64 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
   const isCyberPolicyBlocking = Boolean(
     activeBlocking && activeBlocking.status === 'uncertain' && activeBlocking.failureKind === 'cyberPolicy',
   );
-  const showQuickRetryCyberPolicy = Boolean(isCyberPolicyBlocking && !hasPayload && onQuickRetryCyberPolicy);
+  const isThirdPartyQuotaBlocking = Boolean(
+    activeBlocking && activeBlocking.status === 'uncertain' && activeBlocking.failureKind === 'thirdPartyQuota',
+  );
+  const isGeminiApiErrorBlocking = Boolean(
+    activeBlocking && activeBlocking.status === 'uncertain' && activeBlocking.failureKind === 'geminiApiError',
+  );
+  const quickRetryHandler =
+    onQuickRetryFailure ?? (isCyberPolicyBlocking ? onQuickRetryCyberPolicy : undefined);
+  const showQuickRetryFailure = Boolean(
+    (isCyberPolicyBlocking || isThirdPartyQuotaBlocking || isGeminiApiErrorBlocking) &&
+      !hasPayload &&
+      quickRetryHandler,
+  );
+  const showRotateSessionAction = Boolean(
+    (isCyberPolicyBlocking || isGeminiApiErrorBlocking) && onRotateSession,
+  );
+  const resetSuffix = (() => {
+    const resetIn = activeBlocking?.failureDetail?.resetIn || '';
+    if (!resetIn) return '';
+    const resetAt = activeBlocking?.failureDetail?.resetAt;
+    const resetTime =
+      typeof resetAt === 'number' && Number.isFinite(resetAt) ? fmt.time(resetAt, false, '') : '';
+    return resetTime
+      ? t('composer.resetInWithTimeSuffix', { resetIn, time: resetTime })
+      : t('composer.resetInSuffix', { resetIn });
+  })();
+  const apiErrorDetailSuffix = (() => {
+    const summary = activeBlocking?.failureDetail?.summary || '';
+    const summaryPart = summary ? t('composer.errorDetailSuffix', { detail: summary }) : '';
+    return summaryPart + resetSuffix;
+  })();
   const blockingText = activeBlocking
     ? isCyberPolicyBlocking
       ? activeBlocking.hadExternalToolCalls === false
         ? t('composer.blockingCyberPolicyClean', { from: blockingFromSuffix })
         : t('composer.blockingCyberPolicy', { from: blockingFromSuffix })
-      : activeBlocking.status === 'uncertain'
-        ? t('composer.blockingUncertain', { from: blockingFromSuffix })
-        : activeBlocking.parentOwned && activeBlocking.fromEntity
-          ? t('composer.blockingParentWaiting', { from: activeBlocking.fromEntity })
-          : t('composer.blockingWaitingOwner', { from: blockingFromSuffix })
+      : isThirdPartyQuotaBlocking
+        ? activeBlocking.hadExternalToolCalls === false
+          ? t('composer.blockingThirdPartyQuotaClean', { from: blockingFromSuffix, reset: resetSuffix })
+          : t('composer.blockingThirdPartyQuota', { from: blockingFromSuffix, reset: resetSuffix })
+        : isGeminiApiErrorBlocking
+          ? activeBlocking.hadExternalToolCalls === false
+            ? t('composer.blockingGeminiApiErrorClean', { from: blockingFromSuffix, detail: apiErrorDetailSuffix })
+            : t('composer.blockingGeminiApiError', { from: blockingFromSuffix, detail: apiErrorDetailSuffix })
+          : activeBlocking.status === 'uncertain'
+            ? t('composer.blockingUncertain', { from: blockingFromSuffix })
+            : activeBlocking.parentOwned && activeBlocking.fromEntity
+              ? t('composer.blockingParentWaiting', { from: activeBlocking.fromEntity })
+              : t('composer.blockingWaitingOwner', { from: blockingFromSuffix })
     : '';
+  const quickRetryTitle = isThirdPartyQuotaBlocking
+    ? t('composer.blockingThirdPartyQuotaRetryTitle')
+    : isGeminiApiErrorBlocking
+      ? t('composer.blockingGeminiApiErrorRetryTitle')
+      : t('composer.blockingCyberPolicyRetryTitle');
 
   const blockingResumeInputHint =
-    activeBlocking && onResumeBlockingWork && canResumeBlocking && !hasPayload && !showQuickRetryCyberPolicy
+    activeBlocking && onResumeBlockingWork && canResumeBlocking && !hasPayload && !showQuickRetryFailure
       ? t('composer.blockingEmptyHint')
       : '';
 
@@ -325,7 +370,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
                     : t('composer.openParent', { parent: activeBlocking.fromEntity || t('composer.parentFallback') })}
                 </button>
               )}
-              {isCyberPolicyBlocking && onRotateSession && (
+              {showRotateSessionAction && (
                 <button
                   type="button"
                   disabled={sending || uploading}
@@ -334,18 +379,14 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
                   {t('main.menuRotateSession')}
                 </button>
               )}
-              {showQuickRetryCyberPolicy ? (
+              {showQuickRetryFailure ? (
                 <button
                   type="button"
                   className="primary-override"
                   disabled={!canResumeBlocking || sending || uploading}
-                  title={
-                    !canResumeBlocking
-                      ? resumeDeniedReason
-                      : t('composer.blockingCyberPolicyRetryTitle')
-                  }
+                  title={!canResumeBlocking ? resumeDeniedReason : quickRetryTitle}
                   onClick={() => {
-                    if (canResumeBlocking) void onQuickRetryCyberPolicy!();
+                    if (canResumeBlocking) void quickRetryHandler!();
                   }}
                 >
                   {t('composer.blockingCyberPolicyRetry')}

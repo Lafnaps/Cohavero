@@ -83,6 +83,15 @@ export interface Address {
   declared: boolean;
 }
 
+export type WorkFailureKind = 'cyberPolicy' | 'thirdPartyQuota' | 'geminiApiError';
+
+export interface WorkFailureDetail {
+  code?: string;
+  summary?: string;
+  resetIn?: string;
+  resetAt?: number;
+}
+
 export interface Work {
   autoDispatch?: AutoDispatchReceipt;
   ownerScope?: OwnerScope;
@@ -91,8 +100,9 @@ export interface Work {
   planProvenance?: PlanProvenance;
   targetBinding?: unknown;
   limits?: TaskLimits;
-  failureKind?: 'cyberPolicy';
+  failureKind?: WorkFailureKind;
   hadExternalToolCalls?: boolean;
+  failureDetail?: WorkFailureDetail;
   progressGuard?: {
     execution: string;
     signature: string;

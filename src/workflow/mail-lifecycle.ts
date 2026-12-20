@@ -156,8 +156,50 @@ function completeWorkReply(mail: WorkspaceMail, w: Work): void {
 }
 
 export interface WorkTurnFailureMeta {
-  failureKind?: 'cyberPolicy';
+  failureKind?: Work['failureKind'];
   hadExternalToolCalls?: boolean;
+  failureDetail?: Work['failureDetail'];
+}
+
+function applyStructuredWorkFailure(
+  w: Work,
+  failureMeta: WorkTurnFailureMeta,
+  guardReason?: string,
+): boolean {
+  const kind = failureMeta.failureKind;
+  if (!kind) return false;
+  w.failureKind = kind;
+  w.hadExternalToolCalls =
+    typeof failureMeta.hadExternalToolCalls === 'boolean' ? failureMeta.hadExternalToolCalls : undefined;
+  w.failureDetail = failureMeta.failureDetail ? {...failureMeta.failureDetail} : undefined;
+  if (kind === 'cyberPolicy') {
+    w.reason =
+      guardReason ||
+      (w.hadExternalToolCalls === false
+        ? 'Interrupted by OpenAI safety filter (cyberPolicy) before external commands ran. Start a new session or temporarily switch models and retry the work.'
+        : 'Interrupted by OpenAI safety filter (cyberPolicy). Check the saved result; before retrying, start a new session or temporarily switch models.');
+    return true;
+  }
+  if (kind === 'thirdPartyQuota') {
+    const resetSuffix = w.failureDetail?.resetIn ? ` (resets in ${w.failureDetail.resetIn})` : '';
+    w.reason =
+      guardReason ||
+      (w.hadExternalToolCalls === false
+        ? `Interrupted by third-party model usage limit${resetSuffix} before external commands ran. Switch to a Gemini model or wait for the reset, then retry the work.`
+        : `Interrupted by third-party model usage limit${resetSuffix}. Check the saved result, switch to a Gemini model or wait for the reset, then resume the work.`);
+    return true;
+  }
+  if (kind === 'geminiApiError') {
+    const summaryPart = w.failureDetail?.summary ? ` (${w.failureDetail.summary})` : '';
+    const resetPart = w.failureDetail?.resetIn ? ` (resets in ${w.failureDetail.resetIn})` : '';
+    w.reason =
+      guardReason ||
+      (w.hadExternalToolCalls === false
+        ? `Interrupted by Gemini API error${summaryPart}${resetPart} before external commands ran. You can safely retry the work.`
+        : `Interrupted by Gemini API error${summaryPart}${resetPart}. Check the saved result before resuming the work.`);
+    return true;
+  }
+  return false;
 }
 
 export function finishWorkTurn(
@@ -174,19 +216,41 @@ export function finishWorkTurn(
     const guardReason = recordTaskProgress(w, m.id + ':' + m.nativeTurnId, status, mail.limits(w));
     if (status !== 'completed') {
       w.status = 'uncertain';
-      if (failureMeta?.failureKind === 'cyberPolicy') {
-        w.failureKind = 'cyberPolicy';
-        w.hadExternalToolCalls =
-          typeof failureMeta.hadExternalToolCalls === 'boolean' ? failureMeta.hadExternalToolCalls : undefined;
-        w.reason =
-          guardReason ||
-          (w.hadExternalToolCalls === false
-            ? 'Interrupted by OpenAI safety filter (cyberPolicy) before external commands ran. Start a new session or temporarily switch models and retry the work.'
-            : 'Interrupted by OpenAI safety filter (cyberPolicy). Check the saved result; before retrying, start a new session or temporarily switch models.');
+      if (!failureMeta || !applyStructuredWorkFailure(w, failureMeta, guardReason)) {
+        w.failureKind = undefined;
+        w.hadExternalToolCalls = undefined;
+        w.failureDetail = undefined;
+        w.reason = guardReason || 'Turn interrupted: result verification required before continuing';
+      }
+      mail.save(w);
+      mail.unblockParents();
+      return;
+    }
+    const report = w.report?.messageId === m.id ? w.report : null;
+    if (!report) {
+      if (w.kind !== 'task') {
+        w.failureKind = undefined;
+        w.hadExternalToolCalls = undefined;
+        w.failureDetail = undefined;
+        w.status = 'completed';
+        mail.save(w);
+        return;
+      }
+      w.status = 'uncertain';
+      if (w.reportError?.messageId === m.id) {
+        w.failureKind = undefined;
+        w.hadExternalToolCalls = undefined;
+        w.failureDetail = undefined;
+        w.reason = w.reportError.reason;
+      } else if (failureMeta && applyStructuredWorkFailure(w, failureMeta, guardReason)) {
+        // Structured inline provider failure (e.g. agy.exe third-party 5h limit or Gemini API error
+        // delivered as an end_turn warning text without calling report_work).
       } else {
         w.failureKind = undefined;
         w.hadExternalToolCalls = undefined;
-        w.reason = guardReason || 'Turn interrupted: result verification required before continuing';
+        w.failureDetail = undefined;
+        w.reason =
+          'Turn finished without an accepted report_work; result requires verification and automatic replay is not allowed';
       }
       mail.save(w);
       mail.unblockParents();
@@ -194,22 +258,7 @@ export function finishWorkTurn(
     }
     w.failureKind = undefined;
     w.hadExternalToolCalls = undefined;
-    const report = w.report?.messageId === m.id ? w.report : null;
-    if (!report) {
-      if (w.kind !== 'task') {
-        w.status = 'completed';
-        mail.save(w);
-        return;
-      }
-      w.status = 'uncertain';
-      w.reason =
-        w.reportError?.messageId === m.id
-          ? w.reportError.reason
-          : 'Turn finished without an accepted report_work; result requires verification and automatic replay is not allowed';
-      mail.save(w);
-      mail.unblockParents();
-      return;
-    }
+    w.failureDetail = undefined;
     w.reason = report.summary;
     if (report.status === 'completed') {
       if (
@@ -592,6 +641,9 @@ export function cancelWorkInTransaction(
     }
   }
   w.status = 'cancelled';
+  w.failureKind = undefined;
+  w.hadExternalToolCalls = undefined;
+  w.failureDetail = undefined;
   w.reason = reason?.trim() || 'Further execution cancelled by owner; previous results preserved';
   mail.save(w);
   return w;
@@ -647,6 +699,9 @@ export function cancelUncertainWorkInTransaction(mail: WorkspaceMail, id: string
     }
   }
   w.status = 'cancelled';
+  w.failureKind = undefined;
+  w.hadExternalToolCalls = undefined;
+  w.failureDetail = undefined;
   w.reason = 'Verification confirmed by owner; further execution cancelled without replay';
   mail.save(w);
   return w;
@@ -824,6 +879,7 @@ export function resumeWorkForOwner(
     w.reason = EN_WORK_OWNER_RESUME_REASON;
     w.failureKind = undefined;
     w.hadExternalToolCalls = undefined;
+    w.failureDetail = undefined;
     w.progressGuard = undefined;
     w.report = undefined;
     if (w.conversationId) {

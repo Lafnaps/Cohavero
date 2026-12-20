@@ -135,9 +135,13 @@ export function describeStatusBanner(
         semanticBlockerCodes,
         taskWait?.kind || '',
         taskWait?.taskId || '',
+        taskWait?.apiError?.code || '',
+        taskWait?.apiError?.resetIn || '',
         taskWait?.resumeAt || '',
         taskWait?.decisionKey || '',
-        blockingIncoming ? `${blockingIncoming.id}:${blockingIncoming.status}:${blockingIncoming.parentOwned ? 'p' : 's'}:${blockingIncoming.failureKind || ''}` : '',
+        blockingIncoming
+          ? `${blockingIncoming.id}:${blockingIncoming.status}:${blockingIncoming.parentOwned ? 'p' : 's'}:${blockingIncoming.failureKind || ''}:${blockingIncoming.failureDetail?.code || ''}:${blockingIncoming.failureDetail?.resetIn || ''}`
+          : '',
         ownerReconcileConfirm?.allowed ? `orc:${ownerReconcileConfirm.messageIds.join(',')}` : '',
         needsReconcile ? 'reconcile' : '',
         historical ? 'historical' : '',

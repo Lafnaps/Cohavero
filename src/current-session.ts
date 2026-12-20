@@ -120,7 +120,13 @@ function semanticLaneViewDigestInput(lv: LaneView) {
           taskId: lv.taskWait.taskId,
           isApiError: lv.taskWait.isApiError ?? false,
           apiError: lv.taskWait.apiError
-            ? {code: lv.taskWait.apiError.code, summary: lv.taskWait.apiError.summary}
+            ? {
+                code: lv.taskWait.apiError.code,
+                summary: lv.taskWait.apiError.summary,
+                kind: lv.taskWait.apiError.kind ?? null,
+                resetIn: lv.taskWait.apiError.resetIn ?? null,
+                resetAt: lv.taskWait.apiError.resetAt ?? null,
+              }
             : null,
           resumeAt: lv.taskWait.resumeAt ?? null,
           decisionKey: lv.taskWait.decisionKey ?? null,
@@ -141,6 +147,14 @@ function semanticLaneViewDigestInput(lv: LaneView) {
           parentOwned: lv.blockingIncomingWork.parentOwned,
           updatedAt: lv.blockingIncomingWork.updatedAt,
           failureKind: lv.blockingIncomingWork.failureKind ?? null,
+          failureDetail: lv.blockingIncomingWork.failureDetail
+            ? {
+                code: lv.blockingIncomingWork.failureDetail.code ?? null,
+                summary: lv.blockingIncomingWork.failureDetail.summary ?? null,
+                resetIn: lv.blockingIncomingWork.failureDetail.resetIn ?? null,
+                resetAt: lv.blockingIncomingWork.failureDetail.resetAt ?? null,
+              }
+            : null,
           hadExternalToolCalls: lv.blockingIncomingWork.hadExternalToolCalls ?? null,
           overrideActions: lv.blockingIncomingWork.overrideActions
             ? {

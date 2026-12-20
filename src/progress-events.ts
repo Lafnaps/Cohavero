@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { validateServerParams } from './server-i18n-schema.ts';
 import { eventFactFingerprint, hasSystemFactsTable } from './system-facts.ts';
 
 const eventFactUdfRegistered = new WeakSet<DatabaseSync>();
@@ -296,10 +297,46 @@ function trustedCyberPolicyI18n(e: any, body: any): { key: 'progress.cyberPolicy
   return { key: 'progress.cyberPolicy', params: {} };
 }
 
+function trustedGeminiErrorI18n(
+  e: any,
+  body: any,
+):
+  | { key: 'progress.thirdPartyQuota'; params: Record<string, never> }
+  | { key: 'progress.thirdPartyQuotaReset'; params: { resetIn: string } }
+  | { key: 'progress.geminiApiError'; params: { summary: string } }
+  | { key: 'progress.geminiApiErrorReset'; params: { summary: string; resetIn: string } }
+  | undefined {
+  if (e?.type !== 'error' || !body || typeof body !== 'object' || Array.isArray(body)) return undefined;
+  const err = body.error;
+  if (!err || typeof err !== 'object' || Array.isArray(err)) return undefined;
+  const code = typeof err.code === 'string' ? err.code.trim() : '';
+  const kind = typeof err.kind === 'string' ? err.kind.trim() : '';
+  const summary = typeof err.summary === 'string' ? err.summary.trim() : '';
+  const resetIn = typeof err.resetIn === 'string' ? err.resetIn.trim() : '';
+  if (kind === 'third_party_quota' || code === 'THIRD_PARTY_QUOTA') {
+    if (resetIn && validateServerParams('progress.thirdPartyQuotaReset', { resetIn })) {
+      return { key: 'progress.thirdPartyQuotaReset', params: { resetIn } };
+    }
+    return { key: 'progress.thirdPartyQuota', params: {} };
+  }
+  if (summary && (kind === 'api_error' || kind === 'quota')) {
+    if (resetIn && validateServerParams('progress.geminiApiErrorReset', { summary, resetIn })) {
+      return { key: 'progress.geminiApiErrorReset', params: { summary, resetIn } };
+    }
+    if (validateServerParams('progress.geminiApiError', { summary })) {
+      return { key: 'progress.geminiApiError', params: { summary } };
+    }
+  }
+  return undefined;
+}
+
 export function progressEventEntry(e: any) {
   const body = JSON.parse(e.body);
   const identity = (value: unknown) => typeof value === 'string' && /^[\w-]{1,120}$/.test(value) ? value : undefined;
-  const i18n = trustedRunConflictI18n(e, body) || trustedCyberPolicyI18n(e, body);
+  const i18n =
+    trustedRunConflictI18n(e, body) ||
+    trustedCyberPolicyI18n(e, body) ||
+    trustedGeminiErrorI18n(e, body);
   const lastAtIso = e.lastAt ? new Date(e.lastAt).toISOString() : '';
   return {
     id: 'event:' + e.seq, createdAt: e.created_at, source: 'event', order: [2,e.seq,0],
