@@ -105,6 +105,10 @@ Press **Ctrl+C** in the terminal to perform an ordered graceful shutdown (`web` 
 
 By default, entity bootstrap prompts use neutral English (`Reply in the owner language.`). To hint a preferred reply language for agent turns (independent of the UI language selector), pass `--owner-language ru` (or any BCP-47 tag / language name) during `npm run init` or set `"ownerLanguage"` in `config.json`.
 
+### Optional live terminal
+
+Hosts with an authorized terminal adapter can expose a [live terminal view](docs/live-terminal.md) under **Tools > Data & alerts**. A standard installation keeps this feature off.
+
 ## Verification and Development
 
 ```bash

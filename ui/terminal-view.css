@@ -1,0 +1,49 @@
+.terminal-dialog {
+  box-sizing: border-box;
+  width: min(60rem, 100vw);
+  height: min(44rem, 100dvh);
+  max-width: 100vw;
+  max-height: 100dvh;
+  margin: auto;
+  padding: 1rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--cohavero-radius-lg);
+}
+.terminal-dialog[open] {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .6rem;
+}
+.terminal-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.terminal-heading, .terminal-status, .terminal-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .6rem;
+}
+.terminal-heading strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.terminal-dialog button { min-height: var(--cohavero-btn-h-touch); }
+.terminal-status { color: var(--muted); font-size: .9rem; }
+.terminal-screen {
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--canvas);
+  border-radius: var(--cohavero-radius-md);
+  padding: .75rem;
+  font: 14px/1.35 ui-monospace, monospace;
+  white-space: pre;
+  text-align: left;
+}
+.terminal-line input { min-width: 0; flex: 1; font-size: 16px; }
+@media (max-width: 640px), (max-height: 480px) {
+  .terminal-dialog {
+    border: 0;
+    border-radius: 0;
+    padding: max(.5rem, env(safe-area-inset-top)) max(.5rem, env(safe-area-inset-right))
+      max(.5rem, env(safe-area-inset-bottom)) max(.5rem, env(safe-area-inset-left));
+  }
+}
