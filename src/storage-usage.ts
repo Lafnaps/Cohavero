@@ -1,0 +1,1630 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {randomBytes} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import type {Config} from './config.ts';
+import type {Conversation, EntitySpec} from './types.ts';
+import {
+  assertNoReparseInChain,
+  compactProjectCacheSegment,
+  isWithinStorageRoot,
+  loadValidatedStoragePaths,
+  readDurableStorageIndex,
+  resolveProjectStorageIdentity,
+  type StorageAllocationRecord,
+  type StorageWatchZoneSpec,
+  type ValidatedStoragePaths,
+} from './storage-routing.ts';
+import {
+  DEFAULT_MIN_CLOSED_AGE_DAYS,
+  QUARANTINE_DIR_NAME,
+  isRecordedChildPossiblyAlive,
+  isStrictManagedCacheLeaf,
+  listQuarantinedItems,
+  type QuarantineBarriers,
+  type QuarantineStatusSummary,
+} from './storage-quarantine.ts';
+import {scanVaultHygieneAsync, type VaultHygieneFinding, type VaultHygieneSummary} from './hygiene-audit.ts';
+
+const SIZE_CACHE_FILE = 'storage-size-cache.json';
+const USAGE_SNAPSHOT_FILE = 'storage-usage-snapshot.json';
+const OUT_OF_BOUNDS_LOG = 'out-of-bounds-writes.jsonl';
+const MAX_OOB_LINES = 1_000;
+const MAX_OOB_BYTES = 1024 * 1024;
+const YIELD_EVERY_OPS = 64;
+const USAGE_CACHE_TTL_MS = 60_000;
+const WINDOWS_SYSTEM_ROOT_FILES = new Set([
+  'pagefile.sys',
+  'hiberfil.sys',
+  'swapfile.sys',
+  'dumpstack.log',
+  'dumpstack.log.tmp',
+  'bootmgr',
+  'bootnxt',
+  'ntldr',
+  'io.sys',
+  'msdos.sys',
+  'config.sys',
+  'autoexec.bat',
+  'desktop.ini',
+  'thumbs.db',
+]);
+
+export interface OutOfBoundsWriteRecord {
+  id: string;
+  recordedAtUtc: string;
+  projectId: string;
+  projectKey: string;
+  entityId: string;
+  laneKey: string;
+  conversationId: string;
+  taskId: string | null;
+  workId: string | null;
+  engine: string;
+  toolName: string;
+  path: string;
+}
+
+export interface OutOfBoundsWriteView extends OutOfBoundsWriteRecord {
+  exists: boolean;
+  bytes: number;
+  attribution: 'confirmed_tool_call';
+}
+
+export interface PathUsageEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  bytes: number;
+  files: number;
+  dirs: number;
+  mtimeUtc: string | null;
+  truncated: boolean;
+  attribution: 'managed_folder' | 'unmarked_in_project_root' | 'unknown';
+}
+
+export interface ManagedAllocationUsage {
+  allocationId: string;
+  dataClass: 'cache_run_temp' | 'cache_task_scratch' | 'task_work';
+  projectId: string;
+  projectKey: string;
+  laneKey: string;
+  entityId: string;
+  conversationId: string;
+  taskKey: string | null;
+  workId: string | null;
+  runId: string;
+  path: string;
+  state: StorageAllocationRecord['state'];
+  retention: 'keep' | '30d' | 'ephemeral' | null;
+  createdAtUtc: string;
+  closedAtUtc: string | null;
+  reviewAfterUtc: string | null;
+  reviewDue: boolean;
+  maxActivityUtc: string | null;
+  ageDays: number | null;
+  bytes: number;
+  files: number;
+  dirs: number;
+  exists: boolean;
+  truncated: boolean;
+  eligibleForQuarantine: boolean;
+  quarantineBlockedReason?: string;
+  attribution: 'managed_allocation';
+}
+
+export interface ProjectStorageUsage {
+  projectKey: string;
+  projectId: string | null;
+  displayName: string;
+  totalBytes: number;
+  managedCacheBytes: number;
+  reclaimableCacheBytes: number;
+  legacyCacheBytes: number;
+  managedWorkBytes: number;
+  unmarkedWorkBytes: number;
+  archivesBytes: number;
+  runtimeBytes: number;
+  vaultBytes: number;
+  managedCache: {
+    bytes: number;
+    files: number;
+    activeCount: number;
+    closedCount: number;
+    quarantineEligibleCount: number;
+    quarantineEligibleBytes: number;
+    items: ManagedAllocationUsage[];
+  };
+  legacyCache: {
+    bytes: number;
+    files: number;
+    dirs: number;
+    items: PathUsageEntry[];
+  };
+  managedWork: {
+    bytes: number;
+    files: number;
+    openCount: number;
+    closedCount: number;
+    reviewDueCount: number;
+    items: ManagedAllocationUsage[];
+  };
+  unmarkedWork: {
+    bytes: number;
+    files: number;
+    dirs: number;
+    items: PathUsageEntry[];
+  };
+  archives: {bytes: number; files: number; dirs: number; truncated: boolean};
+  runtime: {bytes: number; files: number; dirs: number; truncated: boolean};
+  vault: {
+    bytes: number;
+    files: number;
+    warningsCount: number;
+    topWarnings: VaultHygieneFinding[];
+  };
+  outOfBoundsWrites: OutOfBoundsWriteView[];
+}
+
+export interface SharedZoneItem {
+  name: string;
+  path: string;
+  isDir: boolean;
+  bytes: number;
+  files: number;
+  mtimeUtc: string;
+  originHint: 'browser_download' | 'local_write' | 'unknown';
+  attribution: 'heuristic_name_match' | 'unknown';
+  probableProjectKey?: string;
+}
+
+export interface SharedZoneUsage {
+  id: string;
+  label: string;
+  kind: 'downloads' | 'temp' | 'drive_root' | 'custom';
+  path: string;
+  exists: boolean;
+  totalItems: number;
+  totalBytes: number;
+  recent7dCount: number;
+  probableMatchCount: number;
+  reparseSkipped: number;
+  truncated: boolean;
+  items: SharedZoneItem[];
+}
+
+export interface StorageUsageSnapshot {
+  version: 1;
+  capturedAtUtc: string;
+  host: string;
+  storageOk: boolean;
+  storageMode: 'strict' | 'portable';
+  storageWarning: string | null;
+  roots: {
+    root: string;
+    work: string;
+    cache: string;
+    runtime: string;
+    archives: string;
+    knowledge: string;
+  } | null;
+  summary: {
+    projectCount: number;
+    totalManagedCacheBytes: number;
+    totalReclaimableCacheBytes: number;
+    totalReclaimableCacheCount: number;
+    totalLegacyCacheBytes: number;
+    totalManagedWorkBytes: number;
+    totalUnmarkedWorkBytes: number;
+    totalUnmarkedWorkCount: number;
+    totalArchivesBytes: number;
+    totalRuntimeBytes: number;
+    totalVaultBytes: number;
+    totalVaultWarnings: number;
+    totalOutOfBoundsWrites: number;
+    totalSharedZoneBytes: number;
+    totalSharedZoneMatches: number;
+    totalUnmatchedCacheDirs: number;
+  };
+  projects: ProjectStorageUsage[];
+  sharedZones: SharedZoneUsage[];
+  unmatchedCacheDirs: PathUsageEntry[];
+  quarantine: QuarantineStatusSummary;
+  elapsedMs: number;
+  truncated: boolean;
+}
+
+interface SizeCacheEntry {
+  mtimeMs: number;
+  files: number;
+  dirs: number;
+  bytes: number;
+  maxActivityMs: number;
+  complete: boolean;
+  reparseSkipped: number;
+  sampledAtUtc: string;
+}
+
+interface SizeCacheFile {
+  version: 1;
+  entries: Record<string, SizeCacheEntry>;
+}
+
+interface WalkBudget {
+  maxVisited: number;
+  visited: number;
+  deadlineMs: number;
+  truncated: boolean;
+  opsSinceYield: number;
+}
+
+function normPath(p: string): string {
+  const full = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? full.toLowerCase() : full;
+}
+
+function yieldLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function atomicWriteJson(filePath: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), {recursive: true});
+  const tmp = `${filePath}.${randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function stateFilePath(cfg: Pick<Config, 'runtime'>, name: string): string {
+  return path.join(cfg.runtime, 'state', name);
+}
+
+function loadSizeCache(cfg: Pick<Config, 'runtime'>): SizeCacheFile {
+  const file = stateFilePath(cfg, SIZE_CACHE_FILE);
+  try {
+    if (!fs.existsSync(file)) return {version: 1, entries: {}};
+    assertNoReparseInChain(file);
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
+      return parsed as SizeCacheFile;
+    }
+  } catch {}
+  return {version: 1, entries: {}};
+}
+
+function saveSizeCache(cfg: Pick<Config, 'runtime'>, cache: SizeCacheFile): void {
+  try {
+    const keys = Object.keys(cache.entries);
+    if (keys.length > 4_000) {
+      const sorted = keys
+        .map((k) => [k, cache.entries[k]] as const)
+        .sort((a, b) => (a[1].sampledAtUtc || '').localeCompare(b[1].sampledAtUtc || ''));
+      for (const [oldKey] of sorted.slice(0, keys.length - 3_000)) {
+        delete cache.entries[oldKey];
+      }
+    }
+    const file = stateFilePath(cfg, SIZE_CACHE_FILE);
+    assertNoReparseInChain(file);
+    atomicWriteJson(file, cache);
+  } catch {}
+}
+
+async function measurePathBounded(
+  targetPath: string,
+  budget: WalkBudget,
+  sizeCache: SizeCacheFile,
+  options: {allowCache?: boolean; maxCacheAgeMs?: number; maxDepth?: number; maxLocalEntries?: number} = {},
+): Promise<{
+  exists: boolean;
+  isDir: boolean;
+  files: number;
+  dirs: number;
+  bytes: number;
+  mtimeMs: number;
+  maxActivityMs: number;
+  reparseSkipped: number;
+  complete: boolean;
+}> {
+  const full = path.resolve(targetPath);
+  const key = normPath(full);
+  try {
+    assertNoReparseInChain(full);
+  } catch {
+    return {
+      exists: true,
+      isDir: false,
+      files: 0,
+      dirs: 0,
+      bytes: 0,
+      mtimeMs: 0,
+      maxActivityMs: 0,
+      reparseSkipped: 1,
+      complete: false,
+    };
+  }
+  let rootStat: fs.Stats;
+  try {
+    rootStat = await fs.promises.lstat(full);
+  } catch {
+    return {
+      exists: false,
+      isDir: false,
+      files: 0,
+      dirs: 0,
+      bytes: 0,
+      mtimeMs: 0,
+      maxActivityMs: 0,
+      reparseSkipped: 0,
+      complete: true,
+    };
+  }
+  if (rootStat.isSymbolicLink()) {
+    return {
+      exists: true,
+      isDir: false,
+      files: 0,
+      dirs: 0,
+      bytes: 0,
+      mtimeMs: rootStat.mtimeMs,
+      maxActivityMs: rootStat.mtimeMs,
+      reparseSkipped: 1,
+      complete: false,
+    };
+  }
+  if (!rootStat.isDirectory()) {
+    return {
+      exists: true,
+      isDir: false,
+      files: rootStat.isFile() ? 1 : 0,
+      dirs: 0,
+      bytes: rootStat.isFile() ? rootStat.size : 0,
+      mtimeMs: rootStat.mtimeMs,
+      maxActivityMs: rootStat.mtimeMs,
+      reparseSkipped: 0,
+      complete: true,
+    };
+  }
+
+  // O(1) cache hit for closed/immutable directories when root mtime has not changed.
+  if (options.allowCache) {
+    const cached = sizeCache.entries[key];
+    const cacheAgeOk =
+      options.maxCacheAgeMs === undefined ||
+      (cached?.sampledAtUtc && Date.now() - Date.parse(cached.sampledAtUtc) <= options.maxCacheAgeMs);
+    if (cached && cached.complete && cacheAgeOk && Math.abs(cached.mtimeMs - rootStat.mtimeMs) < 1) {
+      return {
+        exists: true,
+        isDir: true,
+        files: cached.files,
+        dirs: cached.dirs,
+        bytes: cached.bytes,
+        mtimeMs: rootStat.mtimeMs,
+        maxActivityMs: cached.maxActivityMs,
+        reparseSkipped: cached.reparseSkipped,
+        complete: true,
+      };
+    }
+  }
+
+  const maxDepth = options.maxDepth ?? 16;
+  const maxLocalEntries = options.maxLocalEntries ?? 600_000;
+  let files = 0;
+  let dirs = 0;
+  let bytes = 0;
+  let maxActivityMs = rootStat.mtimeMs;
+  let reparseSkipped = 0;
+  let complete = true;
+  let localVisited = 0;
+
+  const stack: Array<{dir: string; depth: number}> = [{dir: full, depth: 0}];
+  while (stack.length > 0) {
+    if (budget.visited >= budget.maxVisited || Date.now() >= budget.deadlineMs || localVisited >= maxLocalEntries) {
+      complete = false;
+      budget.truncated = true;
+      break;
+    }
+    const cur = stack.pop()!;
+    let dh: fs.Dir;
+    try {
+      dh = await fs.promises.opendir(cur.dir);
+    } catch {
+      complete = false;
+      continue;
+    }
+    try {
+      for await (const entry of dh) {
+        budget.visited++;
+        localVisited++;
+        budget.opsSinceYield++;
+        if (budget.opsSinceYield >= YIELD_EVERY_OPS) {
+          budget.opsSinceYield = 0;
+          await yieldLoop();
+        }
+        if (budget.visited >= budget.maxVisited || Date.now() >= budget.deadlineMs || localVisited >= maxLocalEntries) {
+          complete = false;
+          budget.truncated = true;
+          break;
+        }
+        const entryPath = path.join(cur.dir, entry.name);
+        try {
+          const st = await fs.promises.lstat(entryPath);
+          if (st.isSymbolicLink()) {
+            reparseSkipped++;
+            continue;
+          }
+          if (st.mtimeMs > maxActivityMs) maxActivityMs = st.mtimeMs;
+          if (st.isDirectory()) {
+            dirs++;
+            if (cur.depth < maxDepth) {
+              stack.push({dir: entryPath, depth: cur.depth + 1});
+            } else {
+              complete = false;
+            }
+          } else if (st.isFile()) {
+            files++;
+            bytes += st.size;
+          }
+        } catch {
+          complete = false;
+        }
+      }
+    } catch {
+      complete = false;
+    }
+  }
+
+  if (options.allowCache && complete && reparseSkipped === 0) {
+    sizeCache.entries[key] = {
+      mtimeMs: rootStat.mtimeMs,
+      files,
+      dirs,
+      bytes,
+      maxActivityMs,
+      complete: true,
+      reparseSkipped,
+      sampledAtUtc: new Date().toISOString(),
+    };
+  }
+
+  return {
+    exists: true,
+    isDir: true,
+    files,
+    dirs,
+    bytes,
+    mtimeMs: rootStat.mtimeMs,
+    maxActivityMs,
+    reparseSkipped,
+    complete,
+  };
+}
+
+// --- Out-of-bounds write telemetry (Layer 2A) ---
+
+const recentOobDedupe = new Map<string, number>();
+
+export function readOutOfBoundsWrites(cfg: Pick<Config, 'runtime'>): OutOfBoundsWriteRecord[] {
+  const file = stateFilePath(cfg, OUT_OF_BOUNDS_LOG);
+  if (!fs.existsSync(file)) return [];
+  try {
+    assertNoReparseInChain(file);
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+    const out: OutOfBoundsWriteRecord[] = [];
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object' && typeof parsed.path === 'string' && typeof parsed.projectKey === 'string') {
+          out.push(parsed as OutOfBoundsWriteRecord);
+        }
+      } catch {}
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function recordOutOfBoundsWrite(
+  cfg: Pick<Config, 'runtime'>,
+  record: Omit<OutOfBoundsWriteRecord, 'id' | 'recordedAtUtc'>,
+): OutOfBoundsWriteRecord | null {
+  try {
+    const dedupeKey = `${record.conversationId}|${record.taskId || ''}|${normPath(record.path)}`;
+    const now = Date.now();
+    const last = recentOobDedupe.get(dedupeKey);
+    if (last && now - last < 10_000) return null;
+    recentOobDedupe.set(dedupeKey, now);
+    if (recentOobDedupe.size > 500) {
+      for (const [k, t] of recentOobDedupe) {
+        if (now - t > 60_000) recentOobDedupe.delete(k);
+      }
+    }
+
+    const full: OutOfBoundsWriteRecord = {
+      id: `oob-${randomBytes(5).toString('hex')}`,
+      recordedAtUtc: new Date(now).toISOString(),
+      ...record,
+    };
+    const file = stateFilePath(cfg, OUT_OF_BOUNDS_LOG);
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    assertNoReparseInChain(file);
+    const line = JSON.stringify(full) + '\n';
+    let needCompact = false;
+    try {
+      const st = fs.statSync(file);
+      if (st.size + Buffer.byteLength(line) > MAX_OOB_BYTES) needCompact = true;
+    } catch {}
+    if (needCompact) {
+      const existing = fs.existsSync(file)
+        ? fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean)
+        : [];
+      const trimmed = existing.slice(-(MAX_OOB_LINES - 1));
+      trimmed.push(JSON.stringify(full));
+      const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, trimmed.join('\n') + '\n', 'utf8');
+      fs.renameSync(tmp, file);
+    } else {
+      fs.appendFileSync(file, line, 'utf8');
+    }
+    return full;
+  } catch {
+    return null;
+  }
+}
+
+export function extractWrittenPathsFromToolEvent(
+  engine: string,
+  method: string,
+  payload: any,
+  cwd: string,
+): Array<{toolName: string; filePath: string}> {
+  const results: Array<{toolName: string; filePath: string}> = [];
+  const pushIfPath = (toolName: string, raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '/dev/null' || /^nul$/i.test(trimmed)) return;
+    const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : cwd ? path.resolve(cwd, trimmed) : '';
+    if (!resolved || !path.isAbsolute(resolved)) return;
+    results.push({toolName, filePath: resolved});
+  };
+
+  if (method === 'gemini/tool') {
+    const p = payload?.payload || payload;
+    const name = String(p?.name || '').trim();
+    if (['write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'write_to_file'].includes(name)) {
+      const args = p?.args || p?.rawInput || {};
+      pushIfPath(name, args.Path ?? args.TargetFile ?? args.file_path ?? args.path);
+    }
+    return results;
+  }
+
+  if (method === 'item/completed') {
+    const item = payload?.item;
+    if (!item || typeof item !== 'object') return results;
+    if (item.type === 'fileChange') {
+      if (Array.isArray(item.changes)) {
+        for (const ch of item.changes) {
+          pushIfPath('fileChange', ch?.path ?? ch?.filePath);
+        }
+      } else {
+        pushIfPath('fileChange', item.path ?? item.filePath);
+      }
+      return results;
+    }
+    if (item.type === 'toolCall') {
+      const name = String(item.name || '').trim();
+      if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'write_file', 'edit_file'].includes(name)) {
+        const input = item.input || {};
+        pushIfPath(name, input.file_path ?? input.notebook_path ?? input.path ?? input.Path);
+      }
+      return results;
+    }
+  }
+  void engine;
+  return results;
+}
+
+/**
+ * Lightweight, non-throwing hook for manager-turn-engine.ts:
+ * records confirmed direct tool writes that land outside the lane's allowed project roots.
+ */
+export function observeToolFileWrites(
+  cfg: Config,
+  conversation: Pick<Conversation, 'id' | 'engine' | 'project' | 'entity' | 'entityId' | 'cwd' | 'activeTaskId'>,
+  method: string,
+  payload: any,
+  options: {
+    spec?: Pick<EntitySpec, 'id' | 'project' | 'entity' | 'charter'>;
+    taskId?: string | null;
+    workId?: string | null;
+    hostNameOverride?: string;
+    allowCustomRoots?: boolean;
+  } = {},
+): OutOfBoundsWriteRecord[] {
+  const candidates = extractWrittenPathsFromToolEvent(conversation.engine, method, payload, conversation.cwd || '');
+  if (!candidates.length) return [];
+
+  const loaded = loadValidatedStoragePaths(cfg, {
+    hostNameOverride: options.hostNameOverride,
+    allowCustomRoots: options.allowCustomRoots,
+  });
+  if (!loaded.ok) return [];
+  const storage = loaded.paths;
+
+  let proj: {projectId: string; projectKey: string; vaultDir: string | null};
+  try {
+    proj = resolveProjectStorageIdentity(cfg, conversation.project, options.spec, {
+      canonicalProjectKeys: storage.policy?.canonicalProjectKeys,
+      readOnly: true,
+    });
+  } catch {
+    return [];
+  }
+
+  const allowedRoots: string[] = [];
+  if (conversation.cwd && path.isAbsolute(conversation.cwd)) allowedRoots.push(path.resolve(conversation.cwd));
+  allowedRoots.push(path.join(storage.work, proj.projectKey));
+  allowedRoots.push(path.join(storage.cache, proj.projectKey));
+  allowedRoots.push(path.join(storage.archives, proj.projectKey));
+  allowedRoots.push(path.join(storage.runtime, proj.projectKey));
+  if (proj.vaultDir) {
+    allowedRoots.push(path.join(storage.knowledge, 'Projects', proj.vaultDir));
+  }
+  if (storage.mode === 'portable') {
+    if (cfg.work && path.isAbsolute(cfg.work)) allowedRoots.push(path.resolve(cfg.work));
+    if (cfg.cache && path.isAbsolute(cfg.cache)) allowedRoots.push(path.resolve(cfg.cache));
+  }
+
+  const entityId = options.spec?.id || conversation.entityId || conversation.id;
+  const laneKey = options.spec?.entity || conversation.entity || 'chat';
+  const recorded: OutOfBoundsWriteRecord[] = [];
+
+  for (const cand of candidates) {
+    const resolved = path.resolve(cand.filePath);
+    const inAllowedRoot = allowedRoots.some((root) => isWithinStorageRoot(root, resolved));
+    if (inAllowedRoot) continue;
+    // Allow cross-domain Inbox.md notes inside Vault per workspace rules.
+    if (
+      isWithinStorageRoot(storage.knowledge, resolved) &&
+      path.basename(resolved).toLowerCase() === 'inbox.md'
+    ) {
+      continue;
+    }
+    const rec = recordOutOfBoundsWrite(cfg, {
+      projectId: proj.projectId,
+      projectKey: proj.projectKey,
+      entityId,
+      laneKey,
+      conversationId: conversation.id,
+      taskId: options.taskId ?? conversation.activeTaskId ?? null,
+      workId: options.workId ?? null,
+      engine: conversation.engine,
+      toolName: cand.toolName,
+      path: resolved,
+    });
+    if (rec) recorded.push(rec);
+  }
+  return recorded;
+}
+
+// --- Shared Host Watchlist Zones (Layer 2B: Downloads + Temp + Drive Roots) ---
+
+let cachedDownloadsDir: string | null | undefined;
+
+export function resolveSystemDownloadsDir(): string | null {
+  if (cachedDownloadsDir !== undefined) return cachedDownloadsDir;
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'reg.exe',
+        [
+          'query',
+          'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders',
+          '/v',
+          '{374DE290-123F-4565-9164-39C4925E467B}',
+        ],
+        {encoding: 'utf8', timeout: 2000, windowsHide: true},
+      );
+      const match = /REG_(?:EXPAND_)?SZ\s+(.+)$/im.exec(out);
+      if (match && match[1]) {
+        const expanded = match[1]
+          .trim()
+          .replace(/%([^%]+)%/g, (_, envName) => process.env[envName] || `%${envName}%`);
+        if (path.isAbsolute(expanded)) {
+          cachedDownloadsDir = path.resolve(expanded);
+          return cachedDownloadsDir;
+        }
+      }
+    } catch {}
+  }
+  const home = os.homedir();
+  cachedDownloadsDir = home ? path.join(home, 'Downloads') : null;
+  return cachedDownloadsDir;
+}
+
+function resolveRealUserTempDir(): string {
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    return path.join(process.env.LOCALAPPDATA, 'Temp');
+  }
+  return os.tmpdir();
+}
+
+function buildWatchZones(
+  cfg: Pick<Config, 'testMode'>,
+  storage: ValidatedStoragePaths,
+  explicitZones?: StorageWatchZoneSpec[],
+): StorageWatchZoneSpec[] {
+  const configured = explicitZones ?? storage.policy?.watchZones?.[storage.hostName.toUpperCase()];
+  if (configured && configured.length > 0) return configured;
+  if (cfg.testMode) return [];
+
+  const zones: StorageWatchZoneSpec[] = [];
+  const downloads = resolveSystemDownloadsDir();
+  if (downloads) {
+    zones.push({id: 'downloads', label: 'Downloads', path: downloads, kind: 'downloads', maxDepth: 1});
+  }
+  const userTemp = resolveRealUserTempDir();
+  if (userTemp && !isWithinStorageRoot(storage.cache, userTemp)) {
+    zones.push({id: 'user_temp', label: 'User Temp', path: userTemp, kind: 'temp', maxDepth: 1});
+  }
+  if (storage.mode === 'strict') {
+    const seenRoots = new Set<string>();
+    for (const p of [storage.root, storage.knowledge]) {
+      const rootVol = path.parse(path.resolve(p)).root;
+      if (!rootVol) continue;
+      const k = rootVol.toLowerCase();
+      if (seenRoots.has(k)) continue;
+      seenRoots.add(k);
+      zones.push({
+        id: `root_${k.replace(/[^a-z0-9]/g, '')}`,
+        label: `Drive root (${rootVol})`,
+        path: rootVol,
+        kind: 'drive_root',
+        maxDepth: 0,
+      });
+    }
+  }
+  return zones;
+}
+
+async function detectWindowsZoneOrigin(filePath: string): Promise<'browser_download' | 'local_write' | 'unknown'> {
+  if (process.platform !== 'win32') return 'unknown';
+  try {
+    const content = await fs.promises.readFile(`${filePath}:Zone.Identifier`, 'utf8');
+    if (/^\s*ZoneId\s*=\s*[34]\b/im.test(content)) {
+      return 'browser_download';
+    }
+    return 'local_write';
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return 'local_write';
+    return 'unknown';
+  }
+}
+
+function matchProbableProjectKey(name: string, knownProjectKeys: readonly string[]): string | undefined {
+  const lowName = name.toLowerCase();
+  for (const key of knownProjectKeys) {
+    if (key.length < 4) continue;
+    const escaped = key.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
+    if (re.test(lowName)) return key;
+  }
+  return undefined;
+}
+
+async function scanSharedWatchZone(
+  zone: StorageWatchZoneSpec,
+  knownProjectKeys: readonly string[],
+  budget: WalkBudget,
+  sizeCache: SizeCacheFile,
+  now: number,
+): Promise<SharedZoneUsage> {
+  const full = path.resolve(zone.path);
+  const empty: SharedZoneUsage = {
+    id: zone.id,
+    label: zone.label,
+    kind: zone.kind,
+    path: full,
+    exists: false,
+    totalItems: 0,
+    totalBytes: 0,
+    recent7dCount: 0,
+    probableMatchCount: 0,
+    reparseSkipped: 0,
+    truncated: false,
+    items: [],
+  };
+
+  try {
+    if (zone.kind !== 'drive_root') assertNoReparseInChain(full);
+  } catch {
+    return {...empty, exists: true, reparseSkipped: 1};
+  }
+
+  let rootStat: fs.Stats;
+  try {
+    rootStat = await fs.promises.lstat(full);
+  } catch {
+    return empty;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return {...empty, exists: true, reparseSkipped: rootStat.isSymbolicLink() ? 1 : 0};
+  }
+
+  let totalItems = 0;
+  let totalBytes = 0;
+  let recent7dCount = 0;
+  let probableMatchCount = 0;
+  let reparseSkipped = 0;
+  let truncated = false;
+  const items: SharedZoneItem[] = [];
+  const sevenDaysMs = 7 * 86_400_000;
+
+  let dh: fs.Dir;
+  try {
+    dh = await fs.promises.opendir(full);
+  } catch {
+    return {...empty, exists: true};
+  }
+
+  try {
+    for await (const dirent of dh) {
+      budget.visited++;
+      budget.opsSinceYield++;
+      if (budget.opsSinceYield >= YIELD_EVERY_OPS) {
+        budget.opsSinceYield = 0;
+        await yieldLoop();
+      }
+      if (budget.visited >= budget.maxVisited || Date.now() >= budget.deadlineMs) {
+        truncated = true;
+        budget.truncated = true;
+        break;
+      }
+
+      const name = dirent.name;
+      if (zone.kind === 'drive_root') {
+        if (name.startsWith('$') || WINDOWS_SYSTEM_ROOT_FILES.has(name.toLowerCase())) continue;
+      }
+
+      const entryPath = path.join(full, name);
+      let st: fs.Stats;
+      try {
+        st = await fs.promises.lstat(entryPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        reparseSkipped++;
+        continue;
+      }
+      // For drive roots, report only stray top-level files (never walk whole drive subdirectories).
+      if (zone.kind === 'drive_root' && !st.isFile()) continue;
+
+      let bytes = 0;
+      let files = 0;
+      const isDir = st.isDirectory();
+      if (st.isFile()) {
+        bytes = st.size;
+        files = 1;
+      } else if (isDir && (zone.maxDepth ?? 1) >= 1) {
+        const sub = await measurePathBounded(entryPath, budget, sizeCache, {
+          allowCache: false,
+          maxDepth: zone.maxDepth ?? 1,
+          maxLocalEntries: 5_000,
+        });
+        bytes = sub.bytes;
+        files = sub.files;
+        reparseSkipped += sub.reparseSkipped;
+        if (!sub.complete) truncated = true;
+      }
+
+      totalItems++;
+      totalBytes += bytes;
+      if (now - st.mtimeMs <= sevenDaysMs) recent7dCount++;
+
+      const probableProjectKey = matchProbableProjectKey(name, knownProjectKeys);
+      if (probableProjectKey) probableMatchCount++;
+
+      const originHint: SharedZoneItem['originHint'] =
+        !isDir && zone.kind === 'downloads'
+          ? await detectWindowsZoneOrigin(entryPath)
+          : !isDir
+            ? 'local_write'
+            : 'unknown';
+
+      items.push({
+        name,
+        path: entryPath,
+        isDir,
+        bytes,
+        files,
+        mtimeUtc: new Date(st.mtimeMs).toISOString(),
+        originHint,
+        attribution: probableProjectKey ? 'heuristic_name_match' : 'unknown',
+        ...(probableProjectKey ? {probableProjectKey} : {}),
+      });
+    }
+  } catch {
+    truncated = true;
+  }
+
+  // Prioritize probable project matches first, then newest / largest items (capped at 60 rows per zone).
+  items.sort((a, b) => {
+    const aMatch = a.probableProjectKey ? 1 : 0;
+    const bMatch = b.probableProjectKey ? 1 : 0;
+    if (aMatch !== bMatch) return bMatch - aMatch;
+    if (b.mtimeUtc !== a.mtimeUtc) return b.mtimeUtc.localeCompare(a.mtimeUtc);
+    return b.bytes - a.bytes;
+  });
+
+  return {
+    id: zone.id,
+    label: zone.label,
+    kind: zone.kind,
+    path: full,
+    exists: true,
+    totalItems,
+    totalBytes,
+    recent7dCount,
+    probableMatchCount,
+    reparseSkipped,
+    truncated,
+    items: items.slice(0, 60),
+  };
+}
+
+// --- Main Collector (Layer 1 + Layer 2 + Quarantine Status) ---
+
+export interface CollectStorageUsageOptions {
+  now?: number;
+  includeVaultScan?: boolean;
+  forceDeepRescan?: boolean;
+  persistSnapshot?: boolean;
+  hostNameOverride?: string;
+  allowCustomRoots?: boolean;
+  watchZonesOverride?: StorageWatchZoneSpec[];
+  catalogProjects?: ReadonlyArray<{id: string; name: string; dir?: string}>;
+  barriers?: QuarantineBarriers;
+  timeoutMs?: number;
+  maxVisited?: number;
+}
+
+export async function collectStorageUsageSnapshot(
+  cfg: Config,
+  options: CollectStorageUsageOptions = {},
+): Promise<StorageUsageSnapshot> {
+  const startedAt = Date.now();
+  const now = options.now ?? Date.now();
+  const loaded = loadValidatedStoragePaths(cfg, {
+    hostNameOverride: options.hostNameOverride,
+    allowCustomRoots: options.allowCustomRoots,
+  });
+
+  if (!loaded.ok) {
+    return {
+      version: 1,
+      capturedAtUtc: new Date(now).toISOString(),
+      host: options.hostNameOverride || os.hostname().toUpperCase(),
+      storageOk: false,
+      storageMode: loaded.mode,
+      storageWarning: loaded.warning || loaded.reason,
+      roots: null,
+      summary: {
+        projectCount: 0,
+        totalManagedCacheBytes: 0,
+        totalReclaimableCacheBytes: 0,
+        totalReclaimableCacheCount: 0,
+        totalLegacyCacheBytes: 0,
+        totalManagedWorkBytes: 0,
+        totalUnmarkedWorkBytes: 0,
+        totalUnmarkedWorkCount: 0,
+        totalArchivesBytes: 0,
+        totalRuntimeBytes: 0,
+        totalVaultBytes: 0,
+        totalVaultWarnings: 0,
+        totalOutOfBoundsWrites: 0,
+        totalSharedZoneBytes: 0,
+        totalSharedZoneMatches: 0,
+        totalUnmatchedCacheDirs: 0,
+      },
+      projects: [],
+      sharedZones: [],
+      unmatchedCacheDirs: [],
+      quarantine: listQuarantinedItems(cfg, {
+        now,
+        hostNameOverride: options.hostNameOverride,
+        allowCustomRoots: options.allowCustomRoots,
+      }),
+      elapsedMs: Date.now() - startedAt,
+      truncated: false,
+    };
+  }
+
+  const storage = loaded.paths;
+  const sizeCache = loadSizeCache(cfg);
+  const budget: WalkBudget = {
+    maxVisited: options.maxVisited ?? 900_000,
+    visited: 0,
+    deadlineMs: Date.now() + (options.timeoutMs ?? 20_000),
+    truncated: false,
+    opsSinceYield: 0,
+  };
+
+  const index = readDurableStorageIndex(cfg);
+  const barriers = options.barriers ?? {};
+  const minClosedAgeDays = Math.max(
+    1,
+    Math.floor(storage.policy?.quarantine?.minClosedAgeDays ?? DEFAULT_MIN_CLOSED_AGE_DAYS),
+  );
+  const minClosedAgeMs = minClosedAgeDays * 86_400_000;
+
+  // Build project registry keyed by case-insensitive projectKey.
+  const projectsByKey = new Map<string, ProjectStorageUsage>();
+  const projectKeyById = new Map<string, string>();
+  const vaultDirByKey = new Map<string, string>();
+
+  const ensureProject = (projectKey: string, projectId: string | null = null, displayName?: string): ProjectStorageUsage => {
+    const low = projectKey.toLowerCase();
+    let existing = projectsByKey.get(low);
+    if (!existing) {
+      existing = {
+        projectKey,
+        projectId,
+        displayName: displayName || projectKey,
+        totalBytes: 0,
+        managedCacheBytes: 0,
+        reclaimableCacheBytes: 0,
+        legacyCacheBytes: 0,
+        managedWorkBytes: 0,
+        unmarkedWorkBytes: 0,
+        archivesBytes: 0,
+        runtimeBytes: 0,
+        vaultBytes: 0,
+        managedCache: {
+          bytes: 0,
+          files: 0,
+          activeCount: 0,
+          closedCount: 0,
+          quarantineEligibleCount: 0,
+          quarantineEligibleBytes: 0,
+          items: [],
+        },
+        legacyCache: {bytes: 0, files: 0, dirs: 0, items: []},
+        managedWork: {bytes: 0, files: 0, openCount: 0, closedCount: 0, reviewDueCount: 0, items: []},
+        unmarkedWork: {bytes: 0, files: 0, dirs: 0, items: []},
+        archives: {bytes: 0, files: 0, dirs: 0, truncated: false},
+        runtime: {bytes: 0, files: 0, dirs: 0, truncated: false},
+        vault: {bytes: 0, files: 0, warningsCount: 0, topWarnings: []},
+        outOfBoundsWrites: [],
+      };
+      projectsByKey.set(low, existing);
+    } else {
+      if (!existing.projectId && projectId) existing.projectId = projectId;
+      if (displayName && existing.displayName === existing.projectKey) existing.displayName = displayName;
+    }
+    if (projectId) projectKeyById.set(projectId.toLowerCase(), existing.projectKey);
+    return existing;
+  };
+
+  for (const [pid, pkey] of Object.entries(storage.policy?.canonicalProjectKeys || {})) {
+    ensureProject(pkey, pid);
+  }
+  for (const [pid, pkey] of Object.entries(index.projectKeyByProjectId || {})) {
+    ensureProject(pkey, pid);
+  }
+  for (const cp of options.catalogProjects || []) {
+    const pidLow = cp.id.toLowerCase();
+    const mappedKey =
+      storage.policy?.canonicalProjectKeys?.[pidLow] ||
+      index.projectKeyByProjectId?.[pidLow] ||
+      cp.dir ||
+      cp.name;
+    if (mappedKey) {
+      ensureProject(mappedKey, cp.id, cp.name);
+      if (cp.dir) vaultDirByKey.set(mappedKey.toLowerCase(), cp.dir);
+    }
+  }
+  for (const rec of Object.values(index.allocations)) {
+    ensureProject(rec.projectKey, rec.projectId);
+  }
+
+  // Discover projects present in Work / Archives / Runtime directories (and separate unmatched orphan Cache dirs).
+  const safeListSubdirs = (root: string): string[] => {
+    try {
+      if (!fs.existsSync(root)) return [];
+      assertNoReparseInChain(root);
+      return fs
+        .readdirSync(root, {withFileTypes: true})
+        .filter((d) => d.isDirectory() && !d.isSymbolicLink())
+        .map((d) => d.name);
+    } catch {
+      return [];
+    }
+  };
+
+  for (const dirName of [...safeListSubdirs(storage.work), ...safeListSubdirs(storage.archives), ...safeListSubdirs(storage.runtime)]) {
+    if (dirName.startsWith('_')) continue;
+    ensureProject(dirName);
+  }
+
+  const compactBucketToProjectKey = new Map<string, string>();
+  for (const proj of projectsByKey.values()) {
+    compactBucketToProjectKey.set(compactProjectCacheSegment(proj.projectKey).toLowerCase(), proj.projectKey);
+  }
+
+  const unmatchedCacheDirs: PathUsageEntry[] = [];
+  for (const dirName of safeListSubdirs(storage.cache)) {
+    if (dirName === QUARANTINE_DIR_NAME || dirName.startsWith('_')) continue;
+    const low = dirName.toLowerCase();
+    if (!projectsByKey.has(low) && !compactBucketToProjectKey.has(low)) {
+      const full = path.join(storage.cache, dirName);
+      const measured = await measurePathBounded(full, budget, sizeCache, {
+        allowCache: !options.forceDeepRescan,
+        maxDepth: 6,
+      });
+      unmatchedCacheDirs.push({
+        name: dirName,
+        path: full,
+        isDir: true,
+        bytes: measured.bytes,
+        files: measured.files,
+        dirs: measured.dirs,
+        mtimeUtc: measured.mtimeMs ? new Date(measured.mtimeMs).toISOString() : null,
+        truncated: !measured.complete,
+        attribution: 'unknown',
+      });
+    }
+  }
+
+  // 1. Measure managed allocations from storage-index.json (with closed-dir size cache!)
+  const managedWorkPathSet = new Set<string>();
+  const allocs = Object.values(index.allocations).filter(
+    (r) => r.host === storage.hostName && r.state !== 'quarantined' && r.state !== 'purged',
+  );
+
+  for (const rec of allocs) {
+    const proj = ensureProject(rec.projectKey, rec.projectId);
+    const isClosed = rec.state === 'closed' || rec.state === 'closed_error';
+    const measured = await measurePathBounded(rec.path, budget, sizeCache, {
+      allowCache: isClosed && !options.forceDeepRescan,
+      maxDepth: 16,
+    });
+
+    if (rec.dataClass === 'task_work') {
+      managedWorkPathSet.add(normPath(rec.path));
+      const reviewMs = rec.reviewAfterUtc ? Date.parse(rec.reviewAfterUtc) : NaN;
+      const reviewDue = Number.isFinite(reviewMs) && reviewMs <= now;
+      const item: ManagedAllocationUsage = {
+        allocationId: rec.allocationId,
+        dataClass: 'task_work',
+        projectId: rec.projectId,
+        projectKey: rec.projectKey,
+        laneKey: rec.laneKey,
+        entityId: rec.entityId,
+        conversationId: rec.conversationId,
+        taskKey: rec.taskKey ?? null,
+        workId: rec.workId ?? null,
+        runId: rec.runId,
+        path: rec.path,
+        state: rec.state,
+        retention: rec.retention ?? '30d',
+        createdAtUtc: rec.createdAtUtc,
+        closedAtUtc: rec.closedAtUtc ?? null,
+        reviewAfterUtc: rec.reviewAfterUtc ?? null,
+        reviewDue,
+        maxActivityUtc: measured.maxActivityMs ? new Date(measured.maxActivityMs).toISOString() : null,
+        ageDays: rec.closedAtUtc
+          ? Math.round((Math.max(0, now - Date.parse(rec.closedAtUtc)) / 86_400_000) * 100) / 100
+          : null,
+        bytes: measured.bytes,
+        files: measured.files,
+        dirs: measured.dirs,
+        exists: measured.exists,
+        truncated: !measured.complete,
+        eligibleForQuarantine: false,
+        quarantineBlockedReason: 'work_preserved_by_policy',
+        attribution: 'managed_allocation',
+      };
+      proj.managedWork.items.push(item);
+      proj.managedWork.bytes += measured.bytes;
+      proj.managedWork.files += measured.files;
+      if (isClosed) proj.managedWork.closedCount++;
+      else proj.managedWork.openCount++;
+      if (reviewDue) proj.managedWork.reviewDueCount++;
+      continue;
+    }
+
+    // Managed cache (_runs / _scratch)
+    const closedAtMs = rec.closedAtUtc ? Date.parse(rec.closedAtUtc) : NaN;
+    const latestMs = Number.isFinite(closedAtMs)
+      ? Math.max(closedAtMs, measured.maxActivityMs || 0)
+      : measured.maxActivityMs || 0;
+    const ageDays =
+      Number.isFinite(closedAtMs) && latestMs > 0
+        ? Math.round((Math.max(0, now - latestMs) / 86_400_000) * 100) / 100
+        : null;
+
+    let eligibleForQuarantine = false;
+    let quarantineBlockedReason: string | undefined;
+    if (!measured.exists) {
+      quarantineBlockedReason = 'path_missing';
+    } else if (!isClosed) {
+      quarantineBlockedReason = `state_${rec.state}`;
+    } else if (!isStrictManagedCacheLeaf(storage.cache, rec.projectKey, rec.dataClass, rec.path)) {
+      quarantineBlockedReason = 'path_outside_managed_cache';
+    } else if (barriers.activeRunIds?.has(rec.runId) || barriers.activePaths?.has(normPath(rec.path))) {
+      quarantineBlockedReason = 'active_lane_run';
+    } else if (
+      (rec.workId && barriers.activeWorkIds?.has(rec.workId)) ||
+      (rec.taskKey && barriers.activeWorkIds?.has(rec.taskKey))
+    ) {
+      quarantineBlockedReason = 'active_work';
+    } else if (rec.conversationId && barriers.activeConversationIds?.has(rec.conversationId)) {
+      quarantineBlockedReason = 'active_conversation';
+    } else if (!Number.isFinite(closedAtMs)) {
+      quarantineBlockedReason = 'missing_closed_timestamp';
+    } else if (measured.reparseSkipped > 0) {
+      quarantineBlockedReason = 'reparse_inside_target';
+    } else if (!measured.complete) {
+      quarantineBlockedReason = 'incomplete_walk';
+    } else if (now - closedAtMs < minClosedAgeMs) {
+      quarantineBlockedReason = 'closed_too_recently';
+    } else if (measured.maxActivityMs && now - measured.maxActivityMs < minClosedAgeMs) {
+      quarantineBlockedReason = 'recent_file_activity';
+    } else if (isRecordedChildPossiblyAlive(rec)) {
+      quarantineBlockedReason = 'live_child_process';
+    } else {
+      eligibleForQuarantine = true;
+    }
+
+    const item: ManagedAllocationUsage = {
+      allocationId: rec.allocationId,
+      dataClass: rec.dataClass,
+      projectId: rec.projectId,
+      projectKey: rec.projectKey,
+      laneKey: rec.laneKey,
+      entityId: rec.entityId,
+      conversationId: rec.conversationId,
+      taskKey: rec.taskKey ?? null,
+      workId: rec.workId ?? null,
+      runId: rec.runId,
+      path: rec.path,
+      state: rec.state,
+      retention: rec.retention ?? 'ephemeral',
+      createdAtUtc: rec.createdAtUtc,
+      closedAtUtc: rec.closedAtUtc ?? null,
+      reviewAfterUtc: rec.reviewAfterUtc ?? null,
+      reviewDue: false,
+      maxActivityUtc: measured.maxActivityMs ? new Date(measured.maxActivityMs).toISOString() : null,
+      ageDays,
+      bytes: measured.bytes,
+      files: measured.files,
+      dirs: measured.dirs,
+      exists: measured.exists,
+      truncated: !measured.complete,
+      eligibleForQuarantine,
+      ...(quarantineBlockedReason ? {quarantineBlockedReason} : {}),
+      attribution: 'managed_allocation',
+    };
+    proj.managedCache.items.push(item);
+    proj.managedCache.bytes += measured.bytes;
+    proj.managedCache.files += measured.files;
+    if (isClosed) proj.managedCache.closedCount++;
+    else proj.managedCache.activeCount++;
+    if (eligibleForQuarantine) {
+      proj.managedCache.quarantineEligibleCount++;
+      proj.managedCache.quarantineEligibleBytes += measured.bytes;
+    }
+  }
+
+  // 2. Scan per-project Legacy Cache, Unmarked Work, Archives, and Runtime
+  for (const proj of projectsByKey.values()) {
+    // Legacy Cache inside <storage.cache>/<projectKey> (outside _runs, _scratch, _quarantine)
+    const projCacheDir = path.join(storage.cache, proj.projectKey);
+    if (fs.existsSync(projCacheDir)) {
+      try {
+        assertNoReparseInChain(projCacheDir);
+        const entries = await fs.promises.readdir(projCacheDir, {withFileTypes: true});
+        for (const ent of entries) {
+          if (ent.name === '_runs' || ent.name === '_scratch' || ent.name === QUARANTINE_DIR_NAME) continue;
+          const full = path.join(projCacheDir, ent.name);
+          const measured = await measurePathBounded(full, budget, sizeCache, {
+            allowCache: !options.forceDeepRescan,
+            maxCacheAgeMs: 15 * 60_000,
+            maxDepth: 8,
+            maxLocalEntries: 50_000,
+          });
+          proj.legacyCache.bytes += measured.bytes;
+          proj.legacyCache.files += measured.files;
+          proj.legacyCache.dirs += measured.dirs + (measured.isDir ? 1 : 0);
+          proj.legacyCache.items.push({
+            name: ent.name,
+            path: full,
+            isDir: measured.isDir,
+            bytes: measured.bytes,
+            files: measured.files,
+            dirs: measured.dirs,
+            mtimeUtc: measured.mtimeMs ? new Date(measured.mtimeMs).toISOString() : null,
+            truncated: !measured.complete,
+            attribution: 'unmarked_in_project_root',
+          });
+        }
+      } catch {}
+    }
+
+    // Unmarked Work inside <storage.work>/<projectKey>
+    const projWorkDir = path.join(storage.work, proj.projectKey);
+    if (fs.existsSync(projWorkDir)) {
+      try {
+        assertNoReparseInChain(projWorkDir);
+        const entries = await fs.promises.readdir(projWorkDir, {withFileTypes: true});
+        for (const ent of entries) {
+          const full = path.join(projWorkDir, ent.name);
+          if (managedWorkPathSet.has(normPath(full))) continue;
+          if (ent.isDirectory() && fs.existsSync(path.join(full, 'workspace-meta.json'))) {
+            // Has workspace-meta.json (possibly from another host or legacy index compaction); still measure as managed? Keep unmarked unless indexed.
+          }
+          const measured = await measurePathBounded(full, budget, sizeCache, {
+            allowCache: !options.forceDeepRescan,
+            maxCacheAgeMs: 15 * 60_000,
+            maxDepth: 8,
+            maxLocalEntries: 50_000,
+          });
+          proj.unmarkedWork.bytes += measured.bytes;
+          proj.unmarkedWork.files += measured.files;
+          proj.unmarkedWork.dirs += measured.dirs + (measured.isDir ? 1 : 0);
+          proj.unmarkedWork.items.push({
+            name: ent.name,
+            path: full,
+            isDir: measured.isDir,
+            bytes: measured.bytes,
+            files: measured.files,
+            dirs: measured.dirs,
+            mtimeUtc: measured.mtimeMs ? new Date(measured.mtimeMs).toISOString() : null,
+            truncated: !measured.complete,
+            attribution: 'unmarked_in_project_root',
+          });
+        }
+      } catch {}
+    }
+
+    // Archives & Runtime (summary sizes)
+    const archDir = path.join(storage.archives, proj.projectKey);
+    if (fs.existsSync(archDir)) {
+      const m = await measurePathBounded(archDir, budget, sizeCache, {
+        allowCache: !options.forceDeepRescan,
+        maxCacheAgeMs: 15 * 60_000,
+        maxDepth: 6,
+        maxLocalEntries: 50_000,
+      });
+      proj.archives = {bytes: m.bytes, files: m.files, dirs: m.dirs, truncated: !m.complete};
+    }
+    const rtDir = path.join(storage.runtime, proj.projectKey);
+    if (fs.existsSync(rtDir)) {
+      const m = await measurePathBounded(rtDir, budget, sizeCache, {
+        allowCache: false,
+        maxDepth: 6,
+        maxLocalEntries: 50_000,
+      });
+      proj.runtime = {bytes: m.bytes, files: m.files, dirs: m.dirs, truncated: !m.complete};
+    }
+  }
+
+  // 3. Optional Vault hygiene scan sliced per project
+  let vaultSummary: VaultHygieneSummary | null = null;
+  if (options.includeVaultScan !== false && storage.knowledge && fs.existsSync(storage.knowledge)) {
+    vaultSummary = await scanVaultHygieneAsync(storage.knowledge, {
+      maxDepth: 8,
+      maxEntries: 40_000,
+      timeoutMs: 4_000,
+      topLimit: 100,
+    });
+    for (const w of vaultSummary.topWarnings) {
+      const normalized = w.relPath.replace(/\\/g, '/');
+      const m = /^Projects\/([^/]+)\//i.exec(normalized);
+      if (!m) continue;
+      const folder = m[1];
+      let targetProj = projectsByKey.get(folder.toLowerCase());
+      if (!targetProj) {
+        for (const [k, vd] of vaultDirByKey.entries()) {
+          if (vd.toLowerCase() === folder.toLowerCase()) {
+            targetProj = projectsByKey.get(k);
+            break;
+          }
+        }
+      }
+      if (targetProj) {
+        targetProj.vault.warningsCount++;
+        if (targetProj.vault.topWarnings.length < 15) {
+          targetProj.vault.topWarnings.push(w);
+        }
+      }
+    }
+  }
+
+  // 4. Out-of-bounds confirmed tool writes with live file check
+  const oobRecords = readOutOfBoundsWrites(cfg);
+  for (const rec of oobRecords) {
+    const proj = ensureProject(rec.projectKey, rec.projectId);
+    let exists = false;
+    let bytes = 0;
+    try {
+      const st = fs.lstatSync(rec.path);
+      exists = true;
+      if (st.isFile()) bytes = st.size;
+    } catch {}
+    proj.outOfBoundsWrites.push({
+      ...rec,
+      exists,
+      bytes,
+      attribution: 'confirmed_tool_call',
+    });
+  }
+
+  // 5. Finalize per-project totals & sort
+  const projects: ProjectStorageUsage[] = [];
+  for (const proj of projectsByKey.values()) {
+    proj.managedCache.items.sort((a, b) => b.bytes - a.bytes);
+    proj.legacyCache.items.sort((a, b) => b.bytes - a.bytes);
+    proj.managedWork.items.sort((a, b) => b.bytes - a.bytes);
+    proj.unmarkedWork.items.sort((a, b) => b.bytes - a.bytes);
+    proj.outOfBoundsWrites.sort((a, b) => b.recordedAtUtc.localeCompare(a.recordedAtUtc));
+
+    proj.managedCacheBytes = proj.managedCache.bytes;
+    proj.reclaimableCacheBytes = proj.managedCache.quarantineEligibleBytes;
+    proj.legacyCacheBytes = proj.legacyCache.bytes;
+    proj.managedWorkBytes = proj.managedWork.bytes;
+    proj.unmarkedWorkBytes = proj.unmarkedWork.bytes;
+    proj.archivesBytes = proj.archives.bytes;
+    proj.runtimeBytes = proj.runtime.bytes;
+    proj.vaultBytes = proj.vault.bytes;
+    proj.totalBytes =
+      proj.managedCacheBytes +
+      proj.legacyCacheBytes +
+      proj.managedWorkBytes +
+      proj.unmarkedWorkBytes +
+      proj.archivesBytes +
+      proj.runtimeBytes;
+
+    // Include project if it has any storage footprint, alerts, or belongs to known catalog.
+    if (
+      proj.totalBytes > 0 ||
+      proj.managedCache.items.length > 0 ||
+      proj.managedWork.items.length > 0 ||
+      proj.unmarkedWork.items.length > 0 ||
+      proj.outOfBoundsWrites.length > 0 ||
+      proj.vault.warningsCount > 0 ||
+      proj.projectId
+    ) {
+      projects.push(proj);
+    }
+  }
+  projects.sort((a, b) => b.totalBytes - a.totalBytes || a.projectKey.localeCompare(b.projectKey));
+  unmatchedCacheDirs.sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name));
+
+  // 6. Layer 2B: Shared Watchlist Zones (Downloads / Temp / Drive roots)
+  const knownKeys = projects.map((p) => p.projectKey);
+  const watchZones = buildWatchZones(cfg, storage, options.watchZonesOverride);
+  const sharedZones: SharedZoneUsage[] = [];
+  for (const zone of watchZones) {
+    sharedZones.push(await scanSharedWatchZone(zone, knownKeys, budget, sizeCache, now));
+  }
+
+  saveSizeCache(cfg, sizeCache);
+
+  const quarantine = listQuarantinedItems(cfg, {
+    now,
+    hostNameOverride: options.hostNameOverride,
+    allowCustomRoots: options.allowCustomRoots,
+  });
+
+  const snapshot: StorageUsageSnapshot = {
+    version: 1,
+    capturedAtUtc: new Date(now).toISOString(),
+    host: storage.hostName,
+    storageOk: true,
+    storageMode: storage.mode,
+    storageWarning: null,
+    roots: {
+      root: storage.root,
+      work: storage.work,
+      cache: storage.cache,
+      runtime: storage.runtime,
+      archives: storage.archives,
+      knowledge: storage.knowledge,
+    },
+    summary: {
+      projectCount: projects.length,
+      totalManagedCacheBytes: projects.reduce((s, p) => s + p.managedCacheBytes, 0),
+      totalReclaimableCacheBytes: projects.reduce((s, p) => s + p.reclaimableCacheBytes, 0),
+      totalReclaimableCacheCount: projects.reduce((s, p) => s + p.managedCache.quarantineEligibleCount, 0),
+      totalLegacyCacheBytes: projects.reduce((s, p) => s + p.legacyCacheBytes, 0),
+      totalManagedWorkBytes: projects.reduce((s, p) => s + p.managedWorkBytes, 0),
+      totalUnmarkedWorkBytes: projects.reduce((s, p) => s + p.unmarkedWorkBytes, 0),
+      totalUnmarkedWorkCount: projects.reduce((s, p) => s + p.unmarkedWork.items.length, 0),
+      totalArchivesBytes: projects.reduce((s, p) => s + p.archivesBytes, 0),
+      totalRuntimeBytes: projects.reduce((s, p) => s + p.runtimeBytes, 0),
+      totalVaultBytes: vaultSummary?.scannedBytes ?? 0,
+      totalVaultWarnings: vaultSummary?.warningsCount ?? 0,
+      totalOutOfBoundsWrites: projects.reduce((s, p) => s + p.outOfBoundsWrites.length, 0),
+      totalSharedZoneBytes: sharedZones.reduce((s, z) => s + z.totalBytes, 0),
+      totalSharedZoneMatches: sharedZones.reduce((s, z) => s + z.probableMatchCount, 0),
+      totalUnmatchedCacheDirs: unmatchedCacheDirs.length,
+    },
+    projects,
+    sharedZones,
+    unmatchedCacheDirs,
+    quarantine,
+    elapsedMs: Date.now() - startedAt,
+    truncated: budget.truncated,
+  };
+
+  if (options.persistSnapshot !== false) {
+    try {
+      const snapFile = stateFilePath(cfg, USAGE_SNAPSHOT_FILE);
+      assertNoReparseInChain(snapFile);
+      atomicWriteJson(snapFile, snapshot);
+    } catch {}
+  }
+
+  return snapshot;
+}
+
+// --- In-memory TTL + in-flight deduplication cache for GET /api/storage/usage ---
+
+interface UsageCacheBucket {
+  entries: Map<string, {at: number; snapshot: StorageUsageSnapshot}>;
+  inflight: Map<string, Promise<StorageUsageSnapshot>>;
+}
+
+const usageCacheByState = new WeakMap<object, UsageCacheBucket>();
+
+function getUsageBucket(keyObj: object): UsageCacheBucket {
+  let b = usageCacheByState.get(keyObj);
+  if (!b) {
+    b = {entries: new Map(), inflight: new Map()};
+    usageCacheByState.set(keyObj, b);
+  }
+  return b;
+}
+
+export function invalidateStorageUsageCache(keyObj: object): void {
+  const b = usageCacheByState.get(keyObj);
+  if (b) {
+    b.entries.clear();
+  }
+}
+
+export async function readCachedStorageUsageSnapshot(
+  keyObj: object,
+  cacheKey: string,
+  loader: () => Promise<StorageUsageSnapshot>,
+  options: {ttlMs?: number; forceRefresh?: boolean; now?: number} = {},
+): Promise<{snapshot: StorageUsageSnapshot; hit: boolean}> {
+  const ttlMs = options.ttlMs ?? USAGE_CACHE_TTL_MS;
+  const now = options.now ?? Date.now();
+  const bucket = getUsageBucket(keyObj);
+
+  if (!options.forceRefresh) {
+    const cached = bucket.entries.get(cacheKey);
+    if (cached && now >= cached.at && now - cached.at < ttlMs) {
+      return {snapshot: cached.snapshot, hit: true};
+    }
+    const existing = bucket.inflight.get(cacheKey);
+    if (existing) {
+      return {snapshot: await existing, hit: true};
+    }
+  }
+
+  const promise = loader();
+  if (!options.forceRefresh) bucket.inflight.set(cacheKey, promise);
+  try {
+    const snapshot = await promise;
+    bucket.entries.set(cacheKey, {at: options.now ?? Date.now(), snapshot});
+    return {snapshot, hit: false};
+  } finally {
+    if (!options.forceRefresh && bucket.inflight.get(cacheKey) === promise) {
+      bucket.inflight.delete(cacheKey);
+    }
+  }
+}

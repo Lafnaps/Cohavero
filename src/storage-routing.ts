@@ -41,12 +41,28 @@ export interface ApprovedHostStorageSpec {
   requireSeparateArchivesVolume?: boolean;
 }
 
+export interface StorageWatchZoneSpec {
+  id: string;
+  label: string;
+  path: string;
+  kind: 'downloads' | 'temp' | 'drive_root' | 'custom';
+  maxDepth?: number;
+}
+
+export interface StorageQuarantinePolicySpec {
+  minClosedAgeDays?: number;
+  quarantineTtlDays?: number;
+  maxQuarantineBytes?: number;
+}
+
 export interface StoragePolicyDocument {
   version: 1;
   directive?: string;
   hosts: Record<string, ApprovedHostStorageSpec>;
   canonicalProjectKeys?: Record<string, string>;
   entityProfiles?: StoragePolicyEntityProfile[];
+  watchZones?: Record<string, StorageWatchZoneSpec[]>;
+  quarantine?: StorageQuarantinePolicySpec;
 }
 
 export interface StoragePolicyTrustRecord {
@@ -166,13 +182,16 @@ export interface StorageAllocationRecord {
   path: string;
   createdAtUtc: string;
   closedAtUtc?: string | null;
-  state: 'active' | 'open' | 'closed' | 'closed_error' | 'uncertain_reconcile';
+  state: 'active' | 'open' | 'closed' | 'closed_error' | 'uncertain_reconcile' | 'quarantined' | 'purged';
   retention?: 'keep' | '30d' | 'ephemeral';
   reviewAfterUtc?: string | null;
   resultRefs?: string[];
   childPid?: number | null;
   childIdentityStatus?: 'observed' | 'unknown';
   childStartUtc?: string | null;
+  quarantineId?: string | null;
+  quarantinedAtUtc?: string | null;
+  purgedAtUtc?: string | null;
 }
 
 export interface DurableStorageIndex {
@@ -195,7 +214,7 @@ export interface WorkspaceMetaFile {
   contributingWorks?: ContributingWorkRecord[];
   runId: string;
   owner: string;
-  state: 'active' | 'open' | 'closed' | 'closed_error' | 'uncertain_reconcile';
+  state: 'active' | 'open' | 'closed' | 'closed_error' | 'uncertain_reconcile' | 'quarantined' | 'purged';
   createdAtUtc: string;
   closedAtUtc: string | null;
   reviewAfterUtc: string | null;
@@ -227,6 +246,11 @@ function shortHash(value: string, len = 6): string {
   return createHash('sha256').update(value).digest('hex').slice(0, len);
 }
 
+/** Deterministic compact Cache project bucket used by compactRunParent on long Windows paths. */
+export function compactProjectCacheSegment(projectKey: string): string {
+  return `p-${shortHash(projectKey, 8)}`;
+}
+
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
 }
@@ -234,6 +258,10 @@ function sha256Hex(buf: Buffer): string {
 function normPath(p: string): string {
   const full = path.resolve(p).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? full.toLowerCase() : full;
+}
+
+export function isWithinStorageRoot(root: string, candidate: string): boolean {
+  return isWithinRoot(root, candidate);
 }
 
 function isWithinRoot(root: string, candidate: string): boolean {
@@ -642,6 +670,70 @@ export function loadStoragePolicyDocument(
       });
     }
   }
+  const watchZones: Record<string, StorageWatchZoneSpec[]> = {};
+  if (raw.watchZones !== undefined) {
+    if (!raw.watchZones || typeof raw.watchZones !== 'object' || Array.isArray(raw.watchZones)) {
+      return {ok: false, reason: 'invalid_policy_schema', warning: 'watchZones must be an object'};
+    }
+    for (const [hostKey, zones] of Object.entries(raw.watchZones)) {
+      const h = hostKey.trim().toUpperCase();
+      if (!h || !Array.isArray(zones)) {
+        return {ok: false, reason: 'invalid_policy_schema', warning: `Invalid watchZones host '${hostKey}'`};
+      }
+      const parsedZones: StorageWatchZoneSpec[] = [];
+      for (const z of zones as any[]) {
+        if (
+          !z ||
+          typeof z !== 'object' ||
+          Array.isArray(z) ||
+          typeof z.id !== 'string' ||
+          !z.id.trim() ||
+          typeof z.label !== 'string' ||
+          !z.label.trim() ||
+          typeof z.path !== 'string' ||
+          !z.path.trim() ||
+          !path.isAbsolute(z.path.trim()) ||
+          !['downloads', 'temp', 'drive_root', 'custom'].includes(z.kind)
+        ) {
+          return {ok: false, reason: 'invalid_policy_watch_zone', warning: `Invalid watchZones entry for host '${hostKey}'`};
+        }
+        parsedZones.push({
+          id: z.id.trim(),
+          label: z.label.trim(),
+          path: path.resolve(z.path.trim()),
+          kind: z.kind,
+          ...(typeof z.maxDepth === 'number' && Number.isInteger(z.maxDepth) && z.maxDepth >= 0 && z.maxDepth <= 4
+            ? {maxDepth: z.maxDepth}
+            : {}),
+        });
+      }
+      watchZones[h] = parsedZones;
+    }
+  }
+  let quarantine: StorageQuarantinePolicySpec | undefined;
+  if (raw.quarantine !== undefined) {
+    if (!raw.quarantine || typeof raw.quarantine !== 'object' || Array.isArray(raw.quarantine)) {
+      return {ok: false, reason: 'invalid_policy_schema', warning: 'quarantine must be an object'};
+    }
+    const q = raw.quarantine as any;
+    const minClosedAgeDays =
+      typeof q.minClosedAgeDays === 'number' && Number.isFinite(q.minClosedAgeDays) && q.minClosedAgeDays >= 1 && q.minClosedAgeDays <= 365
+        ? Math.floor(q.minClosedAgeDays)
+        : undefined;
+    const quarantineTtlDays =
+      typeof q.quarantineTtlDays === 'number' && Number.isFinite(q.quarantineTtlDays) && q.quarantineTtlDays >= 1 && q.quarantineTtlDays <= 365
+        ? Math.floor(q.quarantineTtlDays)
+        : undefined;
+    const maxQuarantineBytes =
+      typeof q.maxQuarantineBytes === 'number' && Number.isFinite(q.maxQuarantineBytes) && q.maxQuarantineBytes >= 1024 * 1024
+        ? Math.floor(q.maxQuarantineBytes)
+        : undefined;
+    quarantine = {
+      ...(minClosedAgeDays !== undefined ? {minClosedAgeDays} : {}),
+      ...(quarantineTtlDays !== undefined ? {quarantineTtlDays} : {}),
+      ...(maxQuarantineBytes !== undefined ? {maxQuarantineBytes} : {}),
+    };
+  }
   const directive = typeof raw.directive === 'string' && raw.directive.trim() ? raw.directive.trim() : undefined;
   return {
     ok: true,
@@ -652,6 +744,8 @@ export function loadStoragePolicyDocument(
       hosts,
       canonicalProjectKeys,
       entityProfiles,
+      ...(Object.keys(watchZones).length > 0 ? {watchZones} : {}),
+      ...(quarantine ? {quarantine} : {}),
     },
   };
 }
@@ -1219,7 +1313,15 @@ export function isValidSingleStorageSegment(raw: unknown): raw is string {
 }
 
 const VALID_DATA_CLASSES = new Set(['cache_run_temp', 'cache_task_scratch', 'task_work']);
-const VALID_ALLOC_STATES = new Set(['active', 'open', 'closed', 'closed_error', 'uncertain_reconcile']);
+const VALID_ALLOC_STATES = new Set([
+  'active',
+  'open',
+  'closed',
+  'closed_error',
+  'uncertain_reconcile',
+  'quarantined',
+  'purged',
+]);
 
 /**
  * G164-R2-05: Validate EVERY projectKey binding and EVERY allocation record inside storage-index.json.
@@ -1308,6 +1410,20 @@ export function readDurableStorageIndex(cfg: Pick<Config, 'runtime'>): DurableSt
 
 export function durableStorageIndexPath(cfg: Pick<Config, 'runtime'>): string {
   return durableIndexPath(cfg);
+}
+
+/**
+ * Atomically read-modify-write durable storage-index.json with full schema validation.
+ */
+export function mutateDurableStorageIndex<T>(
+  cfg: Pick<Config, 'runtime'>,
+  mutator: (index: DurableStorageIndex) => T,
+): T {
+  const index = readDurableStorageIndexStrict(cfg);
+  const result = mutator(index);
+  validateDurableStorageIndex(index, durableIndexPath(cfg));
+  saveDurableStorageIndex(cfg, index);
+  return result;
 }
 
 /** G164-R2-11: Best-effort removal of a newly committed index record during rollback of a failed compound operation. */
@@ -1546,7 +1662,7 @@ function compactRunParent(
 ): string {
   let parent = path.join(cacheRoot, projectKey, subBucket, laneKey);
   if (parent.length + 1 + leafLen <= MAX_TEMP_PATH_CHARS) return parent;
-  const pCompact = `p-${shortHash(projectKey, 8)}`;
+  const pCompact = compactProjectCacheSegment(projectKey);
   const lCompact = `l-${shortHash(laneKey, 8)}`;
   parent = path.join(cacheRoot, pCompact, subBucket, lCompact);
   return parent;

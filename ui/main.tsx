@@ -75,6 +75,7 @@ import {
 import { CapacityProvider, CapacityButton, CapacityBadge } from "./capacity";
 import { WorkButton, ResumeBlockerFeedback } from "./work-controls";
 import { EngineButton } from "./engine-button";
+import { StorageUsageButton } from "./storage-usage-button";
 import { EntityDispatcher } from "./dispatcher";
 import { HelpButton, HelpProvider } from './help';
 import { useVisibleViewport } from './viewport';
@@ -1770,6 +1771,7 @@ function App() {
           </>}
           dataTools={<>
             <LanguageSwitcher />
+            <StorageUsageButton api={api} post={post} onOpenChat={choose} />
             <CompletionAlerts chats={chats} projects={catalog.projects || []} entities={catalog.entities || []} onOpen={choose} />
             <HelpButton openerRef={toolsTriggerRef}>{t('sidebar.help')}</HelpButton>
           </>}

@@ -2,6 +2,7 @@
 // Run from the project root. Only static UI resources ever leave the browser
 // fixture. Even --url cannot send API requests, credentials or uploads to a server.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {parseArgs} from 'node:util';
@@ -71,7 +72,7 @@ async function resource(p){
     'x-content-type-options':'nosniff',...(p==='/'?{'content-security-policy':csp}:{})}};
 }
 
-let browser, shell, arChunk;
+let browser, shell, arChunk, isolatedDownloadsDir;
 async function run(name,viewport,initial,action,{fault=0,preview=false}={}){
   const entry={name,viewport,checks:[],api:[],streams:[],mutations:[],errors:[],expectedErrors:[],documents:0};
   cases.push(entry);
@@ -342,7 +343,8 @@ async function matrix(){
   assert.equal(shell.status??200,200);
   assert.match(shell.contentType,/text\/html/);
   const options=opts.chrome?{executablePath:opts.chrome}:{channel:'chrome'};
-  browser=await chromium.launch({...options,headless:true,args:['--disable-background-networking','--disable-sync',
+  isolatedDownloadsDir=fs.mkdtempSync(path.join(os.tmpdir(),'cohavero-pw-dl-'));
+  browser=await chromium.launch({...options,headless:true,downloadsPath:isolatedDownloadsDir,args:['--disable-background-networking','--disable-sync',
     '--disable-component-update','--no-first-run']});
   report.browser=browser.version();
   const enJS=new Set();
@@ -412,6 +414,7 @@ async function matrix(){
 try{await matrix();}catch(e){report.fatal=clip(e);}
 finally{
   await browser?.close();
+  if(isolatedDownloadsDir){try{fs.rmSync(isolatedDownloadsDir,{recursive:true,force:true});}catch{}}
   report.summary={pass:0,fail:0,unsupported:0};
   for(const row of cases)report.summary[row.status]++;
   if(report.fatal||report.summary.fail||!report.summary.pass)process.exitCode=1;

@@ -915,11 +915,57 @@ $removedTasks = 0
 $removedTaskRecords = [Collections.Generic.List[object]]::new()
 $backupRetentionResult = $null
 $codexHygieneResult = $null
+$managedCleanupResult = $null
 $installLockSkipped = $false
 
 if ($ApplyManagedCleanup) {
-  # Explicit opt-in gate reserved for Step 3 quarantine-first managed Cache cleanup (not active yet).
-  $errors += "ApplyManagedCleanup requested, but Step 3 quarantine cleanup is not enabled yet; managed containers were preserved."
+  # Step 3.1 quarantine-first managed Cache cleanup (closed Cache only, never Work, verified barriers).
+  $nodeExe = $null
+  if ($cfg.PSObject.Properties['node'] -and -not [string]::IsNullOrWhiteSpace([string]$cfg.node) -and (Test-Path -LiteralPath ([string]$cfg.node))) {
+    $nodeExe = [string]$cfg.node
+  } else {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($nodeCmd) { $nodeExe = $nodeCmd.Source }
+  }
+  $qScriptMjs = Join-Path $PSScriptRoot 'managed-cache-quarantine.mjs'
+  $qScriptTs = Join-Path $PSScriptRoot 'managed-cache-quarantine.ts'
+  if (-not $nodeExe) {
+    $errors += "Managed cleanup failed: node executable not found in config.node or PATH."
+  } elseif (-not (Test-Path -LiteralPath $qScriptMjs) -and -not (Test-Path -LiteralPath $qScriptTs)) {
+    $errors += "Managed cleanup failed: managed-cache-quarantine script not found."
+  } else {
+    try {
+      $qAction = if ($Apply) { 'all' } else { 'plan' }
+      $qArgs = if (Test-Path -LiteralPath $qScriptMjs) {
+        @($qScriptMjs, '--config', $Config, '--action', $qAction, '--min-age-days', [string]$effectiveDays, '--json')
+      } else {
+        @('--import', 'tsx', $qScriptTs, '--config', $Config, '--action', $qAction, '--min-age-days', [string]$effectiveDays, '--json')
+      }
+      if ($env:AW_TEST_ALLOW_CUSTOM_STORAGE_ROOTS -eq '1') {
+        $qArgs += '--allow-custom-roots'
+      }
+      $prevTsxCache = $env:TSX_DISABLE_CACHE
+      $prevNodeCompile = $env:NODE_DISABLE_COMPILE_CACHE
+      $env:TSX_DISABLE_CACHE = '1'
+      $env:NODE_DISABLE_COMPILE_CACHE = '1'
+      Push-Location (Split-Path $PSScriptRoot -Parent)
+      try {
+        $qOut = & $nodeExe @qArgs 2>&1
+        $qExit = $LASTEXITCODE
+      } finally {
+        Pop-Location
+        if ($null -eq $prevTsxCache) { Remove-Item Env:TSX_DISABLE_CACHE -ErrorAction SilentlyContinue } else { $env:TSX_DISABLE_CACHE = $prevTsxCache }
+        if ($null -eq $prevNodeCompile) { Remove-Item Env:NODE_DISABLE_COMPILE_CACHE -ErrorAction SilentlyContinue } else { $env:NODE_DISABLE_COMPILE_CACHE = $prevNodeCompile }
+      }
+      if ($qExit -eq 0 -and $qOut) {
+        $managedCleanupResult = ($qOut | Select-Object -Last 1) | ConvertFrom-Json
+      } else {
+        $errors += "Managed cleanup exit $qExit`: $($qOut -join ' ')"
+      }
+    } catch {
+      $errors += "Managed cleanup: $($_.Exception.Message)"
+    }
+  }
 }
 
 if ($Apply) {
@@ -1155,6 +1201,7 @@ $sw.Stop()
   RemovedTasks = $removedTasks
   BackupRetention = $backupRetentionResult
   CodexHygiene = $codexHygieneResult
+  ManagedCleanup = $managedCleanupResult
   DriveFreeBeforeGB = [math]::Round($freeBeforeBytes / 1GB, 2)
   DriveFreeAfterGB = [math]::Round($freeAfterBytes / 1GB, 2)
   ReclaimedDriveGB = $reclaimedDriveGB

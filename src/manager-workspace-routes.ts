@@ -63,6 +63,18 @@ import { nextQueued } from "./delivery.ts";
 import { cooperativeReadBatched } from "./read-projection.ts";
 import { handleManagerInternalRoute } from "./manager-internal-routes.ts";
 import { collectHygieneDriftReportAsync, summarizeEntityStorageProfiles } from "./hygiene-audit.ts";
+import {
+  collectStorageUsageSnapshot,
+  invalidateStorageUsageCache,
+  readCachedStorageUsageSnapshot,
+} from "./storage-usage.ts";
+import {
+  executeManagedCacheQuarantine,
+  planManagedCacheQuarantine,
+  purgeExpiredQuarantine,
+  restoreQuarantinedItem,
+  type QuarantineBarriers,
+} from "./storage-quarantine.ts";
 
 export async function handleManagerWorkspaceRoute(
   req: http.IncomingMessage,
@@ -133,6 +145,198 @@ export async function handleManagerWorkspaceRoute(
       profilesSummary: summarizeEntityStorageProfiles(allEntities, loadedPolicy),
       activeLaneTempRuns,
     });
+    return true;
+  }
+
+  const buildQuarantineBarriers = (): QuarantineBarriers => {
+    const activeRunIds = new Set<string>();
+    const activePaths = new Set<string>();
+    for (const [, agent] of lanes.agentEntries()) {
+      const alloc = (agent as any)?.laneRunAllocation;
+      if (alloc?.runId) activeRunIds.add(String(alloc.runId));
+      if (alloc?.runTempDir) activePaths.add(String(alloc.runTempDir));
+      if (alloc?.laneScratchDir) activePaths.add(String(alloc.laneScratchDir));
+    }
+    const activeWorkIds = new Set<string>();
+    try {
+      for (const w of workspaceMail.activeWorks()) {
+        if (w?.id) activeWorkIds.add(w.id);
+      }
+    } catch {}
+    const activeConversationIds = new Set<string>();
+    try {
+      for (const c of store.conversations()) {
+        if (c.status === "running" || c.status === "reconciling" || lanes.isRuntimeBusy(c.id)) {
+          activeConversationIds.add(c.id);
+        }
+      }
+    } catch {}
+    return {
+      activeRunIds,
+      activePaths,
+      activeWorkIds,
+      activeConversationIds,
+      shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
+    };
+  };
+
+  const parseQuarantineFilterBody = (data: any) => {
+    const out: {
+      projectKey?: string;
+      allocationIds?: string[];
+      minClosedAgeDays?: number;
+      quarantineTtlDays?: number;
+      maxQuarantineBytes?: number;
+    } = {};
+    if (data && typeof data === "object") {
+      if (data.projectKey !== undefined) {
+        if (typeof data.projectKey !== "string" || !data.projectKey.trim()) {
+          throw Object.assign(Error("projectKey must be a non-empty string"), { status: 400, code: "INVALID_PARAM" });
+        }
+        out.projectKey = data.projectKey.trim();
+      }
+      if (data.allocationIds !== undefined) {
+        if (
+          !Array.isArray(data.allocationIds) ||
+          data.allocationIds.some((v: unknown) => typeof v !== "string" || !v.trim())
+        ) {
+          throw Object.assign(Error("allocationIds must be an array of strings"), { status: 400, code: "INVALID_PARAM" });
+        }
+        out.allocationIds = data.allocationIds.map((v: string) => v.trim());
+      }
+      if (data.minClosedAgeDays !== undefined) {
+        const n = Number(data.minClosedAgeDays);
+        if (!Number.isFinite(n) || n < 1 || n > 3650) {
+          throw Object.assign(Error("minClosedAgeDays must be between 1 and 3650"), { status: 400, code: "INVALID_PARAM" });
+        }
+        out.minClosedAgeDays = Math.floor(n);
+      }
+      if (data.quarantineTtlDays !== undefined) {
+        const n = Number(data.quarantineTtlDays);
+        if (!Number.isFinite(n) || n < 1 || n > 3650) {
+          throw Object.assign(Error("quarantineTtlDays must be between 1 and 3650"), { status: 400, code: "INVALID_PARAM" });
+        }
+        out.quarantineTtlDays = Math.floor(n);
+      }
+      if (data.maxQuarantineBytes !== undefined) {
+        const n = Number(data.maxQuarantineBytes);
+        if (!Number.isFinite(n) || n < 1) {
+          throw Object.assign(Error("maxQuarantineBytes must be a positive number"), { status: 400, code: "INVALID_PARAM" });
+        }
+        out.maxQuarantineBytes = Math.floor(n);
+      }
+    }
+    return out;
+  };
+
+  if (url.pathname === "/api/storage/usage" && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
+    const includeVaultScan = url.searchParams.get("vault") !== "0";
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    const forceDeepRescan = url.searchParams.get("deep") === "1";
+    const cacheKey = includeVaultScan ? "with_vault" : "no_vault";
+    const barriers = buildQuarantineBarriers();
+    const catalogProjects = projectCatalog.value.projects.map((p) => ({
+      id: p.id,
+      name: p.name,
+      dir: p.entry ? path.basename(path.dirname(p.entry)) : undefined,
+    }));
+    const { snapshot, hit } = await readCachedStorageUsageSnapshot(
+      state,
+      cacheKey,
+      () =>
+        collectStorageUsageSnapshot(cfg, {
+          includeVaultScan,
+          forceDeepRescan,
+          catalogProjects,
+          barriers,
+        }),
+      { forceRefresh: forceRefresh || forceDeepRescan },
+    );
+    if (typeof res.setHeader === "function") res.setHeader("X-Storage-Usage-Cache", hit ? "hit" : "miss");
+    json(res, 200, snapshot);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/plan" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    const data = await body(req);
+    const filter = parseQuarantineFilterBody(data);
+    const plan = await planManagedCacheQuarantine(cfg, {
+      ...filter,
+      barriers: buildQuarantineBarriers(),
+    });
+    json(res, 200, plan);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/apply" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    if (state.shuttingDown) {
+      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
+    }
+    if (state.handoverFrozen || workspaceMail.stopped) {
+      throw Object.assign(Error("Quarantine blocked while global Stop or handover freeze is active"), {
+        status: 409,
+        code: "STOPPED",
+      });
+    }
+    const data = await body(req);
+    const filter = parseQuarantineFilterBody(data);
+    const result = await executeManagedCacheQuarantine(cfg, {
+      ...filter,
+      barriers: buildQuarantineBarriers(),
+    });
+    invalidateStorageUsageCache(state);
+    json(res, 200, result);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/restore" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    if (state.shuttingDown) {
+      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
+    }
+    const data = await body(req);
+    if (!data || typeof data.quarantineId !== "string" || !data.quarantineId.trim()) {
+      throw Object.assign(Error("quarantineId is required"), { status: 400, code: "INVALID_QUARANTINE_ID" });
+    }
+    const result = await restoreQuarantinedItem(cfg, data.quarantineId.trim());
+    invalidateStorageUsageCache(state);
+    json(res, 200, result);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/purge" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    if (state.shuttingDown) {
+      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
+    }
+    if (state.handoverFrozen || workspaceMail.stopped) {
+      throw Object.assign(Error("Quarantine purge blocked while global Stop or handover freeze is active"), {
+        status: 409,
+        code: "STOPPED",
+      });
+    }
+    const data = await body(req);
+    let quarantineIds: string[] | undefined;
+    if (data && data.quarantineIds !== undefined) {
+      if (
+        !Array.isArray(data.quarantineIds) ||
+        data.quarantineIds.some((v: unknown) => typeof v !== "string" || !v.trim())
+      ) {
+        throw Object.assign(Error("quarantineIds must be an array of strings"), { status: 400, code: "INVALID_PARAM" });
+      }
+      quarantineIds = data.quarantineIds.map((v: string) => v.trim());
+    }
+    const expiredOnly = data?.confirmEarlyPurge === true ? false : true;
+    const result = await purgeExpiredQuarantine(cfg, {
+      quarantineIds,
+      expiredOnly,
+      shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
+    });
+    invalidateStorageUsageCache(state);
+    json(res, 200, result);
     return true;
   }
 

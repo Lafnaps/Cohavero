@@ -12,6 +12,7 @@ import {
   renderDynamicTurnStorageNote,
   resolveSharedWorkTaskKey,
 } from "./storage-routing.ts";
+import { observeToolFileWrites } from "./storage-usage.ts";
 import { evaluateWindows } from "./capacity.ts";
 import { quotaCache } from "./quota.ts";
 import { classifyFailure } from "./native-history.ts";
@@ -869,6 +870,17 @@ export function createTurnEngine(ctx: ManagerContext) {
         p.payload?.sessionUpdate === "tool_call_update" &&
         ["completed", "failed", "error"].includes(p.status)
       ) {
+        if (p.status === "completed") {
+          try {
+            const active = store.activeInput(id, p.turnId || "");
+            const spec = current.entity ? findEntitySpec(entities(cfg), current) : undefined;
+            observeToolFileWrites(cfg, current, method, p, {
+              spec,
+              taskId: active?.taskId ?? current.activeTaskId ?? null,
+              workId: active?.workId ?? null,
+            });
+          } catch {}
+        }
         event(id, "tool", p.title || p.payload?.name || "Gemini tool", p.payload);
       }
       return;
@@ -936,6 +948,17 @@ export function createTurnEngine(ctx: ManagerContext) {
       }
       if (isExternalToolItemType(i.type)) {
         markTurnExternalTool(id, p?.turnId, rootEvent);
+      }
+      if (i.type === "fileChange" || i.type === "toolCall") {
+        try {
+          const active = store.activeInput(id, p.turnId || "");
+          const spec = current.entity ? findEntitySpec(entities(cfg), current) : undefined;
+          observeToolFileWrites(cfg, current, method, p, {
+            spec,
+            taskId: active?.taskId ?? current.activeTaskId ?? null,
+            workId: active?.workId ?? null,
+          });
+        } catch {}
       }
       event(id, "tool", i.type === "commandExecution" ? "Command" : i.type, i);
       return;

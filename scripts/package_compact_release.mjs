@@ -20,6 +20,7 @@ export const RELEASE_REGISTRY=Object.freeze({
   serviceScriptEntrypoints:Object.freeze([
     'scripts/engine-smoke.ts',
     'scripts/initialize-starter-database.ts',
+    'scripts/managed-cache-quarantine.ts',
   ]),
   // Standalone operator migration CLIs: one-off historical migrations retired in S1.
   opsCliEntrypoints:Object.freeze([]),

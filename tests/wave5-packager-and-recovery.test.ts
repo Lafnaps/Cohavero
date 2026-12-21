@@ -15,12 +15,13 @@ test('Wave 5 explicit release registry classifies 100% of tracked scripts and fa
     .split('\n');
   const classified = classifyTrackedScripts(tracked);
 
-  assert.equal(classified.serviceCompiled.length, 2);
+  assert.equal(classified.serviceCompiled.length, 3);
   assert.equal(classified.opsCli.length, 0);
   assert.equal(classified.devExcluded.length, 5);
   assert.ok(classified.devExcluded.includes('scripts/check-public-hygiene.mjs'));
   assert.ok(classified.devExcluded.includes('scripts/playwright-i18n-matrix.mjs'));
   assert.ok(classified.serviceCompiled.includes('scripts/engine-smoke.ts'));
+  assert.ok(classified.serviceCompiled.includes('scripts/managed-cache-quarantine.ts'));
   assert.ok(classified.serviceRuntime.includes('scripts/Emergency-Run.ps1'));
   assert.ok(classified.serviceRuntime.includes('scripts/Invoke-ManagerHandover.ps1'));
   assert.ok(classified.serviceRuntime.includes('scripts/init-instance.mjs'));
@@ -55,13 +56,14 @@ test('Wave 5 packager builds 10 service entrypoints with retired one-off ops CLI
       fixture: true,
     });
 
-    assert.equal(splitResult.compiledEntrypoints, 7);
+    assert.equal(splitResult.compiledEntrypoints, 8);
     assert.equal(splitResult.excludedOpsEntrypoints, 0);
     assert.equal(RELEASE_REGISTRY.opsCliEntrypoints.length, 0);
     assert.ok(splitResult.opsBundle, 'opsBundle metadata must be returned');
     assert.equal(splitResult.opsBundle.compiledEntrypoints, 0);
 
     assert.equal(fs.existsSync(path.join(mainDir, 'scripts/engine-smoke.ts')), true);
+    assert.equal(fs.existsSync(path.join(mainDir, 'scripts/managed-cache-quarantine.ts')), true);
     assert.equal(fs.existsSync(path.join(mainDir, 'scripts/maintenance_recovery_validation.py')), true);
     for (const retired of [
       'scripts/migrate-history-content.ts',
@@ -196,7 +198,7 @@ test('Wave 5 pair packaging preflights both destinations and keeps main package 
       dependencies: path.join(REPO, 'node_modules'),
       fixture: true,
     });
-    assert.equal(sibRes.compiledEntrypoints, 7);
+    assert.equal(sibRes.compiledEntrypoints, 8);
     assert.equal(sibRes.opsBundle?.compiledEntrypoints, 0);
     assert.equal(fs.existsSync(path.join(sibMain, 'release-manifest.json')), true);
     assert.equal(fs.existsSync(path.join(sibOps, 'ops-manifest.json')), true);
