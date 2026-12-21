@@ -33,6 +33,7 @@ function usage() {
       'Options:',
       '  --dir <path>      Instance directory containing config.json (default: AW_CONFIG or ~/.cohavero)',
       '  --config <path>   Explicit path to config.json (mutually exclusive with --dir)',
+      '  --terminal-pane N  Share one live tmux pane by number for this run (interactive console only)',
       '  -h, --help        Show this help message',
     ].join('\n'),
   );
@@ -52,7 +53,12 @@ export function parseStartArgs(argv) {
     };
     if (a === '--dir' || a === '--instance-root') opts.dir = next();
     else if (a === '--config') opts.config = next();
-    else throw new Error(`Unknown option: ${a}`);
+    else if (a === '--terminal-pane') {
+      const pane = next().replace(/^%/, '');
+      if (!/^\d{1,9}$/.test(pane) || opts.terminalPane !== undefined)
+        throw new Error('Specify one numeric tmux pane ID.');
+      opts.terminalPane = pane;
+    } else throw new Error(`Unknown option: ${a}`);
   }
   if (opts.dir && opts.config) {
     throw new Error('Specify either --dir or --config, not both.');
@@ -261,6 +267,8 @@ async function main() {
     return;
   }
 
+  if (opts.terminalPane !== undefined && !process.stdout.isTTY)
+    throw new Error('Live terminal requires an interactive console for the access code.');
   const configFile = resolveConfigPath(opts);
   if (!fs.existsSync(configFile)) {
     throw new Error(
@@ -563,7 +571,8 @@ async function main() {
   }
 
   // Start web (detached on POSIX so terminal Ctrl+C SIGINT goes only to the launcher coordinator)
-  webChild = spawn(process.execPath, ['--import', tsxLoaderUrl, path.join(REPO_ROOT, 'src', 'web.ts')], {
+  const terminalArgs = opts.terminalPane === undefined ? [] : ['--terminal-pane', opts.terminalPane];
+  webChild = spawn(process.execPath, ['--import', tsxLoaderUrl, path.join(REPO_ROOT, 'src', 'web.ts'), ...terminalArgs], {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -574,6 +583,9 @@ async function main() {
   webChild.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'cohavero:web-ready' && msg.pid === webChild.pid) {
+      if (opts.terminalPane !== undefined && msg.terminalCode) {
+        console.log(`Live terminal %${opts.terminalPane} access code (private for this run): ${msg.terminalCode}`);
+      }
       webIpcReady = true;
     } else if (msg.type === 'cohavero:shutdown-ack' && msg.pid === webChild.pid) {
       pendingWebAckResolve?.(msg);
