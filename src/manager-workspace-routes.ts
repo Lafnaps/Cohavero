@@ -63,6 +63,9 @@ import { nextQueued } from "./delivery.ts";
 import { cooperativeReadBatched } from "./read-projection.ts";
 import { handleManagerInternalRoute } from "./manager-internal-routes.ts";
 import { collectHygieneDriftReportAsync, summarizeEntityStorageProfiles } from "./hygiene-audit.ts";
+import { canonicalizeProtectedPath } from "./store-lock.ts";
+import { getStorageJobManager, type StorageJobAction } from "./storage-jobs.ts";
+import { isValidSingleStorageSegment } from "./storage-routing.ts";
 import {
   collectStorageUsageSnapshot,
   invalidateSizeCachePaths,
@@ -149,9 +152,25 @@ export async function handleManagerWorkspaceRoute(
     return true;
   }
 
-  const buildQuarantineBarriers = (failClosed = false): QuarantineBarriers => {
+  const assertExpectedManagerEpoch = (request: http.IncomingMessage): void => {
+    const raw = request.headers?.["x-cohavero-expected-manager-epoch"];
+    if (raw === undefined) return;
+    const expected = String(Array.isArray(raw) ? raw[0] : raw).trim();
+    if (!expected || expected !== managerEpoch) {
+      throw Object.assign(Error("Manager instance epoch mismatch; refusing storage operation"), {
+        status: 409,
+        code: "MANAGER_EPOCH_MISMATCH",
+      });
+    }
+  };
+
+  const buildQuarantineBarriers = (
+    failClosed = false,
+    extraShouldStop?: () => boolean,
+  ): QuarantineBarriers => {
     const activeRunIds = new Set<string>();
     const activePaths = new Set<string>();
+    let barriersUnavailable = false;
     const normBarrierPath = (p: string) => {
       const full = path.resolve(p).replace(/[\\/]+$/, "");
       return process.platform === "win32" ? full.toLowerCase() : full;
@@ -175,12 +194,18 @@ export async function handleManagerWorkspaceRoute(
           cause: err,
         });
       }
+      barriersUnavailable = true;
     }
     const activeConversationIds = new Set<string>();
+    const stoppedConversationIds = new Set<string>();
+    const stoppedProjectIds = new Set<string>();
     try {
       for (const c of store.conversations()) {
         if (c.status === "running" || c.status === "reconciling" || lanes.isRuntimeBusy(c.id)) {
           activeConversationIds.add(c.id);
+        }
+        if (isLaneEffectivelyStopped(store.db, c)) {
+          stoppedConversationIds.add(c.id);
         }
       }
     } catch (err) {
@@ -191,14 +216,81 @@ export async function handleManagerWorkspaceRoute(
           cause: err,
         });
       }
+      barriersUnavailable = true;
+    }
+    try {
+      const stopRows = store.db
+        .prepare(
+          "SELECT id,data FROM dispatcher_meta WHERE id LIKE 'owner-stop:project:%' AND id NOT LIKE '%:audit:%'",
+        )
+        .all() as Array<{ id: string; data: string }>;
+      for (const row of stopRows) {
+        let stopped = false;
+        try {
+          const parsed = JSON.parse(row.data);
+          stopped = !validOwnerStop(parsed) || parsed.stopped === true;
+        } catch {
+          stopped = true;
+        }
+        if (stopped) {
+          const rawKey = row.id.slice("owner-stop:project:".length);
+          let decoded: string;
+          try {
+            decoded = decodeURIComponent(rawKey);
+          } catch {
+            if (failClosed) {
+              throw Object.assign(Error("Malformed project owner-stop key; refusing fail-closed"), {
+                status: 503,
+                code: "BARRIERS_UNAVAILABLE",
+              });
+            }
+            barriersUnavailable = true;
+            continue;
+          }
+          if (decoded) stoppedProjectIds.add(decoded);
+        }
+      }
+    } catch (err: any) {
+      if (!/no such table:\s*dispatcher_meta/i.test(String(err?.message || err))) {
+        if (failClosed) {
+          throw Object.assign(Error("Cannot verify owner project Stop controls; refusing fail-closed"), {
+            status: 503,
+            code: "BARRIERS_UNAVAILABLE",
+            cause: err,
+          });
+        }
+        barriersUnavailable = true;
+      }
+    }
+    try {
+      for (const p of projectCatalog.value.projects) {
+        if (workspaceMail.projectMode(p.id) === "paused") {
+          stoppedProjectIds.add(p.id);
+        }
+      }
+    } catch {
+      if (failClosed) {
+        throw Object.assign(Error("Cannot verify catalog project Stop mode; refusing fail-closed"), {
+          status: 503,
+          code: "BARRIERS_UNAVAILABLE",
+        });
+      }
+      barriersUnavailable = true;
     }
     return {
       activeRunIds,
       activePaths,
       activeWorkIds,
       activeConversationIds,
-      shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
-      refreshBarriers: () => buildQuarantineBarriers(true),
+      stoppedConversationIds,
+      stoppedProjectIds,
+      ...(barriersUnavailable ? { barriersUnavailable: true } : {}),
+      shouldStop: () =>
+        state.shuttingDown ||
+        state.handoverFrozen ||
+        workspaceMail.stopped ||
+        Boolean(extraShouldStop?.()),
+      refreshBarriers: () => buildQuarantineBarriers(true, extraShouldStop),
     };
   };
 
@@ -221,8 +313,15 @@ export async function handleManagerWorkspaceRoute(
     } = {};
     if (data && typeof data === "object") {
       if (data.projectKey !== undefined) {
-        if (typeof data.projectKey !== "string" || !data.projectKey.trim()) {
-          throw Object.assign(Error("projectKey must be a non-empty string"), { status: 400, code: "INVALID_PARAM" });
+        if (
+          typeof data.projectKey !== "string" ||
+          !data.projectKey.trim() ||
+          !isValidSingleStorageSegment(data.projectKey.trim())
+        ) {
+          throw Object.assign(Error("projectKey must be a valid non-empty storage segment"), {
+            status: 400,
+            code: "INVALID_PROJECT_FILTER",
+          });
         }
         out.projectKey = data.projectKey.trim();
       }
@@ -260,117 +359,18 @@ export async function handleManagerWorkspaceRoute(
     return out;
   };
 
-  if (url.pathname === "/api/storage/usage" && req.method === "GET") {
-    res.setHeader("Cache-Control", "no-store");
-    const includeVaultScan = url.searchParams.get("vault") !== "0";
-    const forceRefresh = url.searchParams.get("refresh") === "1";
-    const forceDeepRescan = url.searchParams.get("deep") === "1";
-    const cacheKey = includeVaultScan ? "with_vault" : "no_vault";
-    const barriers = buildQuarantineBarriers();
-    const catalogProjects = projectCatalog.value.projects.map((p) => ({
-      id: p.id,
-      name: p.name,
-      dir: p.entry ? path.basename(path.dirname(p.entry)) : undefined,
-    }));
-    const { snapshot, hit } = await readCachedStorageUsageSnapshot(
-      state,
-      cacheKey,
-      () =>
-        collectStorageUsageSnapshot(cfg, {
-          includeVaultScan,
-          forceDeepRescan,
-          catalogProjects,
-          barriers,
-        }),
-      { forceRefresh: forceRefresh || forceDeepRescan },
-    );
-    if (typeof res.setHeader === "function") res.setHeader("X-Storage-Usage-Cache", hit ? "hit" : "miss");
-    json(res, 200, snapshot);
-    return true;
-  }
-
-  if (url.pathname === "/api/storage/quarantine/plan" && req.method === "POST") {
-    res.setHeader("Cache-Control", "no-store");
-    const data = await body(req);
-    const filter = parseQuarantineFilterBody(data);
-    const plan = await planManagedCacheQuarantine(cfg, {
-      ...filter,
-      barriers: buildQuarantineBarriers(true),
-    });
-    json(res, 200, plan);
-    return true;
-  }
-
-  if (url.pathname === "/api/storage/quarantine/apply" && req.method === "POST") {
-    res.setHeader("Cache-Control", "no-store");
-    if (state.shuttingDown) {
-      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
-    }
-    if (state.handoverFrozen || workspaceMail.stopped) {
-      throw Object.assign(Error("Quarantine blocked while global Stop or handover freeze is active"), {
-        status: 409,
-        code: "STOPPED",
-      });
-    }
-    const data = await body(req);
-    const filter = parseQuarantineFilterBody(data);
-    const result = await withTrackedStorageOp(() =>
-      executeManagedCacheQuarantine(cfg, {
-        ...filter,
-        barriers: buildQuarantineBarriers(true),
-      }),
-    );
-    invalidateSizeCachePaths(
-      cfg,
-      result.quarantined.map((q) => q.originalPath),
-    );
-    invalidateStorageUsageCache(state);
-    json(res, 200, result);
-    return true;
-  }
-
-  if (url.pathname === "/api/storage/quarantine/restore" && req.method === "POST") {
-    res.setHeader("Cache-Control", "no-store");
-    if (state.shuttingDown) {
-      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
-    }
-    if (state.handoverFrozen || workspaceMail.stopped) {
-      throw Object.assign(Error("Quarantine restore blocked while global Stop or handover freeze is active"), {
-        status: 409,
-        code: "STOPPED",
-      });
-    }
-    const data = await body(req);
-    if (!data || typeof data.quarantineId !== "string" || !data.quarantineId.trim()) {
-      throw Object.assign(Error("quarantineId is required"), { status: 400, code: "INVALID_QUARANTINE_ID" });
-    }
-    const result = await withTrackedStorageOp(() =>
-      restoreQuarantinedItem(cfg, data.quarantineId.trim(), {
-        shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
-      }),
-    );
-    invalidateSizeCachePaths(cfg, [result.restoredPath]);
-    invalidateStorageUsageCache(state);
-    json(res, 200, result);
-    return true;
-  }
-
-  if (url.pathname === "/api/storage/quarantine/purge" && req.method === "POST") {
-    res.setHeader("Cache-Control", "no-store");
-    if (state.shuttingDown) {
-      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
-    }
-    if (state.handoverFrozen || workspaceMail.stopped) {
-      throw Object.assign(Error("Quarantine purge blocked while global Stop or handover freeze is active"), {
-        status: 409,
-        code: "STOPPED",
-      });
-    }
-    const data = await body(req);
+  const parseQuarantinePurgeBody = (data: any) => {
     let projectKey: string | undefined;
     if (data && data.projectKey !== undefined) {
-      if (typeof data.projectKey !== "string" || !data.projectKey.trim()) {
-        throw Object.assign(Error("projectKey must be a non-empty string"), { status: 400, code: "INVALID_PARAM" });
+      if (
+        typeof data.projectKey !== "string" ||
+        !data.projectKey.trim() ||
+        !isValidSingleStorageSegment(data.projectKey.trim())
+      ) {
+        throw Object.assign(Error("projectKey must be a valid non-empty storage segment"), {
+          status: 400,
+          code: "INVALID_PROJECT_FILTER",
+        });
       }
       projectKey = data.projectKey.trim();
     }
@@ -395,15 +395,277 @@ export async function handleManagerWorkspaceRoute(
         code: "EARLY_PURGE_SELECTION_REQUIRED",
       });
     }
+    return { projectKey, quarantineIds, confirmEarly };
+  };
+
+  if (url.pathname === "/api/storage/quarantine/capabilities" && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
+    json(res, 200, {
+      ok: true,
+      protocolVersion: 2,
+      managerEpoch,
+      dbKey: canonicalizeProtectedPath(workspaceDatabase(cfg), "file"),
+      runtimeKey: canonicalizeProtectedPath(cfg.runtime, "dir"),
+      capabilities: {
+        projectScopedPurge: true,
+        earlyPurgeRequiresIds: true,
+        trackedJobs: true,
+        jobCancellation: true,
+        ownerStopBarriers: true,
+      },
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/jobs" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    assertExpectedManagerEpoch(req);
+    if (state.shuttingDown) {
+      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
+    }
+    if (state.handoverFrozen || workspaceMail.stopped) {
+      throw Object.assign(Error("Storage mutation blocked while global Stop or handover freeze is active"), {
+        status: 409,
+        code: "STOPPED",
+      });
+    }
+    const data = await body(req);
+    const action = String(data?.action || "") as StorageJobAction;
+    if (!["apply", "restore", "purge"].includes(action)) {
+      throw Object.assign(Error("action must be one of apply, restore, purge"), {
+        status: 400,
+        code: "INVALID_PARAM",
+      });
+    }
+    // Validate inputs and barriers synchronously before admitting the tracked background job.
+    const applyFilter = action === "apply" ? parseQuarantineFilterBody(data) : null;
+    const restoreQid =
+      action === "restore"
+        ? (() => {
+            if (!data || typeof data.quarantineId !== "string" || !data.quarantineId.trim()) {
+              throw Object.assign(Error("quarantineId is required"), {
+                status: 400,
+                code: "INVALID_QUARANTINE_ID",
+              });
+            }
+            return data.quarantineId.trim();
+          })()
+        : null;
+    const purgeOpts = action === "purge" ? parseQuarantinePurgeBody(data) : null;
+    buildQuarantineBarriers(true);
+
+    const job = getStorageJobManager(state).start(
+      action,
+      async ({ isCancelled }) => {
+        const jobBarriers = buildQuarantineBarriers(true, isCancelled);
+        if (action === "apply" && applyFilter) {
+          const result = await executeManagedCacheQuarantine(cfg, {
+            ...applyFilter,
+            barriers: jobBarriers,
+          });
+          invalidateSizeCachePaths(
+            cfg,
+            result.quarantined.map((q) => q.originalPath),
+          );
+          invalidateStorageUsageCache(state, cfg);
+          return result;
+        }
+        if (action === "restore" && restoreQid) {
+          const result = await restoreQuarantinedItem(cfg, restoreQid, {
+            barriers: jobBarriers,
+            shouldStop: jobBarriers.shouldStop,
+          });
+          invalidateSizeCachePaths(cfg, [result.restoredPath]);
+          invalidateStorageUsageCache(state, cfg);
+          return result;
+        }
+        const result = await purgeExpiredQuarantine(cfg, {
+          projectKey: purgeOpts?.projectKey,
+          quarantineIds: purgeOpts?.quarantineIds,
+          expiredOnly: !purgeOpts?.confirmEarly,
+          barriers: jobBarriers,
+          shouldStop: jobBarriers.shouldStop,
+        });
+        invalidateStorageUsageCache(state, cfg);
+        return result;
+      },
+      {
+        onStart: () => {
+          state.activeStorageOps = (state.activeStorageOps || 0) + 1;
+        },
+        onFinish: () => {
+          state.activeStorageOps = Math.max(0, (state.activeStorageOps || 1) - 1);
+          invalidateStorageUsageCache(state, cfg);
+        },
+      },
+    );
+    json(res, 202, job);
+    return true;
+  }
+
+  if (
+    parts[1] === "storage" &&
+    parts[2] === "quarantine" &&
+    parts[3] === "jobs" &&
+    parts[4] &&
+    !parts[5] &&
+    req.method === "GET"
+  ) {
+    res.setHeader("Cache-Control", "no-store");
+    const job = getStorageJobManager(state).get(decodeURIComponent(parts[4]));
+    if (!job) {
+      json(res, 404, { error: "Storage job not found", code: "STORAGE_JOB_NOT_FOUND" });
+      return true;
+    }
+    json(res, 200, job);
+    return true;
+  }
+
+  if (
+    parts[1] === "storage" &&
+    parts[2] === "quarantine" &&
+    parts[3] === "jobs" &&
+    parts[4] &&
+    parts[5] === "cancel" &&
+    !parts[6] &&
+    req.method === "POST"
+  ) {
+    res.setHeader("Cache-Control", "no-store");
+    assertExpectedManagerEpoch(req);
+    const job = getStorageJobManager(state).cancel(decodeURIComponent(parts[4]));
+    if (!job) {
+      json(res, 404, { error: "Storage job not found", code: "STORAGE_JOB_NOT_FOUND" });
+      return true;
+    }
+    json(res, 200, job);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/usage" && req.method === "GET") {
+    res.setHeader("Cache-Control", "no-store");
+    const includeVaultScan = url.searchParams.get("vault") !== "0";
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    const forceDeepRescan = url.searchParams.get("deep") === "1";
+    const cacheKey = includeVaultScan ? "with_vault" : "no_vault";
+    const barriers = buildQuarantineBarriers(false);
+    const catalogProjects = projectCatalog.value.projects.map((p) => ({
+      id: p.id,
+      name: p.name,
+      dir: p.entry ? path.basename(path.dirname(p.entry)) : undefined,
+    }));
+    const { snapshot, hit } = await readCachedStorageUsageSnapshot(
+      state,
+      cacheKey,
+      () =>
+        collectStorageUsageSnapshot(cfg, {
+          includeVaultScan,
+          forceDeepRescan,
+          catalogProjects,
+          barriers,
+        }),
+      { forceRefresh: forceRefresh || forceDeepRescan },
+    );
+    if (typeof res.setHeader === "function") res.setHeader("X-Storage-Usage-Cache", hit ? "hit" : "miss");
+    json(res, 200, snapshot);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/plan" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    assertExpectedManagerEpoch(req);
+    const data = await body(req);
+    const filter = parseQuarantineFilterBody(data);
+    const plan = await planManagedCacheQuarantine(cfg, {
+      ...filter,
+      barriers: buildQuarantineBarriers(true),
+    });
+    json(res, 200, plan);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/apply" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    assertExpectedManagerEpoch(req);
+    if (state.shuttingDown) {
+      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
+    }
+    if (state.handoverFrozen || workspaceMail.stopped) {
+      throw Object.assign(Error("Quarantine blocked while global Stop or handover freeze is active"), {
+        status: 409,
+        code: "STOPPED",
+      });
+    }
+    const data = await body(req);
+    const filter = parseQuarantineFilterBody(data);
+    const result = await withTrackedStorageOp(() =>
+      executeManagedCacheQuarantine(cfg, {
+        ...filter,
+        barriers: buildQuarantineBarriers(true),
+      }),
+    );
+    invalidateSizeCachePaths(
+      cfg,
+      result.quarantined.map((q) => q.originalPath),
+    );
+    invalidateStorageUsageCache(state, cfg);
+    json(res, 200, result);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/restore" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    assertExpectedManagerEpoch(req);
+    if (state.shuttingDown) {
+      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
+    }
+    if (state.handoverFrozen || workspaceMail.stopped) {
+      throw Object.assign(Error("Quarantine restore blocked while global Stop or handover freeze is active"), {
+        status: 409,
+        code: "STOPPED",
+      });
+    }
+    const data = await body(req);
+    if (!data || typeof data.quarantineId !== "string" || !data.quarantineId.trim()) {
+      throw Object.assign(Error("quarantineId is required"), { status: 400, code: "INVALID_QUARANTINE_ID" });
+    }
+    const restoreBarriers = buildQuarantineBarriers(true);
+    const result = await withTrackedStorageOp(() =>
+      restoreQuarantinedItem(cfg, data.quarantineId.trim(), {
+        barriers: restoreBarriers,
+        shouldStop: restoreBarriers.shouldStop,
+      }),
+    );
+    invalidateSizeCachePaths(cfg, [result.restoredPath]);
+    invalidateStorageUsageCache(state, cfg);
+    json(res, 200, result);
+    return true;
+  }
+
+  if (url.pathname === "/api/storage/quarantine/purge" && req.method === "POST") {
+    res.setHeader("Cache-Control", "no-store");
+    assertExpectedManagerEpoch(req);
+    if (state.shuttingDown) {
+      throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
+    }
+    if (state.handoverFrozen || workspaceMail.stopped) {
+      throw Object.assign(Error("Quarantine purge blocked while global Stop or handover freeze is active"), {
+        status: 409,
+        code: "STOPPED",
+      });
+    }
+    const data = await body(req);
+    const { projectKey, quarantineIds, confirmEarly } = parseQuarantinePurgeBody(data);
+    const purgeBarriers = buildQuarantineBarriers(true);
     const result = await withTrackedStorageOp(() =>
       purgeExpiredQuarantine(cfg, {
         projectKey,
         quarantineIds,
         expiredOnly: !confirmEarly,
-        shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
+        barriers: purgeBarriers,
+        shouldStop: purgeBarriers.shouldStop,
       }),
     );
-    invalidateStorageUsageCache(state);
+    invalidateStorageUsageCache(state, cfg);
     json(res, 200, result);
     return true;
   }

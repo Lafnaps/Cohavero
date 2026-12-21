@@ -182,7 +182,15 @@ export interface StorageAllocationRecord {
   path: string;
   createdAtUtc: string;
   closedAtUtc?: string | null;
-  state: 'active' | 'open' | 'closed' | 'closed_error' | 'uncertain_reconcile' | 'quarantined' | 'purged';
+  state:
+    | 'active'
+    | 'open'
+    | 'closed'
+    | 'closed_error'
+    | 'uncertain_reconcile'
+    | 'quarantined'
+    | 'rollback_recovery'
+    | 'purged';
   retention?: 'keep' | '30d' | 'ephemeral';
   reviewAfterUtc?: string | null;
   resultRefs?: string[];
@@ -214,7 +222,15 @@ export interface WorkspaceMetaFile {
   contributingWorks?: ContributingWorkRecord[];
   runId: string;
   owner: string;
-  state: 'active' | 'open' | 'closed' | 'closed_error' | 'uncertain_reconcile' | 'quarantined' | 'purged';
+  state:
+    | 'active'
+    | 'open'
+    | 'closed'
+    | 'closed_error'
+    | 'uncertain_reconcile'
+    | 'quarantined'
+    | 'rollback_recovery'
+    | 'purged';
   createdAtUtc: string;
   closedAtUtc: string | null;
   reviewAfterUtc: string | null;
@@ -1325,6 +1341,7 @@ const VALID_ALLOC_STATES = new Set([
   'closed_error',
   'uncertain_reconcile',
   'quarantined',
+  'rollback_recovery',
   'purged',
 ]);
 
@@ -1446,7 +1463,11 @@ function sleepSyncMs(ms: number): void {
  * Cross-process file lock serializing all read-modify-write mutations of storage-index.json
  * across manager allocations and quarantine operations (re-entrant within the same process).
  */
-export function withDurableStorageIndexLock<T>(cfg: Pick<Config, 'runtime'>, fn: () => T): T {
+export function withDurableStorageIndexLock<T>(
+  cfg: Pick<Config, 'runtime'>,
+  fn: () => T,
+  options: {timeoutMs?: number} = {},
+): T {
   const indexFile = durableIndexPath(cfg);
   const lockPath = `${indexFile}.lock`;
   const lockKey = normPath(lockPath);
@@ -1462,9 +1483,40 @@ export function withDurableStorageIndexLock<T>(cfg: Pick<Config, 'runtime'>, fn:
 
   fs.mkdirSync(path.dirname(lockPath), {recursive: true});
   assertNoReparseInChain(lockPath);
-  const payload = JSON.stringify({pid: process.pid, startedAtUtc: new Date().toISOString()}) + '\n';
-  const deadline = Date.now() + STORAGE_INDEX_LOCK_TIMEOUT_MS;
+  const token = randomBytes(8).toString('hex');
+  const payload = JSON.stringify({pid: process.pid, token, startedAtUtc: new Date().toISOString()}) + '\n';
+  const deadline = Date.now() + (options.timeoutMs ?? STORAGE_INDEX_LOCK_TIMEOUT_MS);
   let acquired = false;
+
+  const checkDeadline = () => {
+    if (Date.now() >= deadline) {
+      throw Object.assign(new Error('storage-index.json lock timed out; another storage operation is in progress'), {
+        status: 409,
+        code: 'STORAGE_INDEX_BUSY',
+      });
+    }
+  };
+
+  const inspectLockStale = (p: string): boolean => {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) {
+      throw Object.assign(new Error(`Refusing symlink storage-index lock: ${p}`), {
+        status: 409,
+        code: 'STORAGE_INDEX_LOCK_INVALID',
+      });
+    }
+    if (!st.isFile()) return false;
+    const ageMs = Date.now() - st.mtimeMs;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (parsed && Number.isSafeInteger(parsed.pid)) {
+        return !isPidAliveForIndexLock(parsed.pid);
+      }
+      return ageMs > STORAGE_INDEX_LOCK_STALE_MS;
+    } catch {
+      return ageMs > STORAGE_INDEX_LOCK_STALE_MS;
+    }
+  };
 
   while (!acquired) {
     try {
@@ -1473,35 +1525,58 @@ export function withDurableStorageIndexLock<T>(cfg: Pick<Config, 'runtime'>, fn:
       break;
     } catch (err: any) {
       if (err?.code !== 'EEXIST') throw err;
+      checkDeadline();
       let stale = false;
       try {
-        const st = fs.lstatSync(lockPath);
-        const ageMs = Date.now() - st.mtimeMs;
-        try {
-          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-          if (parsed && Number.isSafeInteger(parsed.pid)) {
-            if (!isPidAliveForIndexLock(parsed.pid)) stale = true;
-          } else if (ageMs > STORAGE_INDEX_LOCK_STALE_MS) {
-            stale = true;
-          }
-        } catch {
-          if (ageMs > STORAGE_INDEX_LOCK_STALE_MS) stale = true;
-        }
+        stale = inspectLockStale(lockPath);
       } catch (statErr: any) {
         if (statErr?.code === 'ENOENT') continue;
+        if (statErr?.code === 'STORAGE_INDEX_LOCK_INVALID') throw statErr;
       }
+
       if (stale) {
+        // Race-free serialized stale reclamation (G176-R2-10): acquire a dedicated reclaim mutex so only ONE
+        // contender verifies staleness and unlinks the dead lock without ever touching a live owner's lock.
+        const reclaimMutexPath = `${lockPath}.reclaim`;
+        let gotReclaim = false;
         try {
-          fs.unlinkSync(lockPath);
-        } catch {}
+          fs.writeFileSync(reclaimMutexPath, payload, {flag: 'wx', encoding: 'utf8'});
+          gotReclaim = true;
+        } catch (reclaimErr: any) {
+          if (reclaimErr?.code === 'EEXIST') {
+            try {
+              const rst = fs.lstatSync(reclaimMutexPath);
+              if (rst.isFile() && Date.now() - rst.mtimeMs > STORAGE_INDEX_LOCK_STALE_MS) {
+                const rp = JSON.parse(fs.readFileSync(reclaimMutexPath, 'utf8'));
+                if (!Number.isSafeInteger(rp?.pid) || !isPidAliveForIndexLock(rp.pid)) {
+                  fs.unlinkSync(reclaimMutexPath);
+                }
+              }
+            } catch {}
+          }
+        }
+        if (gotReclaim) {
+          try {
+            if (fs.existsSync(lockPath) && inspectLockStale(lockPath)) {
+              try {
+                fs.unlinkSync(lockPath);
+              } catch {}
+            }
+          } catch (innerErr: any) {
+            if (innerErr?.code === 'STORAGE_INDEX_LOCK_INVALID') throw innerErr;
+          } finally {
+            try {
+              const curR = JSON.parse(fs.readFileSync(reclaimMutexPath, 'utf8'));
+              if (curR && curR.token === token) fs.unlinkSync(reclaimMutexPath);
+            } catch {}
+          }
+        }
+        checkDeadline();
+        sleepSyncMs(15);
         continue;
       }
-      if (Date.now() >= deadline) {
-        throw Object.assign(new Error('storage-index.json lock timed out; another storage operation is in progress'), {
-          status: 409,
-          code: 'STORAGE_INDEX_BUSY',
-        });
-      }
+
+      checkDeadline();
       sleepSyncMs(15);
     }
   }
@@ -1511,8 +1586,12 @@ export function withDurableStorageIndexLock<T>(cfg: Pick<Config, 'runtime'>, fn:
     return fn();
   } finally {
     storageIndexLockDepth.delete(lockKey);
+    // Ownership-safe release: unlink ONLY if lockPath still holds our unique token.
     try {
-      fs.unlinkSync(lockPath);
+      const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (cur && cur.token === token) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {}
   }
 }
@@ -1523,14 +1602,19 @@ export function withDurableStorageIndexLock<T>(cfg: Pick<Config, 'runtime'>, fn:
 export function mutateDurableStorageIndex<T>(
   cfg: Pick<Config, 'runtime'>,
   mutator: (index: DurableStorageIndex) => T,
+  options?: {timeoutMs?: number},
 ): T {
-  return withDurableStorageIndexLock(cfg, () => {
-    const index = readDurableStorageIndexStrict(cfg);
-    const result = mutator(index);
-    validateDurableStorageIndex(index, durableIndexPath(cfg));
-    saveDurableStorageIndex(cfg, index);
-    return result;
-  });
+  return withDurableStorageIndexLock(
+    cfg,
+    () => {
+      const index = readDurableStorageIndexStrict(cfg);
+      const result = mutator(index);
+      validateDurableStorageIndex(index, durableIndexPath(cfg));
+      saveDurableStorageIndex(cfg, index);
+      return result;
+    },
+    options,
+  );
 }
 
 /** G164-R2-11: Best-effort removal of a newly committed index record during rollback of a failed compound operation. */
@@ -1605,9 +1689,11 @@ function commitAllocationRecord(cfg: Pick<Config, 'runtime'>, record: StorageAll
   withDurableStorageIndexLock(cfg, () => {
     const idx = readDurableStorageIndexStrict(cfg);
     idx.allocations[record.allocationId] = record;
-    // Compact only old CLOSED cache run entries if index grows huge (>5000); NEVER drop open/active or task_work!
+    // Compact only old CLOSED cache run entries if index grows huge (>5000);
+    // NEVER drop open/active, task_work, quarantined, rollback_recovery, or while quarantine lock is active (G176-R2-11).
     const keys = Object.keys(idx.allocations);
-    if (keys.length > 5_000) {
+    const quarantineLockActive = fs.existsSync(path.join(cfg.runtime, 'state', 'storage-quarantine.lock'));
+    if (keys.length > 5_000 && !quarantineLockActive) {
       const closable = keys
         .map((k) => idx.allocations[k])
         .filter((r) => r.dataClass !== 'task_work' && r.state === 'closed')

@@ -73,7 +73,16 @@ export function StorageUsagePanel({
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadSnapshot = useCallback(
     async (opts?: { refresh?: boolean; deep?: boolean }) => {
@@ -128,33 +137,90 @@ export function StorageUsagePanel({
     [onOpenChat, onClose],
   );
 
+  const executeTrackedStorageJob = useCallback(
+    async <T,>(
+      jobPayload: Record<string, unknown>,
+    ): Promise<{ status: 'completed'; result: T } | { status: 'cancelled'; result?: T }> => {
+      const started = await post('/storage/quarantine/jobs', jobPayload);
+      const jobId = typeof started?.jobId === 'string' && started.jobId ? started.jobId : null;
+      if (!jobId) {
+        return { status: 'completed', result: started as T };
+      }
+      if (mountedRef.current) setActiveJobId(jobId);
+      try {
+        while (mountedRef.current) {
+          if (started?.status && started.status !== 'running' && started.jobId === jobId) {
+            if (started.status === 'completed') return { status: 'completed', result: started.result as T };
+            if (started.status === 'cancelled') return { status: 'cancelled', result: started.result as T };
+            throw new Error(String(started.error || 'Storage job failed'));
+          }
+          await new Promise((r) => setTimeout(r, 350));
+          if (!mountedRef.current) return { status: 'cancelled' };
+          const cur = await api(`/storage/quarantine/jobs/${encodeURIComponent(jobId)}`);
+          if (cur?.status === 'completed') {
+            return { status: 'completed', result: cur.result as T };
+          }
+          if (cur?.status === 'cancelled') {
+            return { status: 'cancelled', result: cur.result as T };
+          }
+          if (cur?.status === 'failed') {
+            throw new Error(String(cur?.error || 'Storage job failed'));
+          }
+        }
+        return { status: 'cancelled' };
+      } finally {
+        if (mountedRef.current) setActiveJobId(null);
+      }
+    },
+    [api, post],
+  );
+
+  const cancelActiveJob = useCallback(async () => {
+    if (!activeJobId) return;
+    try {
+      await post(`/storage/quarantine/jobs/${encodeURIComponent(activeJobId)}/cancel`, {});
+    } catch {}
+  }, [activeJobId, post]);
+
   const runQuarantineApply = useCallback(
     async (payload: { allocationIds?: string[]; projectKey?: string }) => {
       setBusyAction('quarantine');
       setFeedback(null);
       setConfirmState(null);
       try {
-        const res = (await post('/storage/quarantine/apply', payload)) as QuarantineApplyResult;
-        setFeedback({
-          tone: res.errors.length > 0 && res.quarantined.length === 0 ? 'error' : 'ok',
-          text: t('storageUsage.feedbackQuarantined', {
-            count: format.number(res.quarantined.length),
-            size: format.bytes(res.totalQuarantinedBytes),
-            skipped: format.number(res.skipped.length),
-            errors: format.number(res.errors.length),
-          }),
+        const outcome = await executeTrackedStorageJob<QuarantineApplyResult>({
+          action: 'apply',
+          ...payload,
         });
+        if (!mountedRef.current) return;
+        if (outcome.status === 'cancelled') {
+          setFeedback({ tone: 'error', text: t('storageUsage.jobCancelled') });
+        } else {
+          const res = outcome.result;
+          setFeedback({
+            tone: res.errors.length > 0 && res.quarantined.length === 0 ? 'error' : 'ok',
+            text: t('storageUsage.feedbackQuarantined', {
+              count: format.number(res.quarantined.length),
+              size: format.bytes(res.totalQuarantinedBytes),
+              skipped: format.number(res.skipped.length),
+              errors: format.number(res.errors.length),
+            }),
+          });
+        }
         await loadSnapshot({ refresh: true });
       } catch (err: any) {
-        setFeedback({
-          tone: 'error',
-          text: t('storageUsage.actionError', { error: String(err?.message || err) }),
-        });
+        if (mountedRef.current) {
+          setFeedback({
+            tone: 'error',
+            text: t('storageUsage.reconcilingState', { error: String(err?.message || err) }),
+          });
+          await loadSnapshot({ refresh: true });
+        }
       } finally {
-        setBusyAction(null);
+        if (mountedRef.current) setBusyAction(null);
       }
     },
-    [post, loadSnapshot, t, format],
+    [executeTrackedStorageJob, loadSnapshot, t, format],
   );
 
   const runRestore = useCallback(
@@ -163,26 +229,38 @@ export function StorageUsagePanel({
       setFeedback(null);
       setConfirmState(null);
       try {
-        const res = (await post('/storage/quarantine/restore', { quarantineId })) as QuarantineRestoreResult;
-        setFeedback({
-          tone: 'ok',
-          text: t('storageUsage.feedbackRestored', {
-            path: res.restoredPath,
-            files: format.number(res.files),
-            hashes: format.number(res.verifiedFileHashes),
-          }),
+        const outcome = await executeTrackedStorageJob<QuarantineRestoreResult>({
+          action: 'restore',
+          quarantineId,
         });
+        if (!mountedRef.current) return;
+        if (outcome.status === 'cancelled') {
+          setFeedback({ tone: 'error', text: t('storageUsage.jobCancelled') });
+        } else {
+          const res = outcome.result;
+          setFeedback({
+            tone: 'ok',
+            text: t('storageUsage.feedbackRestored', {
+              path: res.restoredPath,
+              files: format.number(res.files),
+              hashes: format.number(res.verifiedFileHashes),
+            }),
+          });
+        }
         await loadSnapshot({ refresh: true });
       } catch (err: any) {
-        setFeedback({
-          tone: 'error',
-          text: t('storageUsage.actionError', { error: String(err?.message || err) }),
-        });
+        if (mountedRef.current) {
+          setFeedback({
+            tone: 'error',
+            text: t('storageUsage.reconcilingState', { error: String(err?.message || err) }),
+          });
+          await loadSnapshot({ refresh: true });
+        }
       } finally {
-        setBusyAction(null);
+        if (mountedRef.current) setBusyAction(null);
       }
     },
-    [post, loadSnapshot, t, format],
+    [executeTrackedStorageJob, loadSnapshot, t, format],
   );
 
   const runPurge = useCallback(
@@ -191,27 +269,39 @@ export function StorageUsagePanel({
       setFeedback(null);
       setConfirmState(null);
       try {
-        const res = (await post('/storage/quarantine/purge', payload)) as QuarantinePurgeResult;
-        setFeedback({
-          tone: res.errors.length > 0 && res.purged.length === 0 ? 'error' : 'ok',
-          text: t('storageUsage.feedbackPurged', {
-            count: format.number(res.purged.length),
-            size: format.bytes(res.freedBytes),
-            skipped: format.number(res.skipped.length),
-            errors: format.number(res.errors.length),
-          }),
+        const outcome = await executeTrackedStorageJob<QuarantinePurgeResult>({
+          action: 'purge',
+          ...payload,
         });
+        if (!mountedRef.current) return;
+        if (outcome.status === 'cancelled') {
+          setFeedback({ tone: 'error', text: t('storageUsage.jobCancelled') });
+        } else {
+          const res = outcome.result;
+          setFeedback({
+            tone: res.errors.length > 0 && res.purged.length === 0 ? 'error' : 'ok',
+            text: t('storageUsage.feedbackPurged', {
+              count: format.number(res.purged.length),
+              size: format.bytes(res.freedBytes),
+              skipped: format.number(res.skipped.length),
+              errors: format.number(res.errors.length),
+            }),
+          });
+        }
         await loadSnapshot({ refresh: true });
       } catch (err: any) {
-        setFeedback({
-          tone: 'error',
-          text: t('storageUsage.actionError', { error: String(err?.message || err) }),
-        });
+        if (mountedRef.current) {
+          setFeedback({
+            tone: 'error',
+            text: t('storageUsage.reconcilingState', { error: String(err?.message || err) }),
+          });
+          await loadSnapshot({ refresh: true });
+        }
       } finally {
-        setBusyAction(null);
+        if (mountedRef.current) setBusyAction(null);
       }
     },
-    [post, loadSnapshot, t, format],
+    [executeTrackedStorageJob, loadSnapshot, t, format],
   );
 
   const filteredProjects = useMemo(() => {
@@ -271,12 +361,16 @@ export function StorageUsagePanel({
               ? t('storageUsage.stateClosedError')
               : item.state === 'quarantined'
                 ? t('storageUsage.stateQuarantined')
-                : item.state === 'purged'
-                  ? t('storageUsage.statePurged')
-                  : t('storageUsage.stateClosed');
+                : item.state === 'rollback_recovery'
+                  ? t('storageUsage.stateRollbackRecovery')
+                  : item.state === 'purged'
+                    ? t('storageUsage.statePurged')
+                    : t('storageUsage.stateClosed');
     const stateTone = item.eligibleForQuarantine
       ? ' ready'
-      : item.state === 'uncertain_reconcile' || item.state === 'closed_error'
+      : item.state === 'uncertain_reconcile' ||
+          item.state === 'closed_error' ||
+          item.state === 'rollback_recovery'
         ? ' warn'
         : item.state === 'open' || item.state === 'active'
           ? ' good'
@@ -495,6 +589,11 @@ export function StorageUsagePanel({
                 ? t('storageUsage.classRunTemp')
                 : t('storageUsage.classScratch')}
             </span>
+            {item.recoveryProtected && (
+              <span className="storage-pill warn">
+                {t('storageUsage.quarantineRecoveryBadge')}
+              </span>
+            )}
             {item.expired && (
               <span className="storage-pill warn">{t('storageUsage.quarantineExpiredBadge')}</span>
             )}
@@ -543,7 +642,7 @@ export function StorageUsagePanel({
             <button
               type="button"
               className="storage-action-btn danger"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || item.recoveryProtected}
               onClick={() =>
                 setConfirmState({ kind: 'purge-early', quarantineId: item.quarantineId })
               }
@@ -604,6 +703,15 @@ export function StorageUsagePanel({
           )}
         </div>
         <div className="storage-head-actions">
+          {activeJobId && (
+            <button
+              type="button"
+              className="storage-action-btn danger"
+              onClick={() => void cancelActiveJob()}
+            >
+              {t('storageUsage.cancelJob')}
+            </button>
+          )}
           <button
             type="button"
             disabled={loading || busyAction !== null}

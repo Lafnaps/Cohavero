@@ -2,10 +2,18 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {parseArgs} from 'node:util';
 import {readConfig, workspaceDatabase, type Config} from '../src/config.ts';
-import {acquireManagerStorageLocks, type ManagerStorageLocks} from '../src/store-lock.ts';
+import {
+  acquireManagerStorageLocks,
+  canonicalizeProtectedPath,
+  type ManagerStorageLocks,
+} from '../src/store-lock.ts';
+import {isValidSingleStorageSegment} from '../src/storage-routing.ts';
+import {isLaneEffectivelyStopped} from '../src/owner-stop-store.ts';
+import {validOwnerStop} from '../src/lane-availability.ts';
 import {
   executeManagedCacheQuarantine,
   planManagedCacheQuarantine,
@@ -33,9 +41,15 @@ function defaultConfigPath(): string {
   return path.join(os.homedir(), '.cohavero', 'config.json');
 }
 
-function readDbBarriersStrict(dbPath: string): {
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function readDbBarriersStrict(dbPath: string): {
   activeWorkIds: Set<string>;
   activeConversationIds: Set<string>;
+  stoppedConversationIds: Set<string>;
+  stoppedProjectIds: Set<string>;
   quickCheck: string;
 } {
   if (!fs.existsSync(dbPath)) {
@@ -74,22 +88,81 @@ function readDbBarriersStrict(dbPath: string): {
     }>;
     for (const row of workRows) {
       const st = String(row.status || '').toLowerCase();
-      if (row.id && (ACTIVE_WORK_STATUSES.has(st) || !['completed', 'failed', 'cancelled', 'canceled', 'rejected', 'abandoned', 'closed', 'superseded', 'expired'].includes(st))) {
+      if (
+        row.id &&
+        (ACTIVE_WORK_STATUSES.has(st) ||
+          !['completed', 'failed', 'cancelled', 'canceled', 'rejected', 'abandoned', 'closed', 'superseded', 'expired'].includes(
+            st,
+          ))
+      ) {
         activeWorkIds.add(row.id);
       }
     }
 
     const activeConversationIds = new Set<string>();
-    const convRows = db
-      .prepare("SELECT id, json_extract(data, '$.status') AS st FROM conversations")
-      .all() as Array<{id: string; st: string | null}>;
+    const stoppedConversationIds = new Set<string>();
+    const convRows = db.prepare('SELECT id, data FROM conversations').all() as Array<{id: string; data: string}>;
     for (const row of convRows) {
-      if (row.id && (row.st === 'running' || row.st === 'reconciling')) {
+      if (!row.id) continue;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(row.data);
+      } catch {
+        throw Object.assign(new Error(`Corrupt conversation JSON for ${row.id}; refusing cleanup fail-closed`), {
+          code: 'WORKSPACE_DB_CORRUPT',
+        });
+      }
+      if (parsed?.status === 'running' || parsed?.status === 'reconciling') {
         activeConversationIds.add(row.id);
+      }
+      if (
+        isLaneEffectivelyStopped(db, {
+          id: row.id,
+          project: String(parsed?.project || ''),
+          status: parsed?.status,
+          ownerStop: parsed?.ownerStop,
+          released: parsed?.released,
+        })
+      ) {
+        stoppedConversationIds.add(row.id);
       }
     }
 
-    return {activeWorkIds, activeConversationIds, quickCheck};
+    const stoppedProjectIds = new Set<string>();
+    if (tables.has('dispatcher_meta')) {
+      const stopRows = db
+        .prepare("SELECT id, data FROM dispatcher_meta WHERE id LIKE 'owner-stop:project:%' AND id NOT LIKE '%:audit:%'")
+        .all() as Array<{id: string; data: string}>;
+      for (const row of stopRows) {
+        let isStopped = false;
+        try {
+          const parsed = JSON.parse(row.data);
+          isStopped = !validOwnerStop(parsed) || parsed.stopped === true;
+        } catch {
+          isStopped = true;
+        }
+        if (isStopped) {
+          const rawKey = row.id.slice('owner-stop:project:'.length);
+          let decoded: string;
+          try {
+            decoded = decodeURIComponent(rawKey);
+          } catch {
+            throw Object.assign(new Error(`Malformed project owner-stop key '${row.id}'; refusing cleanup fail-closed`), {
+              code: 'WORKSPACE_DB_CORRUPT',
+            });
+          }
+          if (decoded) stoppedProjectIds.add(decoded);
+        }
+      }
+    }
+
+    return {
+      activeWorkIds,
+      activeConversationIds,
+      stoppedConversationIds,
+      stoppedProjectIds,
+      quickCheck,
+    };
   } finally {
     db.close();
   }
@@ -97,23 +170,29 @@ function readDbBarriersStrict(dbPath: string): {
 
 function callLiveManagerJson(
   port: number,
+  method: 'GET' | 'POST',
   endpointPath: string,
-  payload: Record<string, unknown>,
-  timeoutMs = 120_000,
+  payload?: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+  timeoutMs = 30_000,
 ): Promise<any> {
   return new Promise((resolve, reject) => {
-    const bodyStr = JSON.stringify(payload);
+    const bodyStr = method === 'POST' ? JSON.stringify(payload ?? {}) : undefined;
+    const headers: Record<string, string | number> = {
+      host: `127.0.0.1:${port}`,
+      ...extraHeaders,
+    };
+    if (bodyStr !== undefined) {
+      headers['content-type'] = 'application/json';
+      headers['content-length'] = Buffer.byteLength(bodyStr);
+    }
     const req = http.request(
       {
         hostname: '127.0.0.1',
         port,
         path: endpointPath,
-        method: 'POST',
-        headers: {
-          host: `127.0.0.1:${port}`,
-          'content-type': 'application/json',
-          'content-length': Buffer.byteLength(bodyStr),
-        },
+        method,
+        headers,
         timeout: timeoutMs,
       },
       (res) => {
@@ -147,18 +226,62 @@ function callLiveManagerJson(
     });
     req.on('error', (err) => {
       reject(
-        Object.assign(new Error(`Live manager holds storage lock but loopback request failed: ${String(err?.message || err)}`), {
-          code: 'LIVE_MANAGER_UNREACHABLE',
-        }),
+        Object.assign(
+          new Error(`Live manager holds storage lock but loopback request failed: ${String(err?.message || err)}`),
+          {code: 'LIVE_MANAGER_UNREACHABLE'},
+        ),
       );
     });
-    req.write(bodyStr);
+    if (bodyStr !== undefined) req.write(bodyStr);
     req.end();
   });
 }
 
-async function delegateToLiveManager(
+async function verifyLiveManagerCompatibility(
   cfg: Config,
+  dbPath: string,
+  port: number,
+): Promise<{managerEpoch: string}> {
+  const expectedDbKey = canonicalizeProtectedPath(dbPath, 'file');
+  const expectedRuntimeKey = canonicalizeProtectedPath(cfg.runtime, 'dir');
+  let caps: any;
+  try {
+    caps = await callLiveManagerJson(port, 'GET', '/api/storage/quarantine/capabilities', undefined, {}, 10_000);
+  } catch (err: any) {
+    throw Object.assign(
+      new Error(
+        `Live manager on port ${port} does not expose v2 quarantine capabilities (${String(err?.message || err)}); refusing unsafe delegation`,
+      ),
+      {code: 'LIVE_MANAGER_INCOMPATIBLE'},
+    );
+  }
+  if (
+    !caps ||
+    caps.ok !== true ||
+    Number(caps.protocolVersion) < 2 ||
+    typeof caps.managerEpoch !== 'string' ||
+    !caps.managerEpoch.trim() ||
+    caps.capabilities?.projectScopedPurge !== true ||
+    caps.capabilities?.trackedJobs !== true ||
+    caps.capabilities?.jobCancellation !== true
+  ) {
+    throw Object.assign(
+      new Error('Live manager does not support required v2 scoped quarantine & job cancellation capabilities; refusing delegation'),
+      {code: 'LIVE_MANAGER_INCOMPATIBLE'},
+    );
+  }
+  if (caps.dbKey !== expectedDbKey || caps.runtimeKey !== expectedRuntimeKey) {
+    throw Object.assign(
+      new Error('HTTP listener on cfg.managerPort owns a different workspace; refusing cross-workspace delegation'),
+      {code: 'LIVE_MANAGER_WORKSPACE_MISMATCH'},
+    );
+  }
+  return {managerEpoch: caps.managerEpoch};
+}
+
+export async function delegateToLiveManager(
+  cfg: Config,
+  dbPath: string,
   action: string,
   params: {
     projectKey?: string;
@@ -166,6 +289,7 @@ async function delegateToLiveManager(
     quarantineTtlDays?: number;
     maxQuarantineBytes?: number;
   },
+  isStopRequested: () => boolean,
 ): Promise<Record<string, unknown>> {
   const port = Number(cfg.managerPort);
   if (!Number.isSafeInteger(port) || port <= 0) {
@@ -173,32 +297,98 @@ async function delegateToLiveManager(
       code: 'LIVE_MANAGER_PORT_INVALID',
     });
   }
+
+  // G176-R2-02: Verify canonical workspace identity and protocol v2 capabilities before any mutation!
+  const {managerEpoch} = await verifyLiveManagerCompatibility(cfg, dbPath, port);
+  const epochHeaders = {'x-cohavero-expected-manager-epoch': managerEpoch};
+
   const commonBody: Record<string, unknown> = {};
-  if (params.projectKey) commonBody.projectKey = params.projectKey;
+  if (params.projectKey !== undefined) commonBody.projectKey = params.projectKey;
   if (params.minClosedAgeDays !== undefined) commonBody.minClosedAgeDays = params.minClosedAgeDays;
   if (params.quarantineTtlDays !== undefined) commonBody.quarantineTtlDays = params.quarantineTtlDays;
   if (params.maxQuarantineBytes !== undefined) commonBody.maxQuarantineBytes = params.maxQuarantineBytes;
 
   const purgeBody: Record<string, unknown> = {};
-  if (params.projectKey) purgeBody.projectKey = params.projectKey;
+  if (params.projectKey !== undefined) purgeBody.projectKey = params.projectKey;
 
   if (action === 'plan') {
-    const plan = await callLiveManagerJson(port, '/api/storage/quarantine/plan', commonBody);
-    return {ok: true, action, delegatedToLiveManager: true, plan};
+    const plan = await callLiveManagerJson(port, 'POST', '/api/storage/quarantine/plan', commonBody, epochHeaders, 60_000);
+    return {ok: true, action, delegatedToLiveManager: true, managerEpoch, plan};
   }
+
+  // G176-R2-08: Use tracked manager jobs + cooperative cancellation on SIGINT/SIGTERM!
+  const runDelegatedJob = async (jobBody: Record<string, unknown>): Promise<{status: string; result: any}> => {
+    if (isStopRequested()) {
+      return {status: 'cancelled', result: {ok: true, stoppedEarly: true, cancelled: true}};
+    }
+    const started = await callLiveManagerJson(port, 'POST', '/api/storage/quarantine/jobs', jobBody, epochHeaders, 15_000);
+    const jobId = String(started?.jobId || '');
+    if (!jobId) {
+      throw Object.assign(new Error('Live manager did not return a tracked jobId'), {
+        code: 'LIVE_MANAGER_INCOMPATIBLE',
+      });
+    }
+    let cancelSent = false;
+    let cancelGraceDeadline = 0;
+    while (true) {
+      if (isStopRequested() && !cancelSent) {
+        cancelSent = true;
+        cancelGraceDeadline = Date.now() + 15_000;
+        try {
+          await callLiveManagerJson(
+            port,
+            'POST',
+            `/api/storage/quarantine/jobs/${encodeURIComponent(jobId)}/cancel`,
+            {},
+            epochHeaders,
+            10_000,
+          );
+        } catch {}
+      }
+      const cur = await callLiveManagerJson(
+        port,
+        'GET',
+        `/api/storage/quarantine/jobs/${encodeURIComponent(jobId)}`,
+        undefined,
+        epochHeaders,
+        15_000,
+      );
+      if (cur?.status === 'completed') {
+        return {status: 'completed', result: cur.result};
+      }
+      if (cur?.status === 'cancelled') {
+        return {
+          status: 'cancelled',
+          result: cur.result ?? {ok: true, stoppedEarly: true, cancelled: true},
+        };
+      }
+      if (cur?.status === 'failed') {
+        throw Object.assign(new Error(cur?.error || 'Delegated storage job failed'), {
+          code: cur?.errorCode || 'MANAGER_JOB_FAILED',
+        });
+      }
+      if (cancelSent && Date.now() >= cancelGraceDeadline) {
+        return {status: 'cancelled', result: {ok: true, stoppedEarly: true, cancelled: true}};
+      }
+      await sleepMs(100);
+    }
+  };
+
   if (action === 'apply') {
-    const apply = await callLiveManagerJson(port, '/api/storage/quarantine/apply', commonBody);
-    return {ok: true, action, delegatedToLiveManager: true, apply};
+    const {result: apply} = await runDelegatedJob({action: 'apply', ...commonBody});
+    return {ok: true, action, delegatedToLiveManager: true, managerEpoch, apply};
   }
   if (action === 'purge-expired') {
-    const purge = await callLiveManagerJson(port, '/api/storage/quarantine/purge', purgeBody);
-    return {ok: true, action, delegatedToLiveManager: true, purge};
+    const {result: purge} = await runDelegatedJob({action: 'purge', ...purgeBody});
+    return {ok: true, action, delegatedToLiveManager: true, managerEpoch, purge};
   }
-  const apply = await callLiveManagerJson(port, '/api/storage/quarantine/apply', commonBody);
-  const purge = apply?.stoppedEarly
+  const applyRun = await runDelegatedJob({action: 'apply', ...commonBody});
+  const apply = applyRun.result;
+  const skipPurge = isStopRequested() || applyRun.status === 'cancelled' || Boolean(apply?.stoppedEarly);
+  const purge = skipPurge
     ? {ok: true, purged: [], skipped: [], errors: [], stoppedEarly: true, freedBytes: 0}
-    : await callLiveManagerJson(port, '/api/storage/quarantine/purge', purgeBody);
-  return {ok: true, action, delegatedToLiveManager: true, apply, purge};
+    : (await runDelegatedJob({action: 'purge', ...purgeBody})).result;
+  return {ok: true, action, delegatedToLiveManager: true, managerEpoch, apply, purge};
 }
 
 async function main(): Promise<void> {
@@ -229,12 +419,19 @@ async function main(): Promise<void> {
     throw new Error(`Unsupported --action: ${action}`);
   }
 
-  const configPath = path.resolve(values.config || defaultConfigPath());
-  process.env.AW_CONFIG = configPath;
-  const cfg = readConfig({createDirs: false});
-  const dbPath = workspaceDatabase(cfg);
+  // G176-R2-01: Distinguish omitted --project from explicitly supplied empty/whitespace/invalid values BEFORE locks or delegation!
+  let projectKey: string | undefined;
+  if (values.project !== undefined) {
+    const trimmed = values.project.trim();
+    if (!trimmed || !isValidSingleStorageSegment(trimmed)) {
+      throw Object.assign(
+        new Error(`Invalid --project filter '${values.project}'; must be a non-empty single storage segment`),
+        {code: 'INVALID_PROJECT_FILTER'},
+      );
+    }
+    projectKey = trimmed;
+  }
 
-  const projectKey = values.project ? values.project.trim() : undefined;
   const minClosedAgeDays = values['min-age-days'] ? Number(values['min-age-days']) : undefined;
   const quarantineTtlDays = values['ttl-days'] ? Number(values['ttl-days']) : undefined;
   const maxQuarantineBytes = values['max-gb'] ? Math.floor(Number(values['max-gb']) * 1024 * 1024 * 1024) : undefined;
@@ -249,6 +446,11 @@ async function main(): Promise<void> {
     throw new Error('--max-gb must be > 0');
   }
 
+  const configPath = path.resolve(values.config || defaultConfigPath());
+  process.env.AW_CONFIG = configPath;
+  const cfg = readConfig({createDirs: false});
+  const dbPath = workspaceDatabase(cfg);
+
   let stopRequested = false;
   const onSignal = () => {
     stopRequested = true;
@@ -256,20 +458,26 @@ async function main(): Promise<void> {
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
-  // Coordinate exclusively with any running manager via canonical OS storage locks (G176-R1-05):
-  // - If a live manager holds the locks (STORE_LOCK_BUSY), delegate safely over loopback API so live in-memory lanes/Stop/shutdown barriers apply.
-  // - If manager is offline, hold the exclusive locks for the entire operation and fail closed if workspace.sqlite or required tables are absent/corrupt.
+  // Coordinate exclusively with any running manager via canonical OS storage locks:
+  // - If a live manager holds the locks (STORE_LOCK_BUSY), verify workspace identity & protocol v2 capabilities and delegate via tracked jobs.
+  // - If manager is offline, hold exclusive locks and enforce full SQLite activity + owner Stop barriers fail-closed.
   let locks: ManagerStorageLocks | null = null;
   try {
     locks = await acquireManagerStorageLocks(cfg);
   } catch (err: any) {
     if (err?.code === 'STORE_LOCK_BUSY') {
-      const delegated = await delegateToLiveManager(cfg, action, {
-        projectKey,
-        minClosedAgeDays,
-        quarantineTtlDays,
-        maxQuarantineBytes,
-      });
+      const delegated = await delegateToLiveManager(
+        cfg,
+        dbPath,
+        action,
+        {
+          projectKey,
+          minClosedAgeDays,
+          quarantineTtlDays,
+          maxQuarantineBytes,
+        },
+        () => stopRequested,
+      );
       console.log(values.json ? JSON.stringify(delegated) : JSON.stringify(delegated, null, 2));
       return;
     }
@@ -286,12 +494,16 @@ async function main(): Promise<void> {
       return {
         activeWorkIds: dbSnap.activeWorkIds,
         activeConversationIds: dbSnap.activeConversationIds,
+        stoppedConversationIds: dbSnap.stoppedConversationIds,
+        stoppedProjectIds: dbSnap.stoppedProjectIds,
         shouldStop: () => stopRequested,
         refreshBarriers: () => {
           const fresh = readDbBarriersStrict(dbPath);
           return {
             activeWorkIds: fresh.activeWorkIds,
             activeConversationIds: fresh.activeConversationIds,
+            stoppedConversationIds: fresh.stoppedConversationIds,
+            stoppedProjectIds: fresh.stoppedProjectIds,
             shouldStop: () => stopRequested,
           };
         },
@@ -344,6 +556,7 @@ async function main(): Promise<void> {
         projectKey,
         allowCustomRoots,
         expiredOnly: true,
+        barriers: initialBarriers,
         shouldStop: () => stopRequested,
       });
       output = {
@@ -366,6 +579,7 @@ async function main(): Promise<void> {
               projectKey,
               allowCustomRoots,
               expiredOnly: true,
+              barriers: initialBarriers,
               shouldStop: () => stopRequested,
             });
       output = {
@@ -386,8 +600,14 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  const msg = String(err?.message || err);
-  console.error(JSON.stringify({ok: false, error: msg, code: err?.code || 'QUARANTINE_CLI_ERROR'}));
-  process.exit(1);
-});
+const isDirectMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectMain) {
+  main().catch((err) => {
+    const msg = String(err?.message || err);
+    console.error(JSON.stringify({ok: false, error: msg, code: err?.code || 'QUARANTINE_CLI_ERROR'}));
+    process.exit(1);
+  });
+}

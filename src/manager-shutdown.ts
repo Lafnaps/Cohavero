@@ -6,6 +6,7 @@ import {GeminiAgent} from './gemini.ts';
 import {MockAgent} from './mock-agent.ts';
 import {markServiceStopping, type DrainMember} from './service-lifecycle.ts';
 import {closeStallDiagnostics, diagnosticEvent, diagnosticMeasure} from './stall-diagnostics.ts';
+import {getStorageJobManager} from './storage-jobs.ts';
 import type {ManagerContext} from './manager-context.ts';
 
 export function drainLoopback(req: http.IncomingMessage) {
@@ -102,6 +103,7 @@ export function createShutdownController(
     await ctx.dispatcher.stop();
     ctx.workspaceMail.stopped = true;
     shutdownPhase = 'pending_work';
+    getStorageJobManager(ctx.state).cancelAll();
     while (
       ctx.workspaceMail.busy ||
       ctx.state.identityPublishing ||
@@ -111,6 +113,7 @@ export function createShutdownController(
     ) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
+    await getStorageJobManager(ctx.state).drainAll();
     shutdownPhase = 'clients';
     for (const res of ctx.clients) res.end();
     shutdownPhase = 'sidecar_audits';

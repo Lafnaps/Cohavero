@@ -13,7 +13,11 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import type {Config} from '../src/config.ts';
 import {Store} from '../src/store.ts';
 import {WorkspaceMail} from '../src/workspace-mail.ts';
-import {acquireManagerStorageLocks} from '../src/store-lock.ts';
+import {OwnerStopStore} from '../src/owner-stop-store.ts';
+import {StorageJobManager} from '../src/storage-jobs.ts';
+import {proxyApi, proxyTimeouts} from '../src/web-proxy.ts';
+import {acquireManagerStorageLocks, canonicalizeProtectedPath} from '../src/store-lock.ts';
+import {delegateToLiveManager, readDbBarriersStrict} from '../scripts/managed-cache-quarantine.ts';
 import {
   allocateLaneRunTemp,
   allocateTaskWorkDir,
@@ -732,7 +736,7 @@ test('3-Layer storage usage map: per-project passport, out-of-bounds tool writes
       fx.cfg,
       {...fx.conv, engine: 'gemini'},
       'gemini/tool',
-      {status: 'completed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-ok'}},
+      {status: 'completed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-ok', status: 'completed'}},
       {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
     );
     observeToolFileWrites(
@@ -746,7 +750,7 @@ test('3-Layer storage usage map: per-project passport, out-of-bounds tool writes
       fx.cfg,
       {...fx.conv, engine: 'gemini'},
       'gemini/tool',
-      {status: 'failed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-fail'}},
+      {status: 'failed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-fail', status: 'failed'}},
       {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
     );
 
@@ -898,13 +902,16 @@ test('HTTP routes (/api/storage/usage and /api/storage/quarantine/*) handle usag
     setAllocationClosedAt(fx.cfg, alloc.allocation.allocationId, oldIso);
     backdateSubtree(alloc.allocation.runTempDir, tenDaysMs, now);
 
+    const routeDb = new DatabaseSync(':memory:');
+    routeDb.exec('CREATE TABLE dispatcher_meta (id TEXT PRIMARY KEY, data TEXT NOT NULL);');
     const mockState = {shuttingDown: false, handoverFrozen: false};
-    const mockMail = {stopped: false, activeWorks: () => []};
+    const mockMail = {stopped: false, activeWorks: () => [], projectMode: () => 'auto' as const};
     const mockCtx: any = {
       cfg: fx.cfg,
+      managerEpoch: 'test-epoch-1',
       state: mockState,
       workspaceMail: mockMail,
-      store: {conversations: () => []},
+      store: {db: routeDb, conversations: () => []},
       lanes: {agentEntries: () => [], isRuntimeBusy: () => false},
       projectCatalog: {value: {projects: [{id: DEMO_PROJ_ID, name: 'DemoApp', entry: path.join(fx.demoProjectVault, 'Handoff.md')}]}},
       body: async (req: any) => req._body ?? {},
@@ -914,7 +921,7 @@ test('HTTP routes (/api/storage/usage and /api/storage/quarantine/*) handle usag
       let status = 0;
       const headers: Record<string, string> = {};
       let payload = '';
-      const req: any = {method, url: urlStr, _body: reqBody};
+      const req: any = {method, url: urlStr, headers: {}, _body: reqBody};
       const res: any = {
         setHeader: (k: string, v: string) => {
           headers[k.toLowerCase()] = String(v);
@@ -1542,14 +1549,18 @@ test('G176-R1-02, 03, 04, 06, 07, 11, 12, 13, 18, 21, 22: Project-scoped purge, 
     assert.equal((freshRes.snapshot as any).stale, false);
 
     // G176-R1-04 & G176-R1-06 & G176-R1-07 route checks: fail-closed barriers, restore Stop block, early-purge guard
+    const routeDb2 = new DatabaseSync(':memory:');
+    routeDb2.exec('CREATE TABLE dispatcher_meta (id TEXT PRIMARY KEY, data TEXT NOT NULL);');
     const mockState = {shuttingDown: false, handoverFrozen: false, activeStorageOps: 0};
-    const mockMail: any = {stopped: false, activeWorks: () => []};
+    const mockMail: any = {stopped: false, activeWorks: () => [], projectMode: () => 'auto'};
     let throwStore = false;
     const mockCtx: any = {
       cfg: fx.cfg,
+      managerEpoch: 'test-epoch-2',
       state: mockState,
       workspaceMail: mockMail,
       store: {
+        db: routeDb2,
         conversations: () => {
           if (throwStore) throw new Error('sqlite_busy_simulated');
           return [];
@@ -1562,7 +1573,7 @@ test('G176-R1-02, 03, 04, 06, 07, 11, 12, 13, 18, 21, 22: Project-scoped purge, 
     const callRoute = async (method: string, urlStr: string, reqBody?: any) => {
       let status = 0;
       let payload = '';
-      const req: any = {method, url: urlStr, _body: reqBody};
+      const req: any = {method, url: urlStr, headers: {}, _body: reqBody};
       const res: any = {
         setHeader: () => {},
         writeHead: (code: number) => { status = code; },
@@ -1631,15 +1642,64 @@ test('G176-R1-05 & G176-R1-08: CLI fails closed on missing DB/schema, delegates 
       );
     });
 
-    // 3. When live manager holds OS storage locks, CLI detects STORE_LOCK_BUSY and delegates over loopback HTTP API!
-    const receivedBodies: Array<{path: string; body: any}> = [];
+    // 3. When live manager holds OS storage locks, CLI verifies v2 capabilities + workspace identity and delegates via tracked jobs
+    const receivedJobs: Array<{action: string; projectKey?: string; epoch?: string}> = [];
+    const expectedDbKey = canonicalizeProtectedPath(fx.cfg.databasePath!, 'file');
+    const expectedRuntimeKey = canonicalizeProtectedPath(fx.runtimeRoot, 'dir');
+    const jobsById = new Map<string, any>();
+    let jobSeq = 0;
     const fakeManager = http.createServer((req, res) => {
       let raw = '';
       req.on('data', (c) => { raw += c; });
       req.on('end', () => {
-        receivedBodies.push({path: req.url || '', body: raw ? JSON.parse(raw) : {}});
-        res.writeHead(200, {'content-type': 'application/json'});
-        res.end(JSON.stringify({ok: true, quarantined: [], purged: [], skipped: [], errors: [], stoppedEarly: false, freedBytes: 0}));
+        const u = req.url || '';
+        if (req.method === 'GET' && u === '/api/storage/quarantine/capabilities') {
+          res.writeHead(200, {'content-type': 'application/json'});
+          res.end(
+            JSON.stringify({
+              ok: true,
+              protocolVersion: 2,
+              managerEpoch: 'epoch-v2-test',
+              dbKey: expectedDbKey,
+              runtimeKey: expectedRuntimeKey,
+              capabilities: {
+                projectScopedPurge: true,
+                earlyPurgeRequiresIds: true,
+                trackedJobs: true,
+                jobCancellation: true,
+              },
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && u === '/api/storage/quarantine/jobs') {
+          const b = raw ? JSON.parse(raw) : {};
+          const jid = `sjob-fake-${++jobSeq}`;
+          receivedJobs.push({
+            action: b.action,
+            projectKey: b.projectKey,
+            epoch: String(req.headers['x-cohavero-expected-manager-epoch'] || ''),
+          });
+          const job = {
+            jobId: jid,
+            action: b.action,
+            status: 'completed',
+            result: {ok: true, quarantined: [], purged: [], skipped: [], errors: [], stoppedEarly: false, freedBytes: 0},
+          };
+          jobsById.set(jid, job);
+          res.writeHead(202, {'content-type': 'application/json'});
+          res.end(JSON.stringify(job));
+          return;
+        }
+        if (req.method === 'GET' && u.startsWith('/api/storage/quarantine/jobs/')) {
+          const jid = decodeURIComponent(u.slice('/api/storage/quarantine/jobs/'.length));
+          const job = jobsById.get(jid);
+          res.writeHead(job ? 200 : 404, {'content-type': 'application/json'});
+          res.end(JSON.stringify(job || {error: 'not found'}));
+          return;
+        }
+        res.writeHead(404, {'content-type': 'application/json'});
+        res.end(JSON.stringify({error: 'unexpected route'}));
       });
     });
     await new Promise<void>((resolve) => fakeManager.listen(0, '127.0.0.1', () => resolve()));
@@ -1669,11 +1729,13 @@ test('G176-R1-05 & G176-R1-08: CLI fails closed on missing DB/schema, delegates 
       const parsed = JSON.parse(String(out).trim().split(/\r?\n/).pop()!);
       assert.equal(parsed.ok, true);
       assert.equal(parsed.delegatedToLiveManager, true);
-      assert.equal(receivedBodies.length, 2);
-      assert.equal(receivedBodies[0].path, '/api/storage/quarantine/apply');
-      assert.equal(receivedBodies[0].body.projectKey, 'DemoApp');
-      assert.equal(receivedBodies[1].path, '/api/storage/quarantine/purge');
-      assert.equal(receivedBodies[1].body.projectKey, 'DemoApp', 'CLI must forward --project to purge');
+      assert.equal(receivedJobs.length, 2);
+      assert.equal(receivedJobs[0].action, 'apply');
+      assert.equal(receivedJobs[0].projectKey, 'DemoApp');
+      assert.equal(receivedJobs[0].epoch, 'epoch-v2-test');
+      assert.equal(receivedJobs[1].action, 'purge');
+      assert.equal(receivedJobs[1].projectKey, 'DemoApp', 'CLI must forward --project to purge');
+      assert.equal(receivedJobs[1].epoch, 'epoch-v2-test');
     } finally {
       await heldLocks.close();
       await new Promise<void>((resolve) => fakeManager.close(() => resolve()));
@@ -1713,6 +1775,1103 @@ for (let i = 0; i < 8; i++) {
       assert.equal(finalIdx.projectKeyByProjectId[`parent-${i}`], `ParentKey${i}`);
       assert.equal(finalIdx.projectKeyByProjectId[`child-${i}`], `ChildKey${i}`);
     }
+  } finally {
+    fs.rmSync(fx.root, {recursive: true, force: true});
+  }
+});
+
+test('G176-R2-01, 02, 08: CLI rejects blank --project, rejects legacy/mismatched managers, and cancels delegated jobs without starting purge', async () => {
+  const fx = makeFixture();
+  const portableCfg = JSON.parse(fs.readFileSync(fx.configPath, 'utf8'));
+  portableCfg.storagePolicyMode = 'portable';
+  delete portableCfg.storagePathsFile;
+  delete portableCfg.storagePolicyFile;
+  delete portableCfg.storagePolicySha256;
+  fs.writeFileSync(fx.configPath, JSON.stringify(portableCfg, null, 2) + '\n', 'utf8');
+  fx.cfg.storagePolicyMode = 'portable';
+  fx.cfg.storagePathsFile = undefined;
+  fx.cfg.storagePolicyFile = undefined;
+  fx.cfg.storagePolicySha256 = undefined;
+
+  const execFileAsync = promisify(execFile);
+  try {
+    const db = new DatabaseSync(fx.cfg.databasePath!);
+    db.exec(`
+      CREATE TABLE conversations (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE workspace_work (id TEXT PRIMARY KEY, status TEXT NOT NULL);
+      CREATE TABLE dispatcher_meta (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    `);
+    db.close();
+
+    // 1. G176-R2-01: Empty/whitespace --project MUST be rejected offline AND before delegation for all & purge-expired
+    for (const badProj of ['', '   ', '../escape']) {
+      for (const action of ['purge-expired', 'all']) {
+        await assert.rejects(
+          () =>
+            execFileAsync(
+              process.execPath,
+              [
+                '--import',
+                'tsx',
+                path.resolve('scripts/managed-cache-quarantine.ts'),
+                '--config',
+                fx.configPath,
+                '--action',
+                action,
+                '--project',
+                badProj,
+                '--json',
+              ],
+              {env: {...process.env, TSX_DISABLE_CACHE: '1', NODE_DISABLE_COMPILE_CACHE: '1'}, encoding: 'utf8', windowsHide: true, timeout: 30_000},
+            ),
+          (err: any) => String(err?.stderr || '').includes('INVALID_PROJECT_FILTER'),
+        );
+      }
+    }
+    await assert.rejects(
+      () => purgeExpiredQuarantine(fx.cfg, {projectKey: '   ', allowCustomRoots: true}),
+      (err: any) => err?.code === 'INVALID_PROJECT_FILTER',
+    );
+
+    // 2. G176-R2-02: Legacy manager without capabilities endpoint -> CLI refuses delegation fail-closed (0 mutations sent!)
+    let legacyMutations = 0;
+    const legacyServer = http.createServer((req, res) => {
+      if (req.method === 'POST') legacyMutations++;
+      res.writeHead(404, {'content-type': 'application/json'});
+      res.end(JSON.stringify({error: 'not found'}));
+    });
+    await new Promise<void>((resolve) => legacyServer.listen(0, '127.0.0.1', () => resolve()));
+    const legacyPort = (legacyServer.address() as {port: number}).port;
+    portableCfg.managerPort = legacyPort;
+    fs.writeFileSync(fx.configPath, JSON.stringify(portableCfg, null, 2) + '\n', 'utf8');
+    fx.cfg.managerPort = legacyPort;
+
+    const heldLocks = await acquireManagerStorageLocks(fx.cfg);
+    try {
+      await assert.rejects(
+        () =>
+          execFileAsync(
+            process.execPath,
+            [
+              '--import',
+              'tsx',
+              path.resolve('scripts/managed-cache-quarantine.ts'),
+              '--config',
+              fx.configPath,
+              '--action',
+              'purge-expired',
+              '--project',
+              'DemoApp',
+              '--json',
+            ],
+            {env: {...process.env, TSX_DISABLE_CACHE: '1', NODE_DISABLE_COMPILE_CACHE: '1'}, encoding: 'utf8', windowsHide: true, timeout: 30_000},
+          ),
+        (err: any) => String(err?.stderr || '').includes('LIVE_MANAGER_INCOMPATIBLE'),
+      );
+      assert.equal(legacyMutations, 0, 'CLI must never send mutations to an unverified legacy manager');
+    } finally {
+      await heldLocks.close();
+      await new Promise<void>((resolve) => legacyServer.close(() => resolve()));
+    }
+
+    // 3. G176-R2-02: Mismatched workspace identity (different dbKey) -> rejected fail-closed!
+    const mismatchServer = http.createServer((req, res) => {
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.end(
+        JSON.stringify({
+          ok: true,
+          protocolVersion: 2,
+          managerEpoch: 'epoch-wrong',
+          dbKey: 'c:\\other-workspace\\workspace.sqlite',
+          runtimeKey: canonicalizeProtectedPath(fx.runtimeRoot, 'dir'),
+          capabilities: {projectScopedPurge: true, trackedJobs: true, jobCancellation: true},
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => mismatchServer.listen(0, '127.0.0.1', () => resolve()));
+    fx.cfg.managerPort = (mismatchServer.address() as {port: number}).port;
+    try {
+      await assert.rejects(
+        () => delegateToLiveManager(fx.cfg, fx.cfg.databasePath!, 'purge-expired', {projectKey: 'DemoApp'}, () => false),
+        (err: any) => err?.code === 'LIVE_MANAGER_WORKSPACE_MISMATCH',
+      );
+    } finally {
+      await new Promise<void>((resolve) => mismatchServer.close(() => resolve()));
+    }
+
+    // 4. G176-R2-08: Delegated cancellation during pending apply cancels active job and NEVER starts purge!
+    const expectedDbKey = canonicalizeProtectedPath(fx.cfg.databasePath!, 'file');
+    const expectedRuntimeKey = canonicalizeProtectedPath(fx.runtimeRoot, 'dir');
+    const startedActions: string[] = [];
+    let cancelledJobId: string | null = null;
+    let stopFlag = false;
+    const jobs = new Map<string, any>();
+    const cancelServer = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        const u = req.url || '';
+        if (req.method === 'GET' && u === '/api/storage/quarantine/capabilities') {
+          res.writeHead(200, {'content-type': 'application/json'});
+          res.end(
+            JSON.stringify({
+              ok: true,
+              protocolVersion: 2,
+              managerEpoch: 'epoch-cancel-test',
+              dbKey: expectedDbKey,
+              runtimeKey: expectedRuntimeKey,
+              capabilities: {projectScopedPurge: true, trackedJobs: true, jobCancellation: true},
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && u === '/api/storage/quarantine/jobs') {
+          const b = JSON.parse(raw || '{}');
+          startedActions.push(b.action);
+          const job = {jobId: 'sjob-slow-apply', action: b.action, status: 'running', cancelled: false};
+          jobs.set(job.jobId, job);
+          // Simulate SIGINT arriving right after apply starts
+          setTimeout(() => { stopFlag = true; }, 40);
+          res.writeHead(202, {'content-type': 'application/json'});
+          res.end(JSON.stringify(job));
+          return;
+        }
+        if (req.method === 'POST' && u === '/api/storage/quarantine/jobs/sjob-slow-apply/cancel') {
+          cancelledJobId = 'sjob-slow-apply';
+          const j = jobs.get('sjob-slow-apply');
+          if (j) {
+            j.cancelled = true;
+            j.status = 'cancelled';
+            j.result = {ok: true, quarantined: [], skipped: [], errors: [], stoppedEarly: true, totalQuarantinedBytes: 0};
+          }
+          res.writeHead(200, {'content-type': 'application/json'});
+          res.end(JSON.stringify(j));
+          return;
+        }
+        if (req.method === 'GET' && u === '/api/storage/quarantine/jobs/sjob-slow-apply') {
+          res.writeHead(200, {'content-type': 'application/json'});
+          res.end(JSON.stringify(jobs.get('sjob-slow-apply')));
+          return;
+        }
+        res.writeHead(404, {'content-type': 'application/json'});
+        res.end('{}');
+      });
+    });
+    await new Promise<void>((resolve) => cancelServer.listen(0, '127.0.0.1', () => resolve()));
+    fx.cfg.managerPort = (cancelServer.address() as {port: number}).port;
+    try {
+      const delegated = await delegateToLiveManager(
+        fx.cfg,
+        fx.cfg.databasePath!,
+        'all',
+        {projectKey: 'DemoApp'},
+        () => stopFlag,
+      );
+      assert.equal(cancelledJobId, 'sjob-slow-apply', 'CLI must propagate cancellation to active manager job');
+      assert.deepEqual(startedActions, ['apply'], 'purge MUST NEVER start after delegated apply cancellation');
+      assert.equal((delegated.purge as any).stoppedEarly, true);
+    } finally {
+      await new Promise<void>((resolve) => cancelServer.close(() => resolve()));
+    }
+  } finally {
+    fs.rmSync(fx.root, {recursive: true, force: true});
+  }
+});
+
+test('G176-R2-03, 04, 05, 06, 07, 11, 12: Purge expiry/payload verification, rollback_recovery protection, strict restore, intent reconciliation, CAS & cap', async () => {
+  const fx = makeFixture();
+  try {
+    const now = Date.now();
+    const tenDaysMs = 10 * 86_400_000;
+    const oldIso = new Date(now - tenDaysMs).toISOString();
+
+    // Helper to create an aged closed managed cache allocation
+    const createAgedCache = (runId: string, files: Record<string, string>) => {
+      const alloc = allocateLaneRunTemp(fx.cfg, fx.conv, fx.spec, {
+        runIdOverride: runId,
+        hostNameOverride: HOST_NAME,
+        allowCustomRoots: true,
+      });
+      assert.equal(alloc.ok, true);
+      if (!alloc.ok) throw new Error('alloc failed');
+      for (const [name, content] of Object.entries(files)) {
+        fs.writeFileSync(path.join(alloc.allocation.runTempDir, name), content, 'utf8');
+      }
+      closeLaneRunTemp(fx.cfg, alloc.allocation, 'closed');
+      setAllocationClosedAt(fx.cfg, alloc.allocation.allocationId, oldIso);
+      backdateSubtree(alloc.allocation.runTempDir, tenDaysMs, now);
+      return alloc.allocation;
+    };
+
+    // 1. G176-R2-03: Disk expiry backdated past index -> rejected; retention floor enforced
+    const aExpiry = createAgedCache('r2-expiry-run', {'data.txt': 'keep-until-expiry'});
+    const qExpiryRes = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [aExpiry.allocationId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(qExpiryRes.quarantined.length, 1);
+    const qExpiry = qExpiryRes.quarantined[0];
+    const qExpiryEntryDir = path.dirname(qExpiry.quarantinedPath);
+    const qExpiryManifestPath = path.join(qExpiryEntryDir, 'quarantine-manifest.json');
+    const origManifest = JSON.parse(fs.readFileSync(qExpiryManifestPath, 'utf8'));
+    fs.writeFileSync(
+      qExpiryManifestPath,
+      JSON.stringify({...origManifest, expiresAtUtc: new Date(now - 60_000).toISOString()}, null, 2) + '\n',
+      'utf8',
+    );
+    const purgeMismatch = await purgeExpiredQuarantine(fx.cfg, {
+      now: now + 86_400_000,
+      quarantineIds: [qExpiry.quarantineId],
+      expiredOnly: true,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(purgeMismatch.purged.length, 0);
+    assert.ok(purgeMismatch.errors.some((e) => e.error.includes('quarantine_timestamp_mismatch')));
+    assert.equal(fs.existsSync(qExpiry.quarantinedPath), true);
+    // Restore original manifest; now test shortened TTL violating policy 14d retention floor in BOTH index & disk
+    const qIndexFile = path.join(fx.cacheRoot, '_quarantine', 'quarantine-index.json');
+    const shortExp = new Date(now + 86_400_000).toISOString();
+    fs.writeFileSync(qExpiryManifestPath, JSON.stringify({...origManifest, expiresAtUtc: shortExp}, null, 2) + '\n', 'utf8');
+    const qiShort = JSON.parse(fs.readFileSync(qIndexFile, 'utf8'));
+    qiShort.items[qExpiry.quarantineId].expiresAtUtc = shortExp;
+    fs.writeFileSync(qIndexFile, JSON.stringify(qiShort, null, 2) + '\n', 'utf8');
+    const purgeFloor = await purgeExpiredQuarantine(fx.cfg, {
+      now: now + 2 * 86_400_000,
+      quarantineIds: [qExpiry.quarantineId],
+      expiredOnly: true,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(purgeFloor.purged.length, 0);
+    assert.ok(purgeFloor.skipped.some((s) => s.reason === 'not_expired'));
+    // Restore valid timestamps for subsequent tests
+    fs.writeFileSync(qExpiryManifestPath, JSON.stringify(origManifest, null, 2) + '\n', 'utf8');
+    qiShort.items[qExpiry.quarantineId].expiresAtUtc = origManifest.expiresAtUtc;
+    fs.writeFileSync(qIndexFile, JSON.stringify(qiShort, null, 2) + '\n', 'utf8');
+
+    // 2. G176-R2-04: Partial delete, empty payload, replacement file, unexpected sibling -> purge refused, freedBytes=0!
+    const pastTtl = now + 20 * 86_400_000;
+    const aVerify = createAgedCache('r2-verify-run', {'f1.txt': 'AAAA1111', 'f2.txt': 'BBBB2222'});
+    const qVerifyRes = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [aVerify.allocationId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    const qVerify = qVerifyRes.quarantined[0];
+    const qVerifyEntryDir = path.dirname(qVerify.quarantinedPath);
+    // (a) Unexpected sibling in entryDir
+    const straySibling = path.join(qVerifyEntryDir, 'user-extra-file.txt');
+    fs.writeFileSync(straySibling, 'do-not-delete-me', 'utf8');
+    const pgSibling = await purgeExpiredQuarantine(fx.cfg, {
+      now: pastTtl,
+      quarantineIds: [qVerify.quarantineId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(pgSibling.purged.length, 0);
+    assert.equal(pgSibling.freedBytes, 0);
+    assert.ok(pgSibling.errors.some((e) => e.error.includes('quarantine_unexpected_entry_files')));
+    assert.equal(fs.existsSync(straySibling), true, 'unexpected sibling must be preserved');
+    fs.unlinkSync(straySibling);
+
+    // (b) Replacement file (same length, different content)
+    const f1Path = path.join(qVerify.quarantinedPath, 'f1.txt');
+    fs.writeFileSync(f1Path, 'XXXX9999', 'utf8');
+    const pgReplaced = await purgeExpiredQuarantine(fx.cfg, {
+      now: pastTtl,
+      quarantineIds: [qVerify.quarantineId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(pgReplaced.purged.length, 0);
+    assert.equal(pgReplaced.freedBytes, 0);
+    assert.ok(pgReplaced.errors.some((e) => e.error.includes('quarantine_payload_mismatch_reconcile_required')));
+    fs.writeFileSync(f1Path, 'AAAA1111', 'utf8');
+
+    // (c) Partial deletion
+    fs.unlinkSync(f1Path);
+    const pgPartial = await purgeExpiredQuarantine(fx.cfg, {
+      now: pastTtl,
+      quarantineIds: [qVerify.quarantineId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(pgPartial.purged.length, 0);
+    assert.equal(pgPartial.freedBytes, 0);
+    assert.ok(pgPartial.errors.some((e) => e.error.includes('quarantine_payload_mismatch_reconcile_required')));
+
+    // (d) Empty payload directory (also remove f2 + meta)
+    const f2Path = path.join(qVerify.quarantinedPath, 'f2.txt');
+    const savedMeta = fs.readFileSync(path.join(qVerify.quarantinedPath, 'workspace-meta.json'));
+    fs.unlinkSync(f2Path);
+    fs.unlinkSync(path.join(qVerify.quarantinedPath, 'workspace-meta.json'));
+    const pgEmpty = await purgeExpiredQuarantine(fx.cfg, {
+      now: pastTtl,
+      quarantineIds: [qVerify.quarantineId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(pgEmpty.purged.length, 0);
+    assert.equal(pgEmpty.freedBytes, 0);
+    // Restore files -> purge now succeeds with exact verified live bytes!
+    fs.writeFileSync(f1Path, 'AAAA1111', 'utf8');
+    fs.writeFileSync(f2Path, 'BBBB2222', 'utf8');
+    fs.writeFileSync(path.join(qVerify.quarantinedPath, 'workspace-meta.json'), savedMeta);
+    const pgValid = await purgeExpiredQuarantine(fx.cfg, {
+      now: pastTtl,
+      quarantineIds: [qVerify.quarantineId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(pgValid.purged.length, 1);
+    assert.equal(pgValid.freedBytes, qVerify.bytes);
+
+    // 3. G176-R2-06: Restore rejects missing contentSha256, sampled_sha256_plus_tree, and durable ownership mismatch BEFORE moving files
+    const mPath2 = path.join(qExpiryEntryDir, 'quarantine-manifest.json');
+    const validM2 = JSON.parse(fs.readFileSync(mPath2, 'utf8'));
+    // (a) Missing contentSha256 on full_content_sha256
+    const noContentSha = {...validM2};
+    delete noContentSha.contentSha256;
+    fs.writeFileSync(mPath2, JSON.stringify(noContentSha, null, 2) + '\n', 'utf8');
+    await assert.rejects(
+      () => restoreQuarantinedItem(fx.cfg, qExpiry.quarantineId, {hostNameOverride: HOST_NAME, allowCustomRoots: true}),
+      (err: any) => err?.code === 'QUARANTINE_INCOMPLETE_VERIFICATION',
+    );
+    assert.equal(fs.existsSync(qExpiry.quarantinedPath), true);
+    // (b) Legacy sampled_sha256_plus_tree
+    fs.writeFileSync(
+      mPath2,
+      JSON.stringify({...validM2, verificationMode: 'sampled_sha256_plus_tree'}, null, 2) + '\n',
+      'utf8',
+    );
+    await assert.rejects(
+      () => restoreQuarantinedItem(fx.cfg, qExpiry.quarantineId, {hostNameOverride: HOST_NAME, allowCustomRoots: true}),
+      (err: any) => err?.code === 'QUARANTINE_INCOMPLETE_VERIFICATION',
+    );
+    fs.writeFileSync(mPath2, JSON.stringify(validM2, null, 2) + '\n', 'utf8');
+    // (c) Durable ownership mismatch (wrong quarantineId) -> refused BEFORE moving
+    mutateDurableStorageIndex(fx.cfg, (idx) => {
+      idx.allocations[aExpiry.allocationId].quarantineId = 'q-other-owner';
+    });
+    await assert.rejects(
+      () => restoreQuarantinedItem(fx.cfg, qExpiry.quarantineId, {hostNameOverride: HOST_NAME, allowCustomRoots: true}),
+      (err: any) => err?.code === 'QUARANTINE_DURABLE_MISMATCH',
+    );
+    assert.equal(fs.existsSync(qExpiry.quarantinedPath), true, 'payload must NOT move when durable check fails');
+    assert.equal(fs.existsSync(aExpiry.runTempDir), false);
+    mutateDurableStorageIndex(fx.cfg, (idx) => {
+      idx.allocations[aExpiry.allocationId].quarantineId = qExpiry.quarantineId;
+    });
+
+    // 4. G176-R2-07: Restore & purge durable intent reconciliation after post-FS persistence failure
+    await assert.rejects(
+      () =>
+        restoreQuarantinedItem(fx.cfg, qExpiry.quarantineId, {
+          hostNameOverride: HOST_NAME,
+          allowCustomRoots: true,
+          _testHooks: {
+            afterRestoreRenameBeforeIndex: () => {
+              throw new Error('simulated_index_write_failure_restore');
+            },
+          },
+        }),
+      /simulated_index_write_failure_restore/,
+    );
+    assert.equal(fs.existsSync(aExpiry.runTempDir), true, 'filesystem rename already succeeded');
+    // Retrying restore reconciles durable index + quarantine index idempotently!
+    const reconciledRestore = await restoreQuarantinedItem(fx.cfg, qExpiry.quarantineId, {
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(reconciledRestore.ok, true);
+    assert.equal(readDurableStorageIndex(fx.cfg).allocations[aExpiry.allocationId].state, 'closed');
+    assert.equal(
+      listQuarantinedItems(fx.cfg, {hostNameOverride: HOST_NAME, allowCustomRoots: true}).items.some(
+        (it) => it.quarantineId === qExpiry.quarantineId,
+      ),
+      false,
+    );
+
+    // Purge post-delete persistence failure -> next purge reconciles cleanly!
+    const aPurgeIntent = createAgedCache('r2-purge-intent', {'p.txt': 'purge-me'});
+    const qPI = (
+      await executeManagedCacheQuarantine(fx.cfg, {
+        now,
+        allocationIds: [aPurgeIntent.allocationId],
+        hostNameOverride: HOST_NAME,
+        allowCustomRoots: true,
+      })
+    ).quarantined[0];
+    const pgInterrupted = await purgeExpiredQuarantine(fx.cfg, {
+      now: pastTtl,
+      quarantineIds: [qPI.quarantineId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      _testHooks: {
+        afterPurgeDeleteBeforeIndex: () => {
+          throw new Error('simulated_index_write_failure_purge');
+        },
+      },
+    });
+    assert.equal(pgInterrupted.errors.length, 1);
+    assert.equal(fs.existsSync(path.dirname(qPI.quarantinedPath)), false);
+    const pgReconciled = await purgeExpiredQuarantine(fx.cfg, {
+      now: pastTtl,
+      quarantineIds: [qPI.quarantineId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(pgReconciled.errors.length, 0);
+    assert.equal(pgReconciled.freedBytes, 0);
+    assert.equal(readDurableStorageIndex(fx.cfg).allocations[aPurgeIntent.allocationId].state, 'purged');
+
+    // 5. G176-R2-11: Durable allocation disappeared (compacted) during async recheck OR right after rename -> CAS fails cleanly!
+    const aCas = createAgedCache('r2-cas-compacted', {'cas.txt': 'important-cas-data'});
+    const casRes = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [aCas.allocationId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      _testHooks: {
+        afterHashingBeforeRecheck: () => {
+          mutateDurableStorageIndex(fx.cfg, (idx) => {
+            delete idx.allocations[aCas.allocationId];
+          });
+        },
+      },
+    });
+    assert.equal(casRes.quarantined.length, 0);
+    assert.ok(casRes.skipped.some((s) => s.reason === 'index_changed_during_recheck'));
+    assert.equal(fs.existsSync(path.join(aCas.runTempDir, 'cas.txt')), true, 'pre-rename check must keep payload intact');
+
+    // Also test post-rename CAS failure (record removed right before durable index mutation) -> rolls payload back cleanly!
+    const aCasPost = createAgedCache('r2-cas-post-rename', {'cas2.txt': 'important-cas-data-2'});
+    const casPostRes = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [aCasPost.allocationId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      _testHooks: {
+        afterRenameBeforePersist: () => {
+          mutateDurableStorageIndex(fx.cfg, (idx) => {
+            delete idx.allocations[aCasPost.allocationId];
+          });
+        },
+      },
+    });
+    assert.equal(casPostRes.quarantined.length, 0);
+    assert.equal(casPostRes.errors.length, 1);
+    assert.equal(fs.existsSync(path.join(aCasPost.runTempDir, 'cas2.txt')), true, 'post-rename CAS failure must roll payload back');
+
+    // 6. G176-R2-05 & G176-R2-12: Rollback recovery is protected past TTL AND charges budget / stops batch so cap is never exceeded!
+    const big1 = createAgedCache('r2-cap-1', {'big1.bin': 'A'.repeat(4000)});
+    const big2 = createAgedCache('r2-cap-2', {'big2.bin': 'B'.repeat(4000)});
+    const capRes = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [big1.allocationId, big2.allocationId],
+      maxQuarantineBytes: 6000, // Each ~4.5 KiB fits alone, combined ~9 KiB exceeds cap!
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      _testHooks: {
+        afterRenameBeforePersist: () => {
+          throw new Error('forced_persist_err_cap');
+        },
+        beforeReverseRename: () => {
+          fs.mkdirSync(big1.runTempDir, {recursive: true});
+          fs.writeFileSync(path.join(big1.runTempDir, 'blocker.txt'), 'occupied', 'utf8');
+        },
+      },
+    });
+    assert.equal(capRes.stoppedEarly, true, 'unresolved rollback failure must stop batch immediately');
+    assert.equal(capRes.quarantined.length, 0);
+    assert.ok(capRes.currentQuarantineBytes <= 6000, 'retained rollback payload must charge cap and prevent exceeding budget');
+    assert.equal(fs.existsSync(path.join(big2.runTempDir, 'big2.bin')), true, 'second candidate must NOT be quarantined');
+    assert.equal(readDurableStorageIndex(fx.cfg).allocations[big1.allocationId].state, 'rollback_recovery');
+
+    // Advance 60 days past TTL: rollback_recovery MUST stay protected from automatic & early purge!
+    const wayPastTtl = now + 60 * 86_400_000;
+    const listedRecovery = listQuarantinedItems(fx.cfg, {
+      now: wayPastTtl,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    const recItem = listedRecovery.items.find((it) => it.allocationId === big1.allocationId)!;
+    assert.ok(recItem);
+    assert.equal(recItem.recoveryProtected, true);
+    assert.equal(recItem.expired, false, 'recovery-protected entry must never report expired');
+
+    const pgRecovery = await purgeExpiredQuarantine(fx.cfg, {
+      now: wayPastTtl,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(pgRecovery.purged.length, 0);
+    assert.ok(pgRecovery.skipped.some((s) => s.quarantineId === recItem.quarantineId && s.reason === 'rollback_recovery_protected'));
+    assert.equal(fs.existsSync(path.join(recItem.quarantinedPath, 'big1.bin')), true);
+
+    // Explicit restore after clearing occupied blocker succeeds with SHA-256 verification!
+    fs.rmSync(big1.runTempDir, {recursive: true, force: true});
+    const restoredRec = await restoreQuarantinedItem(fx.cfg, recItem.quarantineId, {
+      now: wayPastTtl,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(restoredRec.ok, true);
+    assert.equal(readDurableStorageIndex(fx.cfg).allocations[big1.allocationId].state, 'closed');
+  } finally {
+    fs.rmSync(fx.root, {recursive: true, force: true});
+  }
+});
+
+test('G176-R2-09 & G176-R2-10 & G176-R2-17: Real owner Stop controls, stale lock contention/timeout, and tracked storage jobs through real web-proxy', async () => {
+  const fx = makeFixture();
+  const store = new Store(fx.cfg.databasePath!);
+  try {
+    const now = Date.now();
+    const tenDaysMs = 10 * 86_400_000;
+    const oldIso = new Date(now - tenDaysMs).toISOString();
+    const ownerStops = new OwnerStopStore(store);
+    const mail = new WorkspaceMail(store);
+
+    const conv = store.create({
+      id: 'conv-stop-r2',
+      project: DEMO_PROJ_ID,
+      entity: 'Advisor',
+      entityId: DEMO_ENTITY_ID,
+      engine: 'codex',
+      profile: 'default',
+      model: 'gpt-5',
+      title: 'Stop test',
+      cwd: fx.demoProjectVault,
+    });
+
+    const aStop = allocateLaneRunTemp(fx.cfg, conv, fx.spec, {
+      runIdOverride: 'r2-stop-run',
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(aStop.ok, true);
+    if (!aStop.ok) throw new Error('alloc failed');
+    fs.writeFileSync(path.join(aStop.allocation.runTempDir, 's.txt'), 'stop-protected', 'utf8');
+    closeLaneRunTemp(fx.cfg, aStop.allocation, 'closed');
+    setAllocationClosedAt(fx.cfg, aStop.allocation.allocationId, oldIso);
+    backdateSubtree(aStop.allocation.runTempDir, tenDaysMs, now);
+
+    // 1. G176-R2-09: Real OwnerStopStore project Stop blocks offline CLI barriers AND live quarantine/restore/purge
+    const stopTransition = ownerStops.transitionProject(DEMO_PROJ_ID, {
+      scope: 'project',
+      targetId: DEMO_PROJ_ID,
+      expectedRevision: 0,
+      operationId: 'op-stop-proj-r2-1',
+      action: 'stop',
+      at: new Date().toISOString(),
+    });
+    assert.equal(stopTransition.status, 'applied');
+
+    const offlineBarriers = readDbBarriersStrict(fx.cfg.databasePath!);
+    assert.equal(offlineBarriers.stoppedProjectIds.has(DEMO_PROJ_ID), true);
+    assert.equal(offlineBarriers.stoppedConversationIds.has(conv.id), true);
+
+    const blockedPlan = await planManagedCacheQuarantine(fx.cfg, {
+      now,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      barriers: {
+        stoppedConversationIds: offlineBarriers.stoppedConversationIds,
+        stoppedProjectIds: offlineBarriers.stoppedProjectIds,
+      },
+    });
+    assert.equal(blockedPlan.eligibleCount, 0);
+    assert.equal(blockedPlan.candidates[0].blockedReason, 'owner_stopped');
+
+    // Resume project, then trigger real OwnerStopStore transition DURING hashing (afterHashingBeforeRecheck)!
+    ownerStops.transitionProject(DEMO_PROJ_ID, {
+      scope: 'project',
+      targetId: DEMO_PROJ_ID,
+      expectedRevision: 1,
+      operationId: 'op-resume-proj-r2-2',
+      action: 'resume',
+      at: new Date().toISOString(),
+    });
+
+    const duringHashRes = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [aStop.allocation.allocationId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      barriers: {
+        refreshBarriers: () => {
+          const b = readDbBarriersStrict(fx.cfg.databasePath!);
+          return {
+            stoppedConversationIds: b.stoppedConversationIds,
+            stoppedProjectIds: b.stoppedProjectIds,
+          };
+        },
+      },
+      _testHooks: {
+        afterHashingBeforeRecheck: () => {
+          ownerStops.transitionProject(DEMO_PROJ_ID, {
+            scope: 'project',
+            targetId: DEMO_PROJ_ID,
+            expectedRevision: 2,
+            operationId: 'op-stop-mid-hash-3',
+            action: 'stop',
+            at: new Date().toISOString(),
+          });
+        },
+      },
+    });
+    assert.equal(duringHashRes.quarantined.length, 0);
+    assert.ok(duringHashRes.skipped.some((s) => s.reason === 'owner_stopped'));
+    assert.equal(fs.existsSync(path.join(aStop.allocation.runTempDir, 's.txt')), true);
+
+    // Clear project stop, quarantine, then apply lane Stop -> blocks BOTH restore and purge!
+    ownerStops.transitionProject(DEMO_PROJ_ID, {
+      scope: 'project',
+      targetId: DEMO_PROJ_ID,
+      expectedRevision: 3,
+      operationId: 'op-resume-proj-r2-4',
+      action: 'resume',
+      at: new Date().toISOString(),
+    });
+    const qAfterResume = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [aStop.allocation.allocationId],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(qAfterResume.quarantined.length, 1);
+    const qidStopped = qAfterResume.quarantined[0].quarantineId;
+
+    ownerStops.transitionLane(conv.id, {
+      scope: 'lane',
+      targetId: conv.id,
+      expectedRevision: 0,
+      operationId: 'op-stop-lane-r2-5',
+      action: 'stop',
+      at: new Date().toISOString(),
+    });
+    const laneStoppedBarriers = readDbBarriersStrict(fx.cfg.databasePath!);
+    await assert.rejects(
+      () =>
+        restoreQuarantinedItem(fx.cfg, qidStopped, {
+          hostNameOverride: HOST_NAME,
+          allowCustomRoots: true,
+          barriers: {
+            stoppedConversationIds: laneStoppedBarriers.stoppedConversationIds,
+            stoppedProjectIds: laneStoppedBarriers.stoppedProjectIds,
+          },
+        }),
+      (err: any) => err?.code === 'STOPPED',
+    );
+    const purgeLaneStopped = await purgeExpiredQuarantine(fx.cfg, {
+      now: now + 20 * 86_400_000,
+      quarantineIds: [qidStopped],
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      barriers: {
+        stoppedConversationIds: laneStoppedBarriers.stoppedConversationIds,
+        stoppedProjectIds: laneStoppedBarriers.stoppedProjectIds,
+      },
+    });
+    assert.equal(purgeLaneStopped.purged.length, 0);
+    assert.ok(purgeLaneStopped.skipped.some((s) => s.reason === 'owner_stopped'));
+
+    // 2. G176-R2-10: Simultaneous stale lock recovery across 4 processes + undeletable stale lock times out cleanly!
+    const lockPath = path.join(fx.runtimeRoot, 'storage-index.json.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({pid: 999999, startedAtUtc: new Date(Date.now() - 60_000).toISOString(), token: 'stale-dead'}), 'utf8');
+    const helper = path.join(fx.root, 'stale-racer.ts');
+    fs.writeFileSync(
+      helper,
+      `import {mutateDurableStorageIndex} from ${JSON.stringify(path.resolve('src/storage-routing.ts'))};
+const cfg = {runtime: ${JSON.stringify(fx.runtimeRoot)}};
+const id = process.argv[2];
+mutateDurableStorageIndex(cfg, (idx) => {
+  idx.projectKeyByProjectId['racer-' + id] = 'Val-' + id;
+});
+`,
+      'utf8',
+    );
+    const execFileAsync = promisify(execFile);
+    await Promise.all(
+      [1, 2, 3, 4].map((n) =>
+        execFileAsync(process.execPath, ['--import', 'tsx', helper, String(n)], {
+          env: {...process.env, TSX_DISABLE_CACHE: '1', NODE_DISABLE_COMPILE_CACHE: '1'},
+          windowsHide: true,
+          timeout: 30_000,
+        }),
+      ),
+    );
+    const afterRace = readDurableStorageIndex(fx.cfg);
+    for (const n of [1, 2, 3, 4]) {
+      assert.equal(afterRace.projectKeyByProjectId[`racer-${n}`], `Val-${n}`);
+    }
+
+    // Undeletable stale lock (directory at lockPath) MUST fail with timeout promptly instead of spinning forever
+    fs.mkdirSync(lockPath, {recursive: true});
+    const t0 = Date.now();
+    assert.throws(
+      () =>
+        mutateDurableStorageIndex(
+          fx.cfg,
+          (idx) => {
+            idx.projectKeyByProjectId['should-not-write'] = 'X';
+          },
+          {timeoutMs: 200},
+        ),
+      (err: any) => err?.code === 'STORAGE_INDEX_BUSY',
+    );
+    assert.ok(Date.now() - t0 < 2000, 'undeletable lock must respect timeoutMs');
+    fs.rmSync(lockPath, {recursive: true, force: true});
+
+    // 3. G176-R2-17: Tracked storage jobs through real web-proxy (with short 250ms header timeout!) + StorageJobManager.drainAll
+    const jobMgr = new StorageJobManager();
+    let releaseJob!: () => void;
+    const jView = jobMgr.start('apply', async ({isCancelled}) => {
+      await new Promise<void>((r) => { releaseJob = r; });
+      return {stoppedEarly: isCancelled()};
+    });
+    assert.equal(jView.status, 'running');
+    const drainPromise = jobMgr.drainAll();
+    assert.equal(jobMgr.get(jView.jobId)?.cancelled, true);
+    releaseJob();
+    await drainPromise;
+    assert.equal(jobMgr.get(jView.jobId)?.status, 'cancelled');
+
+    // End-to-end real proxyApi test (manager behind web-proxy with 250ms header timeout)
+    ownerStops.transitionLane(conv.id, {
+      scope: 'lane',
+      targetId: conv.id,
+      expectedRevision: 1,
+      operationId: 'op-resume-lane-proxy-6',
+      action: 'resume',
+      at: new Date().toISOString(),
+    });
+    const portableCfg = {...fx.cfg, storagePolicyMode: 'portable' as const, storagePathsFile: undefined, storagePolicyFile: undefined, storagePolicySha256: undefined};
+    const mockState = {shuttingDown: false, handoverFrozen: false, activeStorageOps: 0};
+    const routeCtx: any = {
+      cfg: portableCfg,
+      managerEpoch: 'epoch-proxy-test',
+      state: mockState,
+      workspaceMail: mail,
+      store,
+      lanes: {agentEntries: () => [], isRuntimeBusy: () => false},
+      projectCatalog: {value: {projects: []}},
+      body: async (req: http.IncomingMessage) =>
+        new Promise((resolve, reject) => {
+          let raw = '';
+          req.on('data', (c) => { raw += c; });
+          req.on('end', () => {
+            try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); }
+          });
+        }),
+    };
+    const mgrServer = http.createServer(async (req, res) => {
+      try {
+        const u = new URL(req.url || '/', 'http://127.0.0.1');
+        const handled = await handleManagerWorkspaceRoute(req, res, u, u.pathname.split('/').filter(Boolean), routeCtx);
+        if (!handled) {
+          res.writeHead(404, {'content-type': 'application/json'});
+          res.end('{}');
+        }
+      } catch (err: any) {
+        res.writeHead(err?.status || 500, {'content-type': 'application/json'});
+        res.end(JSON.stringify({error: String(err?.message || err), code: err?.code}));
+      }
+    });
+    await new Promise<void>((resolve) => mgrServer.listen(0, '127.0.0.1', () => resolve()));
+    const mgrPort = (mgrServer.address() as {port: number}).port;
+
+    const proxyLimits = proxyTimeouts({webProxyHeaderTimeoutMs: 250, webProxyIdleTimeoutMs: 2000});
+    const proxyServer = http.createServer((req, res) => proxyApi(req, res, mgrPort, proxyLimits));
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', () => resolve()));
+    const proxyPort = (proxyServer.address() as {port: number}).port;
+
+    try {
+      const capResp = await fetch(`http://127.0.0.1:${proxyPort}/api/storage/quarantine/capabilities`);
+      assert.equal(capResp.status, 200);
+      const caps = (await capResp.json()) as any;
+      assert.equal(caps.protocolVersion, 2);
+      assert.equal(caps.managerEpoch, 'epoch-proxy-test');
+
+      // Wrong epoch rejected with 409 MANAGER_EPOCH_MISMATCH
+      const badEpochResp = await fetch(`http://127.0.0.1:${proxyPort}/api/storage/quarantine/jobs`, {
+        method: 'POST',
+        headers: {'content-type': 'application/json', 'x-cohavero-expected-manager-epoch': 'stale-epoch'},
+        body: JSON.stringify({action: 'apply'}),
+      });
+      assert.equal(badEpochResp.status, 409);
+
+      // Start tracked job through real proxy -> immediate 202 well under 250ms header timeout!
+      const startResp = await fetch(`http://127.0.0.1:${proxyPort}/api/storage/quarantine/jobs`, {
+        method: 'POST',
+        headers: {'content-type': 'application/json', 'x-cohavero-expected-manager-epoch': 'epoch-proxy-test'},
+        body: JSON.stringify({action: 'apply'}),
+      });
+      assert.equal(startResp.status, 202);
+      const startedJob = (await startResp.json()) as any;
+      assert.ok(startedJob.jobId);
+
+      // Poll until terminal through real proxy
+      let finalJob = startedJob;
+      for (let i = 0; i < 40 && finalJob.status === 'running'; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        const pollResp = await fetch(`http://127.0.0.1:${proxyPort}/api/storage/quarantine/jobs/${encodeURIComponent(startedJob.jobId)}`);
+        assert.equal(pollResp.status, 200);
+        finalJob = await pollResp.json();
+      }
+      assert.equal(finalJob.status, 'completed');
+      assert.equal(mockState.activeStorageOps, 0);
+    } finally {
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+      await new Promise<void>((resolve) => mgrServer.close(() => resolve()));
+    }
+  } finally {
+    store.close();
+    fs.rmSync(fx.root, {recursive: true, force: true});
+  }
+});
+
+test('G176-R2-13, 14, 15, 16, 18, 19: Usage/plan parity (nested edit, depth > 16, barriersUnavailable), strict deadline, reverse-order disk cache fence, Gemini/Codex status, Vault folder priority, strict Inbox', async () => {
+  const fx = makeFixture();
+  try {
+    const now = Date.now();
+    const tenDaysMs = 10 * 86_400_000;
+    const oldIso = new Date(now - tenDaysMs).toISOString();
+
+    // 1. G176-R2-13: Deep tree (>16 levels) + nested edit parity between usage and planner + barriersUnavailable
+    const aDeep = allocateLaneRunTemp(fx.cfg, fx.conv, fx.spec, {
+      runIdOverride: 'r2-deep-tree',
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(aDeep.ok, true);
+    if (!aDeep.ok) throw new Error('alloc failed');
+    let deepDir = aDeep.allocation.runTempDir;
+    for (let i = 0; i < 19; i++) {
+      deepDir = path.join(deepDir, `d${i}`);
+    }
+    fs.mkdirSync(deepDir, {recursive: true});
+    const deepLeaf = path.join(deepDir, 'leaf.txt');
+    fs.writeFileSync(deepLeaf, 'deep-content', 'utf8');
+    closeLaneRunTemp(fx.cfg, aDeep.allocation, 'closed');
+    setAllocationClosedAt(fx.cfg, aDeep.allocation.allocationId, oldIso);
+    backdateSubtree(aDeep.allocation.runTempDir, tenDaysMs, now);
+
+    const snapDeep = await collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: false,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    const planDeep = await planManagedCacheQuarantine(fx.cfg, {
+      now,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    const deepUsageItem = snapDeep.projects.flatMap((p) => p.managedCache.items).find((x) => x.allocationId === aDeep.allocation.allocationId)!;
+    const deepPlanItem = planDeep.candidates.find((x) => x.allocationId === aDeep.allocation.allocationId)!;
+    assert.equal(deepUsageItem.eligibleForQuarantine, true, '20-level deep tree must be eligible in usage');
+    assert.equal(deepPlanItem.eligible, true, '20-level deep tree must be eligible in plan');
+
+    // Now edit nested leaf WITHOUT changing root dir mtime -> BOTH usage and plan detect recent_file_activity!
+    const savedRootStat = fs.statSync(aDeep.allocation.runTempDir);
+    fs.writeFileSync(deepLeaf, 'edited-just-now', 'utf8');
+    fs.utimesSync(deepLeaf, new Date(now - 1000), new Date(now - 1000));
+    fs.utimesSync(aDeep.allocation.runTempDir, savedRootStat.atime, savedRootStat.mtime);
+    const snapEdited = await collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: false,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    const planEdited = await planManagedCacheQuarantine(fx.cfg, {
+      now,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    const editedUsageItem = snapEdited.projects.flatMap((p) => p.managedCache.items).find((x) => x.allocationId === aDeep.allocation.allocationId)!;
+    const editedPlanItem = planEdited.candidates.find((x) => x.allocationId === aDeep.allocation.allocationId)!;
+    assert.equal(editedUsageItem.eligibleForQuarantine, false);
+    assert.equal(editedUsageItem.quarantineBlockedReason, 'recent_file_activity');
+    assert.equal(editedPlanItem.eligible, false);
+    assert.equal(editedPlanItem.blockedReason, 'recent_file_activity');
+
+    // barriersUnavailable blocks eligibility in usage just like planner
+    const snapUnavail = await collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: false,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      barriers: {barriersUnavailable: true},
+    });
+    const unavailItem = snapUnavail.projects.flatMap((p) => p.managedCache.items).find((x) => x.allocationId === aDeep.allocation.allocationId)!;
+    assert.equal(unavailItem.eligibleForQuarantine, false);
+    assert.equal(unavailItem.quarantineBlockedReason, 'barriers_unavailable');
+
+    // 2. G176-R2-14: Shared absolute deadline caps slow probes and marks snapshot truncated
+    const tDeadline = Date.now();
+    const snapTimed = await collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: true,
+      timeoutMs: 100,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      _testHooks: {
+        resolveDownloadsDir: async () => {
+          await new Promise((r) => setTimeout(r, 2000));
+          return fx.downloadsDir;
+        },
+      },
+    });
+    const elapsedDeadline = Date.now() - tDeadline;
+    assert.ok(elapsedDeadline < 800, `usage scan exceeded tight deadline (${elapsedDeadline}ms)`);
+    assert.equal(snapTimed.truncated, true);
+
+    // 3. G176-R2-15: Overlapping ordinary + deep scans finishing in reverse order keep deep scan's size cache!
+    const unmarkedDir = path.join(fx.workRoot, 'DemoApp', 'unmarked-overlap');
+    fs.mkdirSync(unmarkedDir, {recursive: true});
+    const nestedOverlap = path.join(unmarkedDir, 'sub', 'payload.bin');
+    fs.mkdirSync(path.dirname(nestedOverlap), {recursive: true});
+    fs.writeFileSync(nestedOverlap, '0123456789', 'utf8'); // 10 bytes
+    const dirStat0 = fs.statSync(unmarkedDir);
+
+    let pauseResolve!: () => void;
+    let reachedPauseResolve!: () => void;
+    const reachedPause = new Promise<void>((r) => { reachedPauseResolve = r; });
+    const pauseGate = new Promise<void>((r) => { pauseResolve = r; });
+
+    const ordinaryA = collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: false,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      _testHooks: {
+        afterMeasureBeforePersist: async () => {
+          reachedPauseResolve();
+          await pauseGate;
+        },
+      },
+    });
+    await reachedPause;
+
+    // Modify nested file (keeping unmarkedDir root mtime identical) and run deep scan B to completion
+    fs.writeFileSync(nestedOverlap, 'X'.repeat(4096), 'utf8');
+    fs.utimesSync(unmarkedDir, dirStat0.atime, dirStat0.mtime);
+    const deepB = await collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: false,
+      forceDeepRescan: true,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.ok(deepB.projects.find((p) => p.projectKey === 'DemoApp')!.unmarkedWorkBytes >= 4096);
+
+    // Release ordinaryA so it finishes AFTER deepB -> its stale 10-byte measurement MUST NOT overwrite size cache!
+    pauseResolve();
+    await ordinaryA;
+
+    const ordinaryC = await collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: false,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.ok(
+      ordinaryC.projects.find((p) => p.projectKey === 'DemoApp')!.unmarkedWorkBytes >= 4096,
+      'next ordinary scan must retain deep scan measurement instead of stale overwritten cache',
+    );
+
+    // 4. G176-R2-16: Gemini statusless update + fail records 0; Codex missing status records 0
+    clearPendingToolWrites(fx.conv.id);
+    const oobGeminiStatusless = path.join(fx.downloadsDir, 'gemini-statusless-fail.txt');
+    const oobCodexNoStatus = path.join(fx.downloadsDir, 'codex-missing-status.txt');
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'gemini'},
+      'gemini/tool',
+      {status: 'in_progress', payload: {sessionUpdate: 'tool_call', toolCallId: 'g-sl', name: 'write_file', args: {Path: oobGeminiStatusless}}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    // Synthesized wrapper status='completed' with NO raw payload.status (matching src/gemini.ts:477!)
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'gemini'},
+      'gemini/tool',
+      {status: 'completed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-sl'}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    assert.equal(readOutOfBoundsWrites(fx.cfg).length, 0, 'statusless Gemini update must NOT record prematurely');
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'gemini'},
+      'gemini/tool',
+      {status: 'failed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-sl', status: 'failed'}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    assert.equal(readOutOfBoundsWrites(fx.cfg).length, 0, 'failed Gemini tool must stay unrecorded');
+
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'codex'},
+      'item/completed',
+      {item: {type: 'fileChange', changes: [{path: oobCodexNoStatus}]}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    assert.equal(readOutOfBoundsWrites(fx.cfg).length, 0, 'Codex fileChange without explicit status=completed must NOT record');
+
+    // 5. G176-R2-19: Cross-project Inbox.md exemption allows ONLY canonical project-root Inbox.md
+    const canonicalStrictInbox = path.join(fx.projectsRoot, 'OtherProject', 'Inbox.md');
+    const nestedStrictInbox = path.join(fx.projectsRoot, 'OtherProject', 'sub', 'Inbox.md');
+    const vaultRootInbox = path.join(fx.vault, 'Inbox.md');
+    const unrelatedVaultInbox = path.join(fx.vault, 'Notes', 'Inbox.md');
+    for (const p of [canonicalStrictInbox, nestedStrictInbox, vaultRootInbox, unrelatedVaultInbox]) {
+      observeToolFileWrites(
+        fx.cfg,
+        {...fx.conv, engine: 'codex'},
+        'item/completed',
+        {item: {type: 'fileChange', status: 'completed', changes: [{path: p}]}},
+        {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+      );
+    }
+    const strictOobPaths = readOutOfBoundsWrites(fx.cfg).map((r) => path.resolve(r.path));
+    assert.equal(strictOobPaths.includes(path.resolve(canonicalStrictInbox)), false, 'canonical strict Projects/<Proj>/Inbox.md must be allowed');
+    assert.equal(strictOobPaths.includes(path.resolve(nestedStrictInbox)), true, 'nested Projects/<Proj>/sub/Inbox.md must be flagged OOB');
+    assert.equal(strictOobPaths.includes(path.resolve(vaultRootInbox)), true, 'root Vault/Inbox.md must be flagged OOB');
+    assert.equal(strictOobPaths.includes(path.resolve(unrelatedVaultInbox)), true, 'unrelated Vault/Notes/Inbox.md must be flagged OOB');
+
+    // 6. G176-R2-18: Vault attribution prioritizes catalog folder mapping over coincidental storage key collision!
+    const projAId = 'aaaaaaaa-0000-4000-8000-000000000001';
+    const projBId = 'bbbbbbbb-0000-4000-8000-000000000002';
+    mutateDurableStorageIndex(fx.cfg, (idx) => {
+      idx.projectKeyByProjectId[projAId] = 'AlphaKey';
+      idx.projectKeyByProjectId[projBId] = 'BetaKey';
+    });
+    const folderAlphaKey = path.join(fx.projectsRoot, 'AlphaKey');
+    const folderAlphaRenamed = path.join(fx.projectsRoot, 'AlphaRenamed');
+    fs.mkdirSync(folderAlphaKey, {recursive: true});
+    fs.mkdirSync(folderAlphaRenamed, {recursive: true});
+    fs.writeFileSync(path.join(folderAlphaKey, 'big-beta.md'), 'B'.repeat(4096), 'utf8');
+    fs.writeFileSync(path.join(folderAlphaRenamed, 'small-alpha.md'), 'A'.repeat(128), 'utf8');
+
+    const snapCollision = await collectStorageUsageSnapshot(fx.cfg, {
+      now,
+      includeVaultScan: true,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      catalogProjects: [
+        {id: projAId, name: 'Alpha Renamed', dir: 'AlphaRenamed'},
+        {id: projBId, name: 'Beta Using AlphaKey Folder', dir: 'AlphaKey'},
+      ],
+    });
+    const projAUsage = snapCollision.projects.find((p) => p.projectKey === 'AlphaKey')!;
+    const projBUsage = snapCollision.projects.find((p) => p.projectKey === 'BetaKey')!;
+    assert.equal(projBUsage.vaultBytes, 4096, 'Vault folder AlphaKey must attribute to BetaKey via catalog folder mapping');
+    assert.equal(projAUsage.vaultBytes, 128, 'Vault folder AlphaRenamed must attribute to AlphaKey via catalog folder mapping');
   } finally {
     fs.rmSync(fx.root, {recursive: true, force: true});
   }
