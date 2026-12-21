@@ -40,6 +40,7 @@ export interface ManagerRuntimeState {
   identityPublishing: boolean;
   backupRunning: boolean;
   handoverFrozen: boolean;
+  activeStorageOps?: number;
   summaryListVersion: number;
   summaryListCache: {version: number; at: number; value: any[]} | null;
   notificationSeq: number;

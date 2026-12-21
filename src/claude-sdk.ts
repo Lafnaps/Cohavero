@@ -347,6 +347,7 @@ export class ClaudeAgent implements Agent {
                   type: "toolResult",
                   id: block.tool_use_id,
                   content: block.content,
+                  isError: block.is_error === true,
                 },
               });
           }

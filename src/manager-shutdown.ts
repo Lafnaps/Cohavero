@@ -105,6 +105,7 @@ export function createShutdownController(
     while (
       ctx.workspaceMail.busy ||
       ctx.state.identityPublishing ||
+      (ctx.state.activeStorageOps || 0) > 0 ||
       ctx.lanes.hasAnyTransition() ||
       ctx.insights.indexing
     ) {

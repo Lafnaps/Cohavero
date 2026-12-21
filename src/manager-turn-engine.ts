@@ -12,7 +12,7 @@ import {
   renderDynamicTurnStorageNote,
   resolveSharedWorkTaskKey,
 } from "./storage-routing.ts";
-import { observeToolFileWrites } from "./storage-usage.ts";
+import { clearPendingToolWrites, observeToolFileWrites } from "./storage-usage.ts";
 import { evaluateWindows } from "./capacity.ts";
 import { quotaCache } from "./quota.ts";
 import { classifyFailure } from "./native-history.ts";
@@ -166,6 +166,7 @@ export function createTurnEngine(ctx: ManagerContext) {
   const turnExternalTools = new Map<string, ActiveTurnToolState>();
   const clearTurnTracking = (chatId: string) => {
     turnExternalTools.delete(chatId);
+    clearPendingToolWrites(chatId);
   };
   lanes.onAgentDeleted((chatId) => clearTurnTracking(chatId));
   const isExternalToolItemType = (type: unknown): boolean =>
@@ -865,22 +866,23 @@ export function createTurnEngine(ctx: ManagerContext) {
         p.payload?.sessionUpdate === "tool_call_update"
       ) {
         markTurnExternalTool(id, p?.turnId, rootEvent);
+        try {
+          const active = store.activeInput(id, p.turnId || "");
+          const spec = current.entity ? findEntitySpec(entities(cfg), current) : undefined;
+          const runAlloc = (lanes.getAgent(id) as any)?.laneRunAllocation;
+          const activeRunPaths = [runAlloc?.runTempDir, runAlloc?.runScratchDir].filter(Boolean) as string[];
+          observeToolFileWrites(cfg, current, method, p, {
+            spec,
+            taskId: active?.taskId ?? current.activeTaskId ?? null,
+            workId: active?.workId ?? null,
+            activeRunPaths,
+          });
+        } catch {}
       }
       if (
         p.payload?.sessionUpdate === "tool_call_update" &&
         ["completed", "failed", "error"].includes(p.status)
       ) {
-        if (p.status === "completed") {
-          try {
-            const active = store.activeInput(id, p.turnId || "");
-            const spec = current.entity ? findEntitySpec(entities(cfg), current) : undefined;
-            observeToolFileWrites(cfg, current, method, p, {
-              spec,
-              taskId: active?.taskId ?? current.activeTaskId ?? null,
-              workId: active?.workId ?? null,
-            });
-          } catch {}
-        }
         event(id, "tool", p.title || p.payload?.name || "Gemini tool", p.payload);
       }
       return;
@@ -949,14 +951,17 @@ export function createTurnEngine(ctx: ManagerContext) {
       if (isExternalToolItemType(i.type)) {
         markTurnExternalTool(id, p?.turnId, rootEvent);
       }
-      if (i.type === "fileChange" || i.type === "toolCall") {
+      if (i.type === "fileChange" || i.type === "toolCall" || i.type === "toolResult") {
         try {
           const active = store.activeInput(id, p.turnId || "");
           const spec = current.entity ? findEntitySpec(entities(cfg), current) : undefined;
+          const runAlloc = (lanes.getAgent(id) as any)?.laneRunAllocation;
+          const activeRunPaths = [runAlloc?.runTempDir, runAlloc?.runScratchDir].filter(Boolean) as string[];
           observeToolFileWrites(cfg, current, method, p, {
             spec,
             taskId: active?.taskId ?? current.activeTaskId ?? null,
             workId: active?.workId ?? null,
+            activeRunPaths,
           });
         } catch {}
       }

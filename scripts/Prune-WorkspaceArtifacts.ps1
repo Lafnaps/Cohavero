@@ -14,6 +14,7 @@ param(
   [string]$Repo = $(Split-Path $PSScriptRoot -Parent),
   [int]$KeepReleases = 4,
   [int]$KeepWorkDays = 7,
+  [int]$ManagedCacheMinAgeDays = 0,
   [switch]$SkipDetailedScan,
   [switch]$SkipTasks,
   [switch]$SkipBackupRetention,
@@ -937,9 +938,12 @@ if ($ApplyManagedCleanup) {
     try {
       $qAction = if ($Apply) { 'all' } else { 'plan' }
       $qArgs = if (Test-Path -LiteralPath $qScriptMjs) {
-        @($qScriptMjs, '--config', $Config, '--action', $qAction, '--min-age-days', [string]$effectiveDays, '--json')
+        @($qScriptMjs, '--config', $Config, '--action', $qAction, '--json')
       } else {
-        @('--import', 'tsx', $qScriptTs, '--config', $Config, '--action', $qAction, '--min-age-days', [string]$effectiveDays, '--json')
+        @('--import', 'tsx', $qScriptTs, '--config', $Config, '--action', $qAction, '--json')
+      }
+      if ($ManagedCacheMinAgeDays -gt 0) {
+        $qArgs += @('--min-age-days', [string]$ManagedCacheMinAgeDays)
       }
       if ($env:AW_TEST_ALLOW_CUSTOM_STORAGE_ROOTS -eq '1') {
         $qArgs += '--allow-custom-roots'

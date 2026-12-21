@@ -65,6 +65,7 @@ import { handleManagerInternalRoute } from "./manager-internal-routes.ts";
 import { collectHygieneDriftReportAsync, summarizeEntityStorageProfiles } from "./hygiene-audit.ts";
 import {
   collectStorageUsageSnapshot,
+  invalidateSizeCachePaths,
   invalidateStorageUsageCache,
   readCachedStorageUsageSnapshot,
 } from "./storage-usage.ts";
@@ -148,21 +149,33 @@ export async function handleManagerWorkspaceRoute(
     return true;
   }
 
-  const buildQuarantineBarriers = (): QuarantineBarriers => {
+  const buildQuarantineBarriers = (failClosed = false): QuarantineBarriers => {
     const activeRunIds = new Set<string>();
     const activePaths = new Set<string>();
+    const normBarrierPath = (p: string) => {
+      const full = path.resolve(p).replace(/[\\/]+$/, "");
+      return process.platform === "win32" ? full.toLowerCase() : full;
+    };
     for (const [, agent] of lanes.agentEntries()) {
       const alloc = (agent as any)?.laneRunAllocation;
       if (alloc?.runId) activeRunIds.add(String(alloc.runId));
-      if (alloc?.runTempDir) activePaths.add(String(alloc.runTempDir));
-      if (alloc?.laneScratchDir) activePaths.add(String(alloc.laneScratchDir));
+      if (alloc?.runTempDir) activePaths.add(normBarrierPath(String(alloc.runTempDir)));
+      if (alloc?.runScratchDir) activePaths.add(normBarrierPath(String(alloc.runScratchDir)));
     }
     const activeWorkIds = new Set<string>();
     try {
       for (const w of workspaceMail.activeWorks()) {
         if (w?.id) activeWorkIds.add(w.id);
       }
-    } catch {}
+    } catch (err) {
+      if (failClosed) {
+        throw Object.assign(Error("Cannot verify active works; storage mutation refused fail-closed"), {
+          status: 503,
+          code: "BARRIERS_UNAVAILABLE",
+          cause: err,
+        });
+      }
+    }
     const activeConversationIds = new Set<string>();
     try {
       for (const c of store.conversations()) {
@@ -170,14 +183,32 @@ export async function handleManagerWorkspaceRoute(
           activeConversationIds.add(c.id);
         }
       }
-    } catch {}
+    } catch (err) {
+      if (failClosed) {
+        throw Object.assign(Error("Cannot verify active conversations; storage mutation refused fail-closed"), {
+          status: 503,
+          code: "BARRIERS_UNAVAILABLE",
+          cause: err,
+        });
+      }
+    }
     return {
       activeRunIds,
       activePaths,
       activeWorkIds,
       activeConversationIds,
       shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
+      refreshBarriers: () => buildQuarantineBarriers(true),
     };
+  };
+
+  const withTrackedStorageOp = async <T>(fn: () => Promise<T>): Promise<T> => {
+    state.activeStorageOps = (state.activeStorageOps || 0) + 1;
+    try {
+      return await fn();
+    } finally {
+      state.activeStorageOps = Math.max(0, (state.activeStorageOps || 1) - 1);
+    }
   };
 
   const parseQuarantineFilterBody = (data: any) => {
@@ -264,7 +295,7 @@ export async function handleManagerWorkspaceRoute(
     const filter = parseQuarantineFilterBody(data);
     const plan = await planManagedCacheQuarantine(cfg, {
       ...filter,
-      barriers: buildQuarantineBarriers(),
+      barriers: buildQuarantineBarriers(true),
     });
     json(res, 200, plan);
     return true;
@@ -283,10 +314,16 @@ export async function handleManagerWorkspaceRoute(
     }
     const data = await body(req);
     const filter = parseQuarantineFilterBody(data);
-    const result = await executeManagedCacheQuarantine(cfg, {
-      ...filter,
-      barriers: buildQuarantineBarriers(),
-    });
+    const result = await withTrackedStorageOp(() =>
+      executeManagedCacheQuarantine(cfg, {
+        ...filter,
+        barriers: buildQuarantineBarriers(true),
+      }),
+    );
+    invalidateSizeCachePaths(
+      cfg,
+      result.quarantined.map((q) => q.originalPath),
+    );
     invalidateStorageUsageCache(state);
     json(res, 200, result);
     return true;
@@ -297,11 +334,22 @@ export async function handleManagerWorkspaceRoute(
     if (state.shuttingDown) {
       throw Object.assign(Error("Manager is shutting down"), { status: 503, code: "SHUTTING_DOWN" });
     }
+    if (state.handoverFrozen || workspaceMail.stopped) {
+      throw Object.assign(Error("Quarantine restore blocked while global Stop or handover freeze is active"), {
+        status: 409,
+        code: "STOPPED",
+      });
+    }
     const data = await body(req);
     if (!data || typeof data.quarantineId !== "string" || !data.quarantineId.trim()) {
       throw Object.assign(Error("quarantineId is required"), { status: 400, code: "INVALID_QUARANTINE_ID" });
     }
-    const result = await restoreQuarantinedItem(cfg, data.quarantineId.trim());
+    const result = await withTrackedStorageOp(() =>
+      restoreQuarantinedItem(cfg, data.quarantineId.trim(), {
+        shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
+      }),
+    );
+    invalidateSizeCachePaths(cfg, [result.restoredPath]);
     invalidateStorageUsageCache(state);
     json(res, 200, result);
     return true;
@@ -319,22 +367,42 @@ export async function handleManagerWorkspaceRoute(
       });
     }
     const data = await body(req);
+    let projectKey: string | undefined;
+    if (data && data.projectKey !== undefined) {
+      if (typeof data.projectKey !== "string" || !data.projectKey.trim()) {
+        throw Object.assign(Error("projectKey must be a non-empty string"), { status: 400, code: "INVALID_PARAM" });
+      }
+      projectKey = data.projectKey.trim();
+    }
     let quarantineIds: string[] | undefined;
     if (data && data.quarantineIds !== undefined) {
       if (
         !Array.isArray(data.quarantineIds) ||
+        data.quarantineIds.length === 0 ||
         data.quarantineIds.some((v: unknown) => typeof v !== "string" || !v.trim())
       ) {
-        throw Object.assign(Error("quarantineIds must be an array of strings"), { status: 400, code: "INVALID_PARAM" });
+        throw Object.assign(Error("quarantineIds must be a non-empty array of strings"), {
+          status: 400,
+          code: "INVALID_PARAM",
+        });
       }
       quarantineIds = data.quarantineIds.map((v: string) => v.trim());
     }
-    const expiredOnly = data?.confirmEarlyPurge === true ? false : true;
-    const result = await purgeExpiredQuarantine(cfg, {
-      quarantineIds,
-      expiredOnly,
-      shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
-    });
+    const confirmEarly = data?.confirmEarlyPurge === true;
+    if (confirmEarly && (!quarantineIds || quarantineIds.length === 0)) {
+      throw Object.assign(Error("Early purge requires an explicit non-empty quarantineIds selection"), {
+        status: 400,
+        code: "EARLY_PURGE_SELECTION_REQUIRED",
+      });
+    }
+    const result = await withTrackedStorageOp(() =>
+      purgeExpiredQuarantine(cfg, {
+        projectKey,
+        quarantineIds,
+        expiredOnly: !confirmEarly,
+        shouldStop: () => state.shuttingDown || state.handoverFrozen || workspaceMail.stopped,
+      }),
+    );
     invalidateStorageUsageCache(state);
     json(res, 200, result);
     return true;

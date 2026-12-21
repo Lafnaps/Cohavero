@@ -4,29 +4,37 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {execFileSync} from 'node:child_process';
+import {execFile, execFileSync} from 'node:child_process';
+import {promisify} from 'node:util';
+import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import type {Config} from '../src/config.ts';
 import {Store} from '../src/store.ts';
 import {WorkspaceMail} from '../src/workspace-mail.ts';
+import {acquireManagerStorageLocks} from '../src/store-lock.ts';
 import {
   allocateLaneRunTemp,
   allocateTaskWorkDir,
   closeLaneRunTemp,
+  compactProjectCacheSegment,
   finalizeTaskWorkDir,
+  loadValidatedStoragePaths,
   mutateDurableStorageIndex,
   readDurableStorageIndex,
 } from '../src/storage-routing.ts';
 import {
   executeManagedCacheQuarantine,
+  isStrictManagedCacheLeaf,
   listQuarantinedItems,
   planManagedCacheQuarantine,
   purgeExpiredQuarantine,
+  resolveEffectiveQuarantinePolicy,
   restoreQuarantinedItem,
 } from '../src/storage-quarantine.ts';
 import {
+  clearPendingToolWrites,
   collectStorageUsageSnapshot,
   invalidateStorageUsageCache,
   observeToolFileWrites,
@@ -636,35 +644,109 @@ test('3-Layer storage usage map: per-project passport, out-of-bounds tool writes
     fs.mkdirSync(orphanCache, {recursive: true});
     fs.writeFileSync(path.join(orphanCache, 'tmp.dat'), 'orphan-cache-data', 'utf8');
 
-    // Layer 2A: Confirmed tool writes across Codex, Claude, Gemini
+    // Layer 2A: Confirmed tool writes across Codex, Claude, Gemini (G176-R1-15 & G176-R1-16)
     const oobCodex = path.join(fx.downloadsDir, 'codex-stray.txt');
+    const oobCodexFailed = path.join(fx.downloadsDir, 'codex-failed.txt');
     const oobClaude = path.join(fx.downloadsDir, 'claude-stray.txt');
+    const oobClaudeErr = path.join(fx.downloadsDir, 'claude-err.txt');
     const oobGemini = path.join(fx.downloadsDir, 'gemini-stray.txt');
+    const oobGeminiFail = path.join(fx.downloadsDir, 'gemini-fail.txt');
     const allowedInCwd = path.join(fx.conv.cwd, 'legit-code.ts');
+    const allowedVaultNote = path.join(fx.demoProjectVault, 'legit-vault-note.md');
+    const allowedCompactCache = path.join(fx.cacheRoot, compactProjectCacheSegment('DemoApp'), '_runs', 'l-12345678', 'run1', 'ok.tmp');
     const allowedInbox = path.join(fx.vault, 'Projects', 'OtherProj', 'Inbox.md');
     fs.writeFileSync(oobCodex, 'codex-oob', 'utf8');
     fs.writeFileSync(oobClaude, 'claude-oob', 'utf8');
     fs.writeFileSync(oobGemini, 'gemini-oob', 'utf8');
 
+    clearPendingToolWrites(fx.conv.id);
+
+    // Codex: failed/declined ignored; completed recorded; allowed cwd/Vault/compactCache/Inbox ignored
     observeToolFileWrites(
       fx.cfg,
       {...fx.conv, engine: 'codex'},
       'item/completed',
-      {item: {type: 'fileChange', changes: [{path: oobCodex}, {path: allowedInCwd}, {path: allowedInbox}]}},
+      {item: {type: 'fileChange', status: 'failed', changes: [{path: oobCodexFailed}]}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'codex'},
+      'item/completed',
+      {
+        item: {
+          type: 'fileChange',
+          status: 'completed',
+          changes: [
+            {path: oobCodex},
+            {path: allowedInCwd},
+            {path: allowedVaultNote},
+            {path: allowedCompactCache},
+            {path: allowedInbox},
+          ],
+        },
+      },
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+
+    // Claude: toolCall alone does NOT record; toolResult(isError=true) discards; toolResult(isError=false) records
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'claude'},
+      'item/completed',
+      {item: {type: 'toolCall', id: 'tu-err', name: 'Write', input: {file_path: oobClaudeErr}}},
       {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
     );
     observeToolFileWrites(
       fx.cfg,
       {...fx.conv, engine: 'claude'},
       'item/completed',
-      {item: {type: 'toolCall', name: 'Write', input: {file_path: oobClaude}}},
+      {item: {type: 'toolResult', id: 'tu-err', isError: true}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'claude'},
+      'item/completed',
+      {item: {type: 'toolCall', id: 'tu-ok', name: 'Write', input: {file_path: oobClaude}}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    assert.equal(readOutOfBoundsWrites(fx.cfg).length, 1, 'Claude toolCall before toolResult must not record');
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'claude'},
+      'item/completed',
+      {item: {type: 'toolResult', id: 'tu-ok', isError: false}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+
+    // Gemini: tool_call stashes args, completion update WITHOUT args still records; failed update discards
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'gemini'},
+      'gemini/tool',
+      {status: 'in_progress', payload: {sessionUpdate: 'tool_call', toolCallId: 'g-ok', name: 'write_file', args: {Path: oobGemini}}},
       {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
     );
     observeToolFileWrites(
       fx.cfg,
       {...fx.conv, engine: 'gemini'},
       'gemini/tool',
-      {payload: {sessionUpdate: 'tool_call_update', name: 'write_file', args: {Path: oobGemini}}},
+      {status: 'completed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-ok'}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'gemini'},
+      'gemini/tool',
+      {status: 'in_progress', payload: {sessionUpdate: 'tool_call', toolCallId: 'g-fail', name: 'write_file', args: {Path: oobGeminiFail}}},
+      {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
+    );
+    observeToolFileWrites(
+      fx.cfg,
+      {...fx.conv, engine: 'gemini'},
+      'gemini/tool',
+      {status: 'failed', payload: {sessionUpdate: 'tool_call_update', toolCallId: 'g-fail'}},
       {spec: fx.spec, hostNameOverride: HOST_NAME, allowCustomRoots: true},
     );
 
@@ -711,6 +793,8 @@ test('3-Layer storage usage map: per-project passport, out-of-bounds tool writes
     assert.equal(demo.unmarkedWork.items.length, 1);
     assert.equal(demo.unmarkedWork.items[0].name, 'rogue-unmarked-folder');
     assert.ok(demo.archivesBytes >= 1024);
+    assert.ok(demo.vaultBytes >= 2048, 'per-project vaultBytes must measure real Vault bytes (G176-R1-17)');
+    assert.ok(demo.totalBytes >= demo.vaultBytes + demo.managedCacheBytes, 'totalBytes must include vaultBytes');
     assert.ok(demo.vault.warningsCount >= 1);
     assert.equal(demo.outOfBoundsWrites.length, 3);
     assert.equal(demo.outOfBoundsWrites[0].attribution, 'confirmed_tool_call');
@@ -750,7 +834,16 @@ test('3-Layer storage usage map: per-project passport, out-of-bounds tool writes
     assert.equal(third.hit, false);
     assert.equal(reloaded, true);
 
-    // SSR test of StorageUsagePanel across all 4 locales and all 3 tabs
+    // SSR test of StorageUsagePanel across all 4 locales and all 3 tabs (including open & uncertain_reconcile states, G176-R1-20)
+    const snapWithStates = structuredClone(snap);
+    const demoClone = snapWithStates.projects.find((p) => p.projectKey === 'DemoApp')!;
+    demoClone.managedCache.items.push({
+      ...demoClone.managedCache.items[0],
+      allocationId: 'alloc-uncertain-ssr',
+      state: 'uncertain_reconcile',
+      eligibleForQuarantine: false,
+      quarantineBlockedReason: 'state_uncertain_reconcile',
+    });
     for (const locale of SUPPORTED_LOCALES) {
       const catalog = ALL_CORE[locale];
       for (const tab of ['projects', 'outside', 'quarantine'] as const) {
@@ -759,17 +852,21 @@ test('3-Layer storage usage map: per-project passport, out-of-bounds tool writes
             I18nProvider,
             {initial: {choice: locale, locale, catalog, pseudo: false, loadWarning: null}},
             React.createElement(StorageUsagePanel, {
-              api: async () => snap,
+              api: async () => snapWithStates,
               post: async () => ({}),
               onClose: () => {},
               onOpenChat: () => {},
-              initialSnapshot: snap,
+              initialSnapshot: snapWithStates,
               initialTab: tab,
             }),
           ),
         );
         const escapedTitle = String(catalog['storageUsage.title']).replaceAll('&', '&amp;');
         assert.ok(html.includes(escapedTitle), `${locale}/${tab} missing localized title`);
+        if (tab === 'projects') {
+          assert.ok(html.includes(String(catalog['storageUsage.stateOpen'])), `${locale} missing open state label`);
+          assert.ok(html.includes(String(catalog['storageUsage.stateUncertain'])), `${locale} missing uncertain state label`);
+        }
         assert.doesNotMatch(html, /\{[a-zA-Z0-9_]+\}/, `${locale}/${tab} contains unresolved placeholder`);
         if (locale === 'ar') {
           assert.doesNotMatch(html, /[\u0660-\u0669]/, `ar/${tab} must use Western digits 0-9`);
@@ -1080,3 +1177,543 @@ test(
     }
   },
 );
+
+test('G176-R1-01 & G176-R1-09 & G176-R1-10: Rollback never deletes unrecovered payload, full content SHA-256 catches unsampled 1-byte flip, and localized project names round-trip', async () => {
+  const fx = makeFixture();
+  try {
+    const now = Date.now();
+    const tenDaysMs = 10 * 86_400_000;
+    const oldIso = new Date(now - tenDaysMs).toISOString();
+
+    // 1. G176-R1-01: Rollback fault injection with occupied original path preserves payload and allows restore
+    const allocRb = allocateLaneRunTemp(fx.cfg, fx.conv, fx.spec, {
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(allocRb.ok, true);
+    if (!allocRb.ok) throw new Error('expected ok');
+    const preciousFile = path.join(allocRb.allocation.runTempDir, 'precious.dat');
+    fs.writeFileSync(preciousFile, 'must-never-be-lost-on-rollback', 'utf8');
+    const preciousSha = sha256File(preciousFile);
+    closeLaneRunTemp(fx.cfg, allocRb.allocation, 'closed');
+    setAllocationClosedAt(fx.cfg, allocRb.allocation.allocationId, oldIso);
+    backdateSubtree(allocRb.allocation.runTempDir, tenDaysMs, now);
+
+    const failedRes = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      allocationIds: [allocRb.allocation.allocationId],
+      _testHooks: {
+        afterRenameBeforePersist: () => {
+          throw new Error('simulated_disk_full_after_rename');
+        },
+        beforeReverseRename: () => {
+          // Occupy original path so reverse rename fails!
+          fs.mkdirSync(allocRb.allocation.runTempDir, {recursive: true});
+          fs.writeFileSync(path.join(allocRb.allocation.runTempDir, 'occupier.txt'), 'blocking', 'utf8');
+        },
+      },
+    });
+    assert.equal(failedRes.errors.length, 1);
+    assert.match(failedRes.errors[0].error, /rollback_preserved_in_quarantine/);
+    const listedAfterRb = listQuarantinedItems(fx.cfg, {now, hostNameOverride: HOST_NAME, allowCustomRoots: true});
+    assert.equal(listedAfterRb.itemCount, 1, 'unrecovered payload MUST remain indexed in quarantine');
+    assert.equal(listedAfterRb.items[0].payloadExists, true, 'payload MUST NEVER be deleted when rollback fails');
+    const savedRecovery = path.join(path.dirname(listedAfterRb.items[0].quarantinedPath), 'rollback-recovery.json');
+    assert.equal(fs.existsSync(savedRecovery), true);
+
+    // Clear occupying dir and prove full SHA-256 restore recovers exact original payload!
+    fs.rmSync(allocRb.allocation.runTempDir, {recursive: true, force: true});
+    const recovered = await restoreQuarantinedItem(fx.cfg, listedAfterRb.items[0].quarantineId, {
+      now,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(sha256File(preciousFile), preciousSha);
+
+    // 2. G176-R1-09: Full content SHA-256 catches same-size 1-byte flip even past the old 64-file sampling cap
+    const allocMany = allocateLaneRunTemp(fx.cfg, fx.conv, fx.spec, {
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.equal(allocMany.ok, true);
+    if (!allocMany.ok) throw new Error('expected ok');
+    for (let i = 0; i < 85; i++) {
+      const name = `f-${String(i).padStart(3, '0')}.txt`;
+      fs.writeFileSync(path.join(allocMany.allocation.runTempDir, name), `payload-fixed-len-${String(i).padStart(3, '0')}`, 'utf8');
+    }
+    closeLaneRunTemp(fx.cfg, allocMany.allocation, 'closed');
+    setAllocationClosedAt(fx.cfg, allocMany.allocation.allocationId, oldIso);
+    backdateSubtree(allocMany.allocation.runTempDir, tenDaysMs, now);
+
+    const manyQ = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      allocationIds: [allocMany.allocation.allocationId],
+    });
+    assert.equal(manyQ.quarantined.length, 1);
+    assert.equal(manyQ.quarantined[0].verificationMode, 'full_content_sha256');
+    const target80 = path.join(manyQ.quarantined[0].quarantinedPath, 'f-080.txt');
+    const orig80 = fs.readFileSync(target80, 'utf8');
+    const flipped80 = 'X' + orig80.slice(1); // exact same byte length!
+    assert.equal(Buffer.byteLength(flipped80), Buffer.byteLength(orig80));
+    fs.writeFileSync(target80, flipped80, 'utf8');
+    await assert.rejects(
+      () => restoreQuarantinedItem(fx.cfg, manyQ.quarantined[0].quarantineId, {now, hostNameOverride: HOST_NAME, allowCustomRoots: true}),
+      (err: any) => err?.code === 'QUARANTINE_SHA_MISMATCH',
+    );
+    fs.writeFileSync(target80, orig80, 'utf8');
+    const restoredMany = await restoreQuarantinedItem(fx.cfg, manyQ.quarantined[0].quarantineId, {
+      now,
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+    });
+    assert.ok(restoredMany.verifiedFileHashes >= 85);
+
+    // 3. G176-R1-10: Localized Unicode (Arabic, Chinese) and space-containing project keys round-trip via opaque ASCII quarantineId
+    fx.cfg.storagePolicyMode = 'portable';
+    fx.cfg.storagePathsFile = undefined;
+    fx.cfg.storagePolicyFile = undefined;
+    fx.cfg.storagePolicySha256 = undefined;
+    const unicodeProjects = [
+      {id: '22222222-2222-4333-8444-555555555501', name: 'My Demo Space'},
+      {id: '22222222-2222-4333-8444-555555555502', name: '\u0645\u0634\u0631\u0648\u0639'},
+      {id: '22222222-2222-4333-8444-555555555503', name: '\u9879\u76ee\u6d4b\u8bd5'},
+    ];
+    for (const up of unicodeProjects) {
+      const pDir = path.join(fx.projectsRoot, up.name);
+      fs.mkdirSync(path.join(pDir, '.cohavero'), {recursive: true});
+      fs.mkdirSync(path.join(pDir, 'Entities'), {recursive: true});
+      fs.writeFileSync(
+        path.join(pDir, '.cohavero', 'project.json'),
+        JSON.stringify({schemaVersion: 1, projectId: up.id, name: up.name, description: 'u', revision: 1}),
+        'utf8',
+      );
+      const ch = path.join(pDir, 'Entities', 'WorkerU.md');
+      fs.writeFileSync(ch, `---\nentity_id: ${up.id}\n---\n`, 'utf8');
+      const allocU = allocateLaneRunTemp(
+        fx.cfg,
+        {id: `conv-${up.id}`, project: up.id, entity: 'WorkerU', entityId: up.id, cwd: fx.conv.cwd},
+        {id: up.id, project: up.id, entity: 'WorkerU', charter: ch},
+      );
+      assert.equal(allocU.ok, true);
+      if (!allocU.ok) throw new Error('expected ok');
+      fs.writeFileSync(path.join(allocU.allocation.runTempDir, 'u.txt'), up.name, 'utf8');
+      closeLaneRunTemp(fx.cfg, allocU.allocation, 'closed');
+      setAllocationClosedAt(fx.cfg, allocU.allocation.allocationId, oldIso);
+      backdateSubtree(allocU.allocation.runTempDir, tenDaysMs, now);
+      const qU = await executeManagedCacheQuarantine(fx.cfg, {now, allocationIds: [allocU.allocation.allocationId]});
+      assert.equal(qU.quarantined.length, 1);
+      assert.match(qU.quarantined[0].quarantineId, /^q-\d{8}-[0-9a-f]{12}$/);
+      const rU = await restoreQuarantinedItem(fx.cfg, qU.quarantined[0].quarantineId, {now});
+      assert.equal(rU.ok, true);
+      assert.equal(fs.readFileSync(path.join(allocU.allocation.runTempDir, 'u.txt'), 'utf8'), up.name);
+    }
+  } finally {
+    fs.rmSync(fx.root, {recursive: true, force: true});
+  }
+});
+
+test('G176-R1-02, 03, 04, 06, 07, 11, 12, 13, 18, 21, 22: Project-scoped purge, manifest/durable parity, early-purge guard, live barrier recheck, policy bounds, deep scan cache update, generation fence, low-space inspect', async () => {
+  const fx = makeFixture();
+  try {
+    const now = Date.now();
+    const tenDaysMs = 10 * 86_400_000;
+    const oldIso = new Date(now - tenDaysMs).toISOString();
+
+    // Add second project BetaProj for scoped purge & cross-project isolation tests
+    const betaId = '33333333-2222-4333-8444-555555555501';
+    const betaDir = path.join(fx.projectsRoot, 'BetaProj');
+    fs.mkdirSync(path.join(betaDir, '.cohavero'), {recursive: true});
+    fs.mkdirSync(path.join(betaDir, 'Entities'), {recursive: true});
+    fs.writeFileSync(
+      path.join(betaDir, '.cohavero', 'project.json'),
+      JSON.stringify({schemaVersion: 1, projectId: betaId, name: 'BetaProj', description: 'Beta', revision: 1}),
+      'utf8',
+    );
+    const betaCharter = path.join(betaDir, 'Entities', 'WorkerB.md');
+    fs.writeFileSync(betaCharter, `---\nentity_id: ${betaId}\n---\n`, 'utf8');
+
+    // G176-R1-12: Policy bounds cannot be weakened (policy minAge=7, ttl=14, maxBytes=5GiB)
+    const loadedStrict = loadValidatedStoragePaths(fx.cfg, {
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      minFreeBytes: 0,
+    });
+    assert.equal(loadedStrict.ok, true);
+    if (!loadedStrict.ok) throw new Error('expected ok');
+    const weakened = resolveEffectiveQuarantinePolicy(loadedStrict.paths, {
+      minClosedAgeDays: 1,
+      quarantineTtlDays: 2,
+      maxQuarantineBytes: 999 * 1024 * 1024 * 1024,
+    });
+    assert.equal(weakened.minClosedAgeDays, 7, 'cannot weaken minClosedAgeDays below trusted policy');
+    assert.equal(weakened.quarantineTtlDays, 14, 'cannot shorten quarantineTtlDays below trusted policy');
+    assert.equal(weakened.maxQuarantineBytes, 5 * 1024 * 1024 * 1024, 'cannot exceed trusted policy maxQuarantineBytes');
+    const stricter = resolveEffectiveQuarantinePolicy(loadedStrict.paths, {
+      minClosedAgeDays: 14,
+      quarantineTtlDays: 30,
+      maxQuarantineBytes: 1024 * 1024,
+    });
+    assert.equal(stricter.minClosedAgeDays, 14);
+    assert.equal(stricter.quarantineTtlDays, 30);
+    assert.equal(stricter.maxQuarantineBytes, 1024 * 1024);
+
+    // G176-R1-11: 1-segment lane container MUST be rejected by isStrictManagedCacheLeaf
+    assert.equal(
+      isStrictManagedCacheLeaf(
+        fx.cacheRoot,
+        'DemoApp',
+        'WorkerA',
+        'cache_run_temp',
+        path.join(fx.cacheRoot, 'DemoApp', '_runs', 'WorkerA'),
+      ),
+      false,
+      '1-segment lane container must never be accepted as leaf',
+    );
+    assert.equal(
+      isStrictManagedCacheLeaf(
+        fx.cacheRoot,
+        'DemoApp',
+        'WorkerA',
+        'cache_run_temp',
+        path.join(fx.cacheRoot, 'DemoApp', '_runs', 'OtherLane', 'run1'),
+      ),
+      false,
+      'mismatched lane segment must be rejected',
+    );
+
+    // G176-R1-22: minFreeBytes=0 bypasses low-space refusal while absurd minFreeBytes fails
+    const lowSpaceBlocked = loadValidatedStoragePaths(fx.cfg, {
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      minFreeBytes: Number.MAX_SAFE_INTEGER,
+    });
+    assert.equal(lowSpaceBlocked.ok, false);
+    const lowSpaceInspect = loadValidatedStoragePaths(fx.cfg, {
+      hostNameOverride: HOST_NAME,
+      allowCustomRoots: true,
+      minFreeBytes: 0,
+    });
+    assert.equal(lowSpaceInspect.ok, true);
+
+    // Switch to portable mode for multi-project quarantine, purge, route, and cache tests
+    fx.cfg.storagePolicyMode = 'portable';
+    fx.cfg.storagePathsFile = undefined;
+    fx.cfg.storagePolicyFile = undefined;
+    fx.cfg.storagePolicySha256 = undefined;
+
+    const allocDemo = allocateLaneRunTemp(fx.cfg, fx.conv, fx.spec);
+    const allocBeta = allocateLaneRunTemp(
+      fx.cfg,
+      {id: 'conv-beta', project: betaId, entity: 'WorkerB', entityId: betaId, cwd: fx.conv.cwd},
+      {id: betaId, project: betaId, entity: 'WorkerB', charter: betaCharter},
+    );
+    assert.equal(allocDemo.ok, true);
+    assert.equal(allocBeta.ok, true);
+    if (!allocDemo.ok || !allocBeta.ok) throw new Error('expected ok');
+    fs.writeFileSync(path.join(allocDemo.allocation.runTempDir, 'd.txt'), 'demo-1', 'utf8');
+    fs.writeFileSync(path.join(allocBeta.allocation.runTempDir, 'b.txt'), 'beta-1', 'utf8');
+    closeLaneRunTemp(fx.cfg, allocDemo.allocation, 'closed');
+    closeLaneRunTemp(fx.cfg, allocBeta.allocation, 'closed');
+    setAllocationClosedAt(fx.cfg, allocDemo.allocation.allocationId, oldIso);
+    setAllocationClosedAt(fx.cfg, allocBeta.allocation.allocationId, oldIso);
+    backdateSubtree(allocDemo.allocation.runTempDir, tenDaysMs, now);
+    backdateSubtree(allocBeta.allocation.runTempDir, tenDaysMs, now);
+
+    // G176-R1-13: Nested file edit + deep scan refreshes stale size cache for subsequent normal refresh
+    const nestedDir = path.join(allocDemo.allocation.runTempDir, 'nested');
+    fs.mkdirSync(nestedDir, {recursive: true});
+    const nestedFile = path.join(nestedDir, 'grow.txt');
+    fs.writeFileSync(nestedFile, '1234', 'utf8');
+    backdateSubtree(allocDemo.allocation.runTempDir, tenDaysMs, now);
+    const rootStatBefore = fs.statSync(allocDemo.allocation.runTempDir);
+
+    const snap1 = await collectStorageUsageSnapshot(fx.cfg, {now, includeVaultScan: true});
+    const demoItem1 = snap1.projects
+      .find((p) => p.projectKey === 'DemoApp')
+      ?.managedCache.items.find((i) => i.allocationId === allocDemo.allocation.allocationId);
+    assert.ok(demoItem1);
+    const bytesBefore = demoItem1.bytes;
+
+    // Grow nested file and keep root dir mtime identical
+    fs.writeFileSync(nestedFile, 'X'.repeat(8192), 'utf8');
+    fs.utimesSync(nestedFile, new Date(now - tenDaysMs), new Date(now - tenDaysMs));
+    fs.utimesSync(allocDemo.allocation.runTempDir, rootStatBefore.atime, rootStatBefore.mtime);
+
+    const snapDeep = await collectStorageUsageSnapshot(fx.cfg, {now, forceDeepRescan: true, includeVaultScan: false});
+    const demoItemDeep = snapDeep.projects
+      .find((p) => p.projectKey === 'DemoApp')
+      ?.managedCache.items.find((i) => i.allocationId === allocDemo.allocation.allocationId);
+    assert.ok(demoItemDeep && demoItemDeep.bytes >= bytesBefore + 8000);
+
+    // Next ordinary (cached) scan MUST retain the fresh deep-scanned size (not revert to stale cache!)
+    const snapAfter = await collectStorageUsageSnapshot(fx.cfg, {now, includeVaultScan: false});
+    const demoItemAfter = snapAfter.projects
+      .find((p) => p.projectKey === 'DemoApp')
+      ?.managedCache.items.find((i) => i.allocationId === allocDemo.allocation.allocationId);
+    assert.equal(demoItemAfter?.bytes, demoItemDeep.bytes);
+
+    // G176-R1-17 portable: Vault bytes & warnings attributed in portable mode!
+    fs.writeFileSync(path.join(fx.demoProjectVault, 'portable-bad.bin'), Buffer.alloc(4096, 0x22));
+    const snapPortableVault = await collectStorageUsageSnapshot(fx.cfg, {now, includeVaultScan: true});
+    const demoPortVault = snapPortableVault.projects.find((p) => p.projectKey === 'DemoApp');
+    assert.ok(demoPortVault && demoPortVault.vaultBytes >= 4096 && demoPortVault.vault.warningsCount >= 1);
+
+    // G176-R1-06: Activity starting DURING hashing blocks rename via refreshBarriers!
+    let becameActive = false;
+    const blockedMidHash = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [allocDemo.allocation.allocationId],
+      barriers: {
+        activeConversationIds: new Set<string>(),
+        refreshBarriers: () => ({
+          activeConversationIds: becameActive ? new Set([fx.conv.id]) : new Set<string>(),
+        }),
+      },
+      _testHooks: {
+        afterHashingBeforeRecheck: () => {
+          becameActive = true;
+        },
+      },
+    });
+    assert.equal(blockedMidHash.quarantined.length, 0);
+    assert.ok(blockedMidHash.skipped.some((s) => s.reason === 'active_conversation'));
+    assert.equal(fs.existsSync(allocDemo.allocation.runTempDir), true);
+
+    // Quarantine both DemoApp and BetaProj
+    const qBoth = await executeManagedCacheQuarantine(fx.cfg, {
+      now,
+      allocationIds: [allocDemo.allocation.allocationId, allocBeta.allocation.allocationId],
+    });
+    assert.equal(qBoth.quarantined.length, 2);
+
+    // G176-R1-04: Early purge without explicit quarantineIds MUST be rejected fail-closed!
+    await assert.rejects(
+      () => purgeExpiredQuarantine(fx.cfg, {now, expiredOnly: false}),
+      (err: any) => err?.status === 400 && err?.code === 'EARLY_PURGE_SELECTION_REQUIRED',
+    );
+    await assert.rejects(
+      () => purgeExpiredQuarantine(fx.cfg, {now, expiredOnly: false, quarantineIds: []}),
+      (err: any) => err?.status === 400 && err?.code === 'EARLY_PURGE_SELECTION_REQUIRED',
+    );
+
+    // G176-R1-02: Project-scoped expired purge deletes ONLY DemoApp and preserves BetaProj!
+    const afterExpiry = now + 20 * 86_400_000;
+    const scopedPurge = await purgeExpiredQuarantine(fx.cfg, {
+      now: afterExpiry,
+      projectKey: 'DemoApp',
+      expiredOnly: true,
+    });
+    assert.equal(scopedPurge.purged.length, 1);
+    assert.equal(scopedPurge.purged[0].projectKey, 'DemoApp');
+    const remainingQ = listQuarantinedItems(fx.cfg, {now: afterExpiry});
+    assert.equal(remainingQ.itemCount, 1);
+    assert.equal(remainingQ.items[0].projectKey, 'BetaProj');
+
+    // G176-R1-03: Purge refuses when durable allocation state mismatches and never reports bytes freed!
+    const betaQ = remainingQ.items[0];
+    mutateDurableStorageIndex(fx.cfg, (idx) => {
+      idx.allocations[betaQ.allocationId].state = 'closed';
+    });
+    const badPurge = await purgeExpiredQuarantine(fx.cfg, {now: afterExpiry, expiredOnly: true});
+    assert.equal(badPurge.purged.length, 0);
+    assert.equal(badPurge.freedBytes, 0);
+    assert.ok(badPurge.errors.some((e) => e.error === 'quarantine_durable_allocation_mismatch'));
+    assert.equal(fs.existsSync(betaQ.quarantinedPath), true, 'mismatched entry must NOT be deleted');
+
+    // G176-R1-21: Generation fence prevents stale in-flight usage loader from overwriting invalidated cache
+    const bucket = {};
+    let resolveSlow!: (v: any) => void;
+    const slowPromise = readCachedStorageUsageSnapshot(bucket, 'k', () => new Promise((r) => { resolveSlow = r; }));
+    invalidateStorageUsageCache(bucket);
+    resolveSlow({version: 1, stale: true} as any);
+    await slowPromise;
+    let freshCalled = false;
+    const freshRes = await readCachedStorageUsageSnapshot(bucket, 'k', async () => {
+      freshCalled = true;
+      return {version: 1, stale: false} as any;
+    });
+    assert.equal(freshCalled, true, 'invalidated in-flight load must not poison cache');
+    assert.equal(freshRes.hit, false);
+    assert.equal((freshRes.snapshot as any).stale, false);
+
+    // G176-R1-04 & G176-R1-06 & G176-R1-07 route checks: fail-closed barriers, restore Stop block, early-purge guard
+    const mockState = {shuttingDown: false, handoverFrozen: false, activeStorageOps: 0};
+    const mockMail: any = {stopped: false, activeWorks: () => []};
+    let throwStore = false;
+    const mockCtx: any = {
+      cfg: fx.cfg,
+      state: mockState,
+      workspaceMail: mockMail,
+      store: {
+        conversations: () => {
+          if (throwStore) throw new Error('sqlite_busy_simulated');
+          return [];
+        },
+      },
+      lanes: {agentEntries: () => [], isRuntimeBusy: () => false},
+      projectCatalog: {value: {projects: []}},
+      body: async (req: any) => req._body ?? {},
+    };
+    const callRoute = async (method: string, urlStr: string, reqBody?: any) => {
+      let status = 0;
+      let payload = '';
+      const req: any = {method, url: urlStr, _body: reqBody};
+      const res: any = {
+        setHeader: () => {},
+        writeHead: (code: number) => { status = code; },
+        end: (chunk?: string) => { if (chunk) payload += chunk; },
+      };
+      const url = new URL(urlStr, 'http://127.0.0.1:47831');
+      await handleManagerWorkspaceRoute(req, res, url, url.pathname.split('/').filter(Boolean), mockCtx);
+      return {status, json: JSON.parse(payload)};
+    };
+
+    throwStore = true;
+    await assert.rejects(
+      () => callRoute('POST', '/api/storage/quarantine/apply', {}),
+      (err: any) => err?.status === 503 && err?.code === 'BARRIERS_UNAVAILABLE',
+    );
+    throwStore = false;
+
+    mockMail.stopped = true;
+    await assert.rejects(
+      () => callRoute('POST', '/api/storage/quarantine/restore', {quarantineId: betaQ.quarantineId}),
+      (err: any) => err?.status === 409 && err?.code === 'STOPPED',
+    );
+    mockMail.stopped = false;
+
+    await assert.rejects(
+      () => callRoute('POST', '/api/storage/quarantine/purge', {confirmEarlyPurge: true}),
+      (err: any) => err?.status === 400 && err?.code === 'EARLY_PURGE_SELECTION_REQUIRED',
+    );
+  } finally {
+    fs.rmSync(fx.root, {recursive: true, force: true});
+  }
+});
+
+test('G176-R1-05 & G176-R1-08: CLI fails closed on missing DB/schema, delegates safely when live manager holds storage lock, and durable index lock serializes concurrent writers', async () => {
+  const fx = makeFixture();
+  const portableCfg = JSON.parse(fs.readFileSync(fx.configPath, 'utf8'));
+  portableCfg.storagePolicyMode = 'portable';
+  delete portableCfg.storagePathsFile;
+  delete portableCfg.storagePolicyFile;
+  delete portableCfg.storagePolicySha256;
+  fs.writeFileSync(fx.configPath, JSON.stringify(portableCfg, null, 2) + '\n', 'utf8');
+  fx.cfg.storagePolicyMode = 'portable';
+  fx.cfg.storagePathsFile = undefined;
+  fx.cfg.storagePolicyFile = undefined;
+  fx.cfg.storagePolicySha256 = undefined;
+
+  try {
+    // 1. Missing workspace.sqlite -> CLI MUST fail closed (exit 1)
+    assert.throws(() => {
+      execFileSync(
+        process.execPath,
+        ['--import', 'tsx', path.resolve('scripts/managed-cache-quarantine.ts'), '--config', fx.configPath, '--action', 'apply', '--json'],
+        {env: {...process.env, TSX_DISABLE_CACHE: '1', NODE_DISABLE_COMPILE_CACHE: '1'}, encoding: 'utf8', windowsHide: true, timeout: 30_000},
+      );
+    });
+
+    // 2. DB missing required workspace_work table -> CLI MUST fail closed
+    const badDb = new DatabaseSync(fx.cfg.databasePath!);
+    badDb.exec('CREATE TABLE conversations (id TEXT PRIMARY KEY, data TEXT NOT NULL);');
+    badDb.close();
+    assert.throws(() => {
+      execFileSync(
+        process.execPath,
+        ['--import', 'tsx', path.resolve('scripts/managed-cache-quarantine.ts'), '--config', fx.configPath, '--action', 'apply', '--json'],
+        {env: {...process.env, TSX_DISABLE_CACHE: '1', NODE_DISABLE_COMPILE_CACHE: '1'}, encoding: 'utf8', windowsHide: true, timeout: 30_000},
+      );
+    });
+
+    // 3. When live manager holds OS storage locks, CLI detects STORE_LOCK_BUSY and delegates over loopback HTTP API!
+    const receivedBodies: Array<{path: string; body: any}> = [];
+    const fakeManager = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        receivedBodies.push({path: req.url || '', body: raw ? JSON.parse(raw) : {}});
+        res.writeHead(200, {'content-type': 'application/json'});
+        res.end(JSON.stringify({ok: true, quarantined: [], purged: [], skipped: [], errors: [], stoppedEarly: false, freedBytes: 0}));
+      });
+    });
+    await new Promise<void>((resolve) => fakeManager.listen(0, '127.0.0.1', () => resolve()));
+    const addr = fakeManager.address() as {port: number};
+    portableCfg.managerPort = addr.port;
+    fs.writeFileSync(fx.configPath, JSON.stringify(portableCfg, null, 2) + '\n', 'utf8');
+
+    const execFileAsync = promisify(execFile);
+    const heldLocks = await acquireManagerStorageLocks(fx.cfg);
+    try {
+      const {stdout: out} = await execFileAsync(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          path.resolve('scripts/managed-cache-quarantine.ts'),
+          '--config',
+          fx.configPath,
+          '--action',
+          'all',
+          '--project',
+          'DemoApp',
+          '--json',
+        ],
+        {env: {...process.env, TSX_DISABLE_CACHE: '1', NODE_DISABLE_COMPILE_CACHE: '1'}, encoding: 'utf8', windowsHide: true, timeout: 30_000},
+      );
+      const parsed = JSON.parse(String(out).trim().split(/\r?\n/).pop()!);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.delegatedToLiveManager, true);
+      assert.equal(receivedBodies.length, 2);
+      assert.equal(receivedBodies[0].path, '/api/storage/quarantine/apply');
+      assert.equal(receivedBodies[0].body.projectKey, 'DemoApp');
+      assert.equal(receivedBodies[1].path, '/api/storage/quarantine/purge');
+      assert.equal(receivedBodies[1].body.projectKey, 'DemoApp', 'CLI must forward --project to purge');
+    } finally {
+      await heldLocks.close();
+      await new Promise<void>((resolve) => fakeManager.close(() => resolve()));
+    }
+
+    // 4. G176-R1-08: Cross-process durable storage-index.json lock serializes concurrent mutations without lost updates
+    const helperScript = path.join(fx.root, 'concurrent-writer.ts');
+    fs.writeFileSync(
+      helperScript,
+      `import {mutateDurableStorageIndex} from ${JSON.stringify(path.resolve('src/storage-routing.ts'))};
+const cfg = {runtime: ${JSON.stringify(fx.runtimeRoot)}};
+for (let i = 0; i < 8; i++) {
+  mutateDurableStorageIndex(cfg, (idx) => {
+    idx.projectKeyByProjectId['child-' + i] = 'ChildKey' + i;
+  });
+}
+`,
+      'utf8',
+    );
+    const {spawn} = await import('node:child_process');
+    const childDone = new Promise<void>((resolve, reject) => {
+      const cp = spawn(process.execPath, ['--import', 'tsx', helperScript], {
+        env: {...process.env, TSX_DISABLE_CACHE: '1', NODE_DISABLE_COMPILE_CACHE: '1'},
+        windowsHide: true,
+      });
+      cp.on('error', reject);
+      cp.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`child exit ${code}`))));
+    });
+    for (let i = 0; i < 8; i++) {
+      mutateDurableStorageIndex(fx.cfg, (idx) => {
+        idx.projectKeyByProjectId['parent-' + i] = 'ParentKey' + i;
+      });
+    }
+    await childDone;
+    const finalIdx = readDurableStorageIndex(fx.cfg);
+    for (let i = 0; i < 8; i++) {
+      assert.equal(finalIdx.projectKeyByProjectId[`parent-${i}`], `ParentKey${i}`);
+      assert.equal(finalIdx.projectKeyByProjectId[`child-${i}`], `ChildKey${i}`);
+    }
+  } finally {
+    fs.rmSync(fx.root, {recursive: true, force: true});
+  }
+});

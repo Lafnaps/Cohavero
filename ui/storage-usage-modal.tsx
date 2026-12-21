@@ -21,8 +21,8 @@ type SortMode = 'total' | 'reclaimable' | 'work' | 'alerts';
 
 type ConfirmState =
   | { kind: 'quarantine-item'; allocationId: string; label: string }
-  | { kind: 'quarantine-project'; projectKey: string; count: number; bytes: number }
-  | { kind: 'purge-expired'; count: number; bytes: number }
+  | { kind: 'quarantine-project'; projectKey: string; allocationIds: string[]; count: number; bytes: number }
+  | { kind: 'purge-expired'; quarantineIds: string[]; count: number; bytes: number }
   | { kind: 'purge-early'; quarantineId: string }
   | null;
 
@@ -79,6 +79,7 @@ export function StorageUsagePanel({
     async (opts?: { refresh?: boolean; deep?: boolean }) => {
       setLoading(true);
       setLoadError(null);
+      setConfirmState(null);
       try {
         const qs = new URLSearchParams();
         if (opts?.refresh) qs.set('refresh', '1');
@@ -262,9 +263,24 @@ export function StorageUsagePanel({
       ? t('storageUsage.stateReady')
       : item.state === 'active'
         ? t('storageUsage.stateActive')
-        : item.state === 'closed_error'
-          ? t('storageUsage.stateClosedError')
-          : t('storageUsage.stateClosed');
+        : item.state === 'open'
+          ? t('storageUsage.stateOpen')
+          : item.state === 'uncertain_reconcile'
+            ? t('storageUsage.stateUncertain')
+            : item.state === 'closed_error'
+              ? t('storageUsage.stateClosedError')
+              : item.state === 'quarantined'
+                ? t('storageUsage.stateQuarantined')
+                : item.state === 'purged'
+                  ? t('storageUsage.statePurged')
+                  : t('storageUsage.stateClosed');
+    const stateTone = item.eligibleForQuarantine
+      ? ' ready'
+      : item.state === 'uncertain_reconcile' || item.state === 'closed_error'
+        ? ' warn'
+        : item.state === 'open' || item.state === 'active'
+          ? ' good'
+          : '';
     const isConfirming =
       confirmState?.kind === 'quarantine-item' && confirmState.allocationId === item.allocationId;
 
@@ -274,7 +290,7 @@ export function StorageUsagePanel({
           <div className="storage-item-meta">
             <strong>{item.laneKey}</strong>
             <span className="storage-pill">{classLabel}</span>
-            <span className={`storage-pill${item.eligibleForQuarantine ? ' ready' : ''}`}>
+            <span className={`storage-pill${stateTone}`}>
               {stateLabel}
             </span>
             {item.ageDays !== null && (
@@ -823,6 +839,12 @@ export function StorageUsagePanel({
                                   style={{ width: barPercent(proj.unmarkedWorkBytes, proj.totalBytes) }}
                                 />
                               )}
+                              {proj.vaultBytes > 0 && (
+                                <span
+                                  className="storage-bar-seg vault"
+                                  style={{ width: barPercent(proj.vaultBytes, proj.totalBytes) }}
+                                />
+                              )}
                               {otherBytes > 0 && (
                                 <span
                                   className="storage-bar-seg other"
@@ -884,14 +906,18 @@ export function StorageUsagePanel({
                                         type="button"
                                         className="storage-action-btn primary"
                                         disabled={busyAction !== null}
-                                        onClick={() =>
+                                        onClick={() => {
+                                          const eligibleItems = proj.managedCache.items.filter(
+                                            (x) => x.eligibleForQuarantine,
+                                          );
                                           setConfirmState({
                                             kind: 'quarantine-project',
                                             projectKey: proj.projectKey,
-                                            count: proj.managedCache.quarantineEligibleCount,
-                                            bytes: proj.managedCache.quarantineEligibleBytes,
-                                          })
-                                        }
+                                            allocationIds: eligibleItems.map((x) => x.allocationId),
+                                            count: eligibleItems.length,
+                                            bytes: eligibleItems.reduce((s, x) => s + x.bytes, 0),
+                                          });
+                                        }}
                                       >
                                         {t('storageUsage.quarantineAllBtn', {
                                           count: format.number(
@@ -904,17 +930,17 @@ export function StorageUsagePanel({
                                       </button>
                                     )}
                                   </div>
-                                  {isConfirmProj && (
+                                  {isConfirmProj && confirmState?.kind === 'quarantine-project' && (
                                     <div className="storage-confirm-inline">
                                       <span>{t('storageUsage.confirmQuarantine')}</span>
                                       <div className="storage-item-actions">
                                         <button
                                           type="button"
                                           className="storage-action-btn primary"
-                                          disabled={busyAction !== null}
+                                          disabled={busyAction !== null || confirmState.allocationIds.length === 0}
                                           onClick={() =>
                                             void runQuarantineApply({
-                                              projectKey: proj.projectKey,
+                                              allocationIds: confirmState.allocationIds,
                                             })
                                           }
                                         >
@@ -1234,13 +1260,15 @@ export function StorageUsagePanel({
                         type="button"
                         className="storage-action-btn danger"
                         disabled={busyAction !== null}
-                        onClick={() =>
+                        onClick={() => {
+                          const expiredItems = snapshot.quarantine.items.filter((x) => x.expired);
                           setConfirmState({
                             kind: 'purge-expired',
-                            count: snapshot.quarantine.expiredCount,
-                            bytes: snapshot.quarantine.expiredBytes,
-                          })
-                        }
+                            quarantineIds: expiredItems.map((x) => x.quarantineId),
+                            count: expiredItems.length,
+                            bytes: expiredItems.reduce((s, x) => s + x.bytes, 0),
+                          });
+                        }}
                       >
                         {t('storageUsage.purgeExpiredBtn', {
                           count: format.number(snapshot.quarantine.expiredCount),
@@ -1262,8 +1290,12 @@ export function StorageUsagePanel({
                           <button
                             type="button"
                             className="storage-action-btn danger"
-                            disabled={busyAction !== null}
-                            onClick={() => void runPurge({})}
+                            disabled={busyAction !== null || confirmState.quarantineIds.length === 0}
+                            onClick={() =>
+                              void runPurge({
+                                quarantineIds: confirmState.quarantineIds,
+                              })
+                            }
                           >
                             {busyAction
                               ? t('storageUsage.working')

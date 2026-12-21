@@ -308,6 +308,7 @@
 .storage-bar-seg.legacy { background: #9b87d8; }
 .storage-bar-seg.work { background: #54b887; }
 .storage-bar-seg.unmarked { background: #e0ad58; }
+.storage-bar-seg.vault { background: #5cc4b8; }
 .storage-bar-seg.other { background: #7792a6; }
 
 .storage-badges {

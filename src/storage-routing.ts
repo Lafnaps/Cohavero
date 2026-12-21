@@ -251,6 +251,11 @@ export function compactProjectCacheSegment(projectKey: string): string {
   return `p-${shortHash(projectKey, 8)}`;
 }
 
+/** Deterministic compact Cache lane bucket used by compactRunParent on long Windows paths. */
+export function compactLaneCacheSegment(laneKey: string): string {
+  return `l-${shortHash(laneKey, 8)}`;
+}
+
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
 }
@@ -848,7 +853,7 @@ function loadPortableStoragePaths(
         configPath: null,
       };
     }
-    if (requireSpace) {
+    if (requireSpace && minFreeBytes > 0) {
       const space = checkFreeSpace(dir, minFreeBytes);
       if (!space.ok) {
         return {
@@ -1249,7 +1254,7 @@ export function loadValidatedStoragePaths(
         configPath,
       };
     }
-    if (requireSpace) {
+    if (requireSpace && minFreeBytes > 0) {
       const space = checkFreeSpace(dir, minFreeBytes);
       if (!space.ok) {
         return {
@@ -1412,28 +1417,132 @@ export function durableStorageIndexPath(cfg: Pick<Config, 'runtime'>): string {
   return durableIndexPath(cfg);
 }
 
+const STORAGE_INDEX_LOCK_TIMEOUT_MS = 5_000;
+const STORAGE_INDEX_LOCK_STALE_MS = 10_000;
+const storageIndexLockDepth = new Map<string, number>();
+const storageIndexSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function isPidAliveForIndexLock(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ESRCH') return false;
+    return true;
+  }
+}
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(storageIndexSleepBuf, 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
 /**
- * Atomically read-modify-write durable storage-index.json with full schema validation.
+ * Cross-process file lock serializing all read-modify-write mutations of storage-index.json
+ * across manager allocations and quarantine operations (re-entrant within the same process).
+ */
+export function withDurableStorageIndexLock<T>(cfg: Pick<Config, 'runtime'>, fn: () => T): T {
+  const indexFile = durableIndexPath(cfg);
+  const lockPath = `${indexFile}.lock`;
+  const lockKey = normPath(lockPath);
+  const depth = storageIndexLockDepth.get(lockKey) ?? 0;
+  if (depth > 0) {
+    storageIndexLockDepth.set(lockKey, depth + 1);
+    try {
+      return fn();
+    } finally {
+      storageIndexLockDepth.set(lockKey, depth);
+    }
+  }
+
+  fs.mkdirSync(path.dirname(lockPath), {recursive: true});
+  assertNoReparseInChain(lockPath);
+  const payload = JSON.stringify({pid: process.pid, startedAtUtc: new Date().toISOString()}) + '\n';
+  const deadline = Date.now() + STORAGE_INDEX_LOCK_TIMEOUT_MS;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      fs.writeFileSync(lockPath, payload, {flag: 'wx', encoding: 'utf8'});
+      acquired = true;
+      break;
+    } catch (err: any) {
+      if (err?.code !== 'EEXIST') throw err;
+      let stale = false;
+      try {
+        const st = fs.lstatSync(lockPath);
+        const ageMs = Date.now() - st.mtimeMs;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (parsed && Number.isSafeInteger(parsed.pid)) {
+            if (!isPidAliveForIndexLock(parsed.pid)) stale = true;
+          } else if (ageMs > STORAGE_INDEX_LOCK_STALE_MS) {
+            stale = true;
+          }
+        } catch {
+          if (ageMs > STORAGE_INDEX_LOCK_STALE_MS) stale = true;
+        }
+      } catch (statErr: any) {
+        if (statErr?.code === 'ENOENT') continue;
+      }
+      if (stale) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw Object.assign(new Error('storage-index.json lock timed out; another storage operation is in progress'), {
+          status: 409,
+          code: 'STORAGE_INDEX_BUSY',
+        });
+      }
+      sleepSyncMs(15);
+    }
+  }
+
+  storageIndexLockDepth.set(lockKey, 1);
+  try {
+    return fn();
+  } finally {
+    storageIndexLockDepth.delete(lockKey);
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {}
+  }
+}
+
+/**
+ * Atomically read-modify-write durable storage-index.json under cross-process lock with full schema validation.
  */
 export function mutateDurableStorageIndex<T>(
   cfg: Pick<Config, 'runtime'>,
   mutator: (index: DurableStorageIndex) => T,
 ): T {
-  const index = readDurableStorageIndexStrict(cfg);
-  const result = mutator(index);
-  validateDurableStorageIndex(index, durableIndexPath(cfg));
-  saveDurableStorageIndex(cfg, index);
-  return result;
+  return withDurableStorageIndexLock(cfg, () => {
+    const index = readDurableStorageIndexStrict(cfg);
+    const result = mutator(index);
+    validateDurableStorageIndex(index, durableIndexPath(cfg));
+    saveDurableStorageIndex(cfg, index);
+    return result;
+  });
 }
 
 /** G164-R2-11: Best-effort removal of a newly committed index record during rollback of a failed compound operation. */
 function rollbackAllocationRecord(cfg: Pick<Config, 'runtime'>, allocationId: string): void {
   try {
-    const idx = readDurableStorageIndexStrict(cfg);
-    if (Object.hasOwn(idx.allocations, allocationId)) {
-      delete idx.allocations[allocationId];
-      saveDurableStorageIndex(cfg, idx);
-    }
+    withDurableStorageIndexLock(cfg, () => {
+      const idx = readDurableStorageIndexStrict(cfg);
+      if (Object.hasOwn(idx.allocations, allocationId)) {
+        delete idx.allocations[allocationId];
+        saveDurableStorageIndex(cfg, idx);
+      }
+    });
   } catch {}
 }
 
@@ -1493,20 +1602,22 @@ function appendAllocationHistory(cfg: Pick<Config, 'runtime'>, record: StorageAl
 
 /** G164-17: Commit allocation durably to BOTH storage-index.json (never rotated out while active/open) and bounded history. */
 function commitAllocationRecord(cfg: Pick<Config, 'runtime'>, record: StorageAllocationRecord): void {
-  const idx = readDurableStorageIndexStrict(cfg);
-  idx.allocations[record.allocationId] = record;
-  // Compact only old CLOSED cache run entries if index grows huge (>5000); NEVER drop open/active or task_work!
-  const keys = Object.keys(idx.allocations);
-  if (keys.length > 5_000) {
-    const closable = keys
-      .map((k) => idx.allocations[k])
-      .filter((r) => r.dataClass !== 'task_work' && r.state === 'closed')
-      .sort((a, b) => (a.closedAtUtc || a.createdAtUtc).localeCompare(b.closedAtUtc || b.createdAtUtc));
-    for (const old of closable.slice(0, keys.length - 4_000)) {
-      delete idx.allocations[old.allocationId];
+  withDurableStorageIndexLock(cfg, () => {
+    const idx = readDurableStorageIndexStrict(cfg);
+    idx.allocations[record.allocationId] = record;
+    // Compact only old CLOSED cache run entries if index grows huge (>5000); NEVER drop open/active or task_work!
+    const keys = Object.keys(idx.allocations);
+    if (keys.length > 5_000) {
+      const closable = keys
+        .map((k) => idx.allocations[k])
+        .filter((r) => r.dataClass !== 'task_work' && r.state === 'closed')
+        .sort((a, b) => (a.closedAtUtc || a.createdAtUtc).localeCompare(b.closedAtUtc || b.createdAtUtc));
+      for (const old of closable.slice(0, keys.length - 4_000)) {
+        delete idx.allocations[old.allocationId];
+      }
     }
-  }
-  saveDurableStorageIndex(cfg, idx);
+    saveDurableStorageIndex(cfg, idx);
+  });
   try {
     appendAllocationHistory(cfg, record);
   } catch {
@@ -1646,8 +1757,16 @@ export function resolveProjectStorageIdentity(
     : baseKey;
 
   if (!options.readOnly && cfg.runtime && resolvedProjectId !== 'unknown') {
-    index.projectKeyByProjectId[pidKey] = finalKey;
-    saveDurableStorageIndex(cfg, index);
+    const persistedKey = withDurableStorageIndexLock(cfg, () => {
+      const latest = readDurableStorageIndexStrict(cfg);
+      if (latest.projectKeyByProjectId[pidKey] && isValidSingleStorageSegment(latest.projectKeyByProjectId[pidKey])) {
+        return latest.projectKeyByProjectId[pidKey];
+      }
+      latest.projectKeyByProjectId[pidKey] = finalKey;
+      saveDurableStorageIndex(cfg, latest);
+      return finalKey;
+    });
+    return {projectId: resolvedProjectId, projectKey: persistedKey, vaultDir};
   }
 
   return {projectId: resolvedProjectId, projectKey: finalKey, vaultDir};
@@ -1663,7 +1782,7 @@ function compactRunParent(
   let parent = path.join(cacheRoot, projectKey, subBucket, laneKey);
   if (parent.length + 1 + leafLen <= MAX_TEMP_PATH_CHARS) return parent;
   const pCompact = compactProjectCacheSegment(projectKey);
-  const lCompact = `l-${shortHash(laneKey, 8)}`;
+  const lCompact = compactLaneCacheSegment(laneKey);
   parent = path.join(cacheRoot, pCompact, subBucket, lCompact);
   return parent;
 }
@@ -2033,14 +2152,16 @@ export function updateLaneRunChildProcess(
         atomicWriteJson(allocation.metaPath, existing);
       }
     }
-    const idx = readDurableStorageIndexStrict(cfg);
-    const rec = idx.allocations[allocation.allocationId];
-    if (rec) {
-      rec.childPid = allocation.childPid;
-      rec.childIdentityStatus = allocation.childIdentityStatus;
-      rec.childStartUtc = allocation.childStartUtc;
-      saveDurableStorageIndex(cfg, idx);
-    }
+    withDurableStorageIndexLock(cfg, () => {
+      const idx = readDurableStorageIndexStrict(cfg);
+      const rec = idx.allocations[allocation.allocationId];
+      if (rec) {
+        rec.childPid = allocation.childPid;
+        rec.childIdentityStatus = allocation.childIdentityStatus;
+        rec.childStartUtc = allocation.childStartUtc;
+        saveDurableStorageIndex(cfg, idx);
+      }
+    });
   } catch {}
 }
 
@@ -2099,38 +2220,40 @@ export function closeLaneRunTemp(
 
   // G164-R2-10: Also close any task-specific Scratch directories allocated under this live run!
   try {
-    const idx = readDurableStorageIndexStrict(cfg);
-    let dirty = false;
-    for (const rec of Object.values(idx.allocations)) {
-      if (
-        rec.dataClass === 'cache_task_scratch' &&
-        rec.allocationId !== allocation.scratchAllocationId &&
-        rec.host === allocation.host &&
-        rec.runId === allocation.runId &&
-        rec.conversationId === allocation.conversationId &&
-        (rec.state === 'active' || rec.state === 'uncertain_reconcile') &&
-        isWithinRoot(allocation.storage.cache, rec.path)
-      ) {
-        const mp = path.join(rec.path, 'workspace-meta.json');
-        try {
-          assertNoReparseInChain(mp);
-          if (fs.existsSync(mp)) {
-            const existing = JSON.parse(fs.readFileSync(mp, 'utf8'));
-            if (existing && existing.allocationId === rec.allocationId && existing.projectId === rec.projectId) {
-              existing.state = state;
-              existing.closedAtUtc = closedAtUtc;
-              atomicWriteJson(mp, existing);
+    withDurableStorageIndexLock(cfg, () => {
+      const idx = readDurableStorageIndexStrict(cfg);
+      let dirty = false;
+      for (const rec of Object.values(idx.allocations)) {
+        if (
+          rec.dataClass === 'cache_task_scratch' &&
+          rec.allocationId !== allocation.scratchAllocationId &&
+          rec.host === allocation.host &&
+          rec.runId === allocation.runId &&
+          rec.conversationId === allocation.conversationId &&
+          (rec.state === 'active' || rec.state === 'uncertain_reconcile') &&
+          isWithinRoot(allocation.storage.cache, rec.path)
+        ) {
+          const mp = path.join(rec.path, 'workspace-meta.json');
+          try {
+            assertNoReparseInChain(mp);
+            if (fs.existsSync(mp)) {
+              const existing = JSON.parse(fs.readFileSync(mp, 'utf8'));
+              if (existing && existing.allocationId === rec.allocationId && existing.projectId === rec.projectId) {
+                existing.state = state;
+                existing.closedAtUtc = closedAtUtc;
+                atomicWriteJson(mp, existing);
+              }
             }
-          }
-        } catch {}
-        rec.state = state;
-        rec.closedAtUtc = closedAtUtc;
-        dirty = true;
+          } catch {}
+          rec.state = state;
+          rec.closedAtUtc = closedAtUtc;
+          dirty = true;
+        }
       }
-    }
-    if (dirty) {
-      saveDurableStorageIndex(cfg, idx);
-    }
+      if (dirty) {
+        saveDurableStorageIndex(cfg, idx);
+      }
+    });
   } catch {}
 }
 
@@ -2327,11 +2450,13 @@ export function allocateTaskWorkDir(
             });
             existingMeta.contributingWorks = list;
             atomicWriteJson(existingMetaPath, existingMeta);
-            const idx = readDurableStorageIndexStrict(cfg);
-            if (idx.allocations[existingTaskAlloc.allocationId]) {
-              idx.allocations[existingTaskAlloc.allocationId].contributingWorks = list;
-              saveDurableStorageIndex(cfg, idx);
-            }
+            withDurableStorageIndexLock(cfg, () => {
+              const idx = readDurableStorageIndexStrict(cfg);
+              if (idx.allocations[existingTaskAlloc.allocationId]) {
+                idx.allocations[existingTaskAlloc.allocationId].contributingWorks = list;
+                saveDurableStorageIndex(cfg, idx);
+              }
+            });
           }
         }
       }
@@ -2520,11 +2645,13 @@ export function recordWorkResultRef(
     if (!refs.includes(resultRef)) refs.push(resultRef);
     meta.resultRefs = refs;
     atomicWriteJson(metaPath, meta);
-    const idx = readDurableStorageIndexStrict(cfg);
-    if (idx.allocations[existing.allocationId]) {
-      idx.allocations[existing.allocationId].resultRefs = refs;
-      saveDurableStorageIndex(cfg, idx);
-    }
+    withDurableStorageIndexLock(cfg, () => {
+      const idx = readDurableStorageIndexStrict(cfg);
+      if (idx.allocations[existing.allocationId]) {
+        idx.allocations[existing.allocationId].resultRefs = refs;
+        saveDurableStorageIndex(cfg, idx);
+      }
+    });
     return true;
   } catch {
     return false;
@@ -2597,8 +2724,10 @@ export function finalizeTaskWorkDir(
   );
   if (!existing || !isWithinRoot(loaded.paths.work, existing.path)) {
     try {
-      const idx = readDurableStorageIndexStrict(cfg);
-      if (closeTaskScratches(idx)) saveDurableStorageIndex(cfg, idx);
+      withDurableStorageIndexLock(cfg, () => {
+        const idx = readDurableStorageIndexStrict(cfg);
+        if (closeTaskScratches(idx)) saveDurableStorageIndex(cfg, idx);
+      });
     } catch {}
     return {finalized: false};
   }
@@ -2621,14 +2750,16 @@ export function finalizeTaskWorkDir(
         ? null
         : new Date(nowMs + (meta.retention === 'ephemeral' ? 7 : 30) * 86_400_000).toISOString();
     atomicWriteJson(metaPath, meta);
-    const idx = readDurableStorageIndexStrict(cfg);
-    if (idx.allocations[existing.allocationId]) {
-      idx.allocations[existing.allocationId].state = 'closed';
-      idx.allocations[existing.allocationId].closedAtUtc = closedAtUtc;
-      idx.allocations[existing.allocationId].reviewAfterUtc = meta.reviewAfterUtc;
-    }
-    closeTaskScratches(idx);
-    saveDurableStorageIndex(cfg, idx);
+    withDurableStorageIndexLock(cfg, () => {
+      const idx = readDurableStorageIndexStrict(cfg);
+      if (idx.allocations[existing.allocationId]) {
+        idx.allocations[existing.allocationId].state = 'closed';
+        idx.allocations[existing.allocationId].closedAtUtc = closedAtUtc;
+        idx.allocations[existing.allocationId].reviewAfterUtc = meta.reviewAfterUtc;
+      }
+      closeTaskScratches(idx);
+      saveDurableStorageIndex(cfg, idx);
+    });
     return {
       finalized: true,
       workDir: existing.path,

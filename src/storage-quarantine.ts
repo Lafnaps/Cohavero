@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash, randomBytes} from 'node:crypto';
-import {execFileSync} from 'node:child_process';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import type {Config} from './config.ts';
 import {
   assertNoReparseInChain,
+  compactLaneCacheSegment,
   compactProjectCacheSegment,
   isValidSingleStorageSegment,
   isWithinStorageRoot,
@@ -15,15 +17,14 @@ import {
   type ValidatedStoragePaths,
 } from './storage-routing.ts';
 
+const execFileAsync = promisify(execFile);
+
 export const DEFAULT_MIN_CLOSED_AGE_DAYS = 7;
 export const DEFAULT_QUARANTINE_TTL_DAYS = 14;
 export const DEFAULT_MAX_QUARANTINE_BYTES = 100 * 1024 * 1024 * 1024; // 100 GiB
 export const QUARANTINE_DIR_NAME = '_quarantine';
 
-const FULL_HASH_MAX_FILES = 2_000;
-const FULL_HASH_MAX_BYTES = 256 * 1024 * 1024;
-const SAMPLE_HASH_MAX_FILES = 64;
-const SAMPLE_HASH_MAX_BYTES = 64 * 1024 * 1024;
+const FULL_PER_FILE_LIST_MAX = 2_000;
 const MAX_QUARANTINE_WALK_ENTRIES = 1_000_000;
 const YIELD_EVERY_OPS = 64;
 const MAX_JOURNAL_LINES = 2_000;
@@ -58,8 +59,9 @@ export interface QuarantineManifestEntry {
   dirs: number;
   bytes: number;
   maxActivityUtc: string;
-  verificationMode: 'full_sha256' | 'sampled_sha256_plus_tree';
+  verificationMode: 'full_content_sha256' | 'full_sha256' | 'sampled_sha256_plus_tree';
   treeSha256: string;
+  contentSha256?: string;
   fileHashes: QuarantineFileHash[];
 }
 
@@ -97,6 +99,8 @@ export interface QuarantineBarriers {
   activeWorkIds?: ReadonlySet<string>;
   activeConversationIds?: ReadonlySet<string>;
   shouldStop?: () => boolean;
+  /** Re-queries authoritative live activity barriers immediately before destructive rename. */
+  refreshBarriers?: () => QuarantineBarriers;
 }
 
 export interface QuarantinePolicyOptions {
@@ -109,6 +113,12 @@ export interface QuarantinePolicyOptions {
   projectKey?: string;
   allocationIds?: readonly string[];
   barriers?: QuarantineBarriers;
+  /** Internal fault-injection hooks for rollback/concurrency testing only. */
+  _testHooks?: {
+    afterHashingBeforeRecheck?: () => void | Promise<void>;
+    afterRenameBeforePersist?: () => void;
+    beforeReverseRename?: () => void;
+  };
 }
 
 export interface QuarantinePlanResult {
@@ -145,6 +155,7 @@ export interface QuarantineApplyResult {
     expiresAtUtc: string;
     verificationMode: QuarantineManifestEntry['verificationMode'];
     treeSha256: string;
+    contentSha256: string;
   }>;
   skipped: Array<{allocationId: string; path: string; reason: string}>;
   errors: Array<{allocationId: string; path: string; error: string}>;
@@ -164,6 +175,7 @@ export interface QuarantineRestoreResult {
   bytes: number;
   verifiedFileHashes: number;
   treeSha256: string;
+  contentSha256?: string;
   restoredAtUtc: string;
 }
 
@@ -201,6 +213,7 @@ export interface QuarantineListItem {
   bytes: number;
   verificationMode: QuarantineManifestEntry['verificationMode'];
   treeSha256: string;
+  contentSha256?: string;
   payloadExists: boolean;
 }
 
@@ -219,6 +232,20 @@ export interface QuarantineStatusSummary {
 function normPath(p: string): string {
   const full = path.resolve(p).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? full.toLowerCase() : full;
+}
+
+function eqSegment(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function hasNormalizedPath(set: ReadonlySet<string> | undefined, candidate: string): boolean {
+  if (!set || set.size === 0) return false;
+  const target = normPath(candidate);
+  if (set.has(target)) return true;
+  for (const entry of set) {
+    if (normPath(entry) === target) return true;
+  }
+  return false;
 }
 
 function yieldLoop(): Promise<void> {
@@ -259,11 +286,11 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function queryLiveProcessStartMs(pid: number): number | null {
+async function queryLiveProcessStartMsAsync(pid: number): Promise<number | null> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   if (process.platform === 'win32') {
     try {
-      const out = execFileSync(
+      const {stdout} = await execFileAsync(
         'powershell.exe',
         [
           '-NoProfile',
@@ -272,8 +299,8 @@ function queryLiveProcessStartMs(pid: number): number | null {
           `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() }`,
         ],
         {encoding: 'utf8', timeout: 2500, windowsHide: true},
-      ).trim();
-      const ms = Number(out);
+      );
+      const ms = Number(String(stdout || '').trim());
       return Number.isFinite(ms) && ms > 0 ? ms : null;
     } catch {
       return null;
@@ -283,12 +310,12 @@ function queryLiveProcessStartMs(pid: number): number | null {
 }
 
 /**
- * Fail-closed check for whether a recorded child process may still be alive.
+ * Non-blocking fail-closed check for whether a recorded child process may still be alive.
  * Dead PID (ESRCH) -> false. Live PID with matching start time OR unverifiable identity -> true.
  */
-export function isRecordedChildPossiblyAlive(
+export async function isRecordedChildPossiblyAliveAsync(
   rec: Pick<StorageAllocationRecord, 'childPid' | 'childIdentityStatus' | 'childStartUtc'>,
-): boolean {
+): Promise<boolean> {
   const pid = rec.childPid;
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
   if (!isPidAlive(pid)) return false;
@@ -297,12 +324,10 @@ export function isRecordedChildPossiblyAlive(
   }
   const expectedMs = Date.parse(rec.childStartUtc);
   if (!Number.isFinite(expectedMs)) return true;
-  const liveStartMs = queryLiveProcessStartMs(pid);
+  const liveStartMs = await queryLiveProcessStartMsAsync(pid);
   if (liveStartMs === null) {
-    // Cannot disprove PID match -> fail closed.
     return true;
   }
-  // Same process if OS start time is within 10 seconds of recorded start time.
   return Math.abs(liveStartMs - expectedMs) <= 10_000;
 }
 
@@ -337,7 +362,6 @@ async function withQuarantineLock<T>(
 
   let acquired = tryAcquire();
   if (!acquired) {
-    // Recover stale lock ONLY if lock is older than STALE_LOCK_MS and owning PID is confirmed dead.
     try {
       const st = fs.lstatSync(lockFile);
       if (!st.isSymbolicLink() && Date.now() - st.mtimeMs >= STALE_LOCK_MS) {
@@ -416,37 +440,56 @@ function saveQuarantineIndex(quarantineRoot: string, index: QuarantineIndexFile)
   atomicWriteJson(quarantineIndexPath(quarantineRoot), index);
 }
 
+function isValidQuarantineEntryId(raw: unknown): raw is string {
+  return typeof raw === 'string' && raw.length >= 4 && raw.length <= 160 && isValidSingleStorageSegment(raw);
+}
+
 /**
- * Strictly verify that candidatePath is a managed leaf inside <cacheRoot>/<projectKey>/(_runs|_scratch)/...
- * Never allows the project root, _runs/_scratch container itself, Work, Archives, or any outside path.
+ * Strictly verify that candidatePath matches the exact 2-segment allocator leaf layout:
+ * - normal:  <cacheRoot>/<projectKey>/(_runs|_scratch)/<laneKey>/<leaf>
+ * - compact: <cacheRoot>/p-<8hex>/(_runs|_scratch)/l-<8hex>/<leaf>
+ * Never accepts project roots, _runs/_scratch containers, 1-segment lane containers, Work, or outside paths.
  */
 export function isStrictManagedCacheLeaf(
   cacheRoot: string,
   projectKey: string,
+  laneKey: string,
   dataClass: StorageAllocationRecord['dataClass'],
   candidatePath: string,
 ): boolean {
   if (dataClass !== 'cache_run_temp' && dataClass !== 'cache_task_scratch') return false;
-  if (!isValidSingleStorageSegment(projectKey)) return false;
+  if (!isValidSingleStorageSegment(projectKey) || !isValidSingleStorageSegment(laneKey)) return false;
   const container = dataClass === 'cache_run_temp' ? '_runs' : '_scratch';
   const resolvedCandidate = path.resolve(candidatePath);
-  const allowedProjectBuckets = [projectKey, compactProjectCacheSegment(projectKey)];
-  for (const bucket of allowedProjectBuckets) {
-    const expectedBase = path.resolve(cacheRoot, bucket, container);
+  const compactProj = compactProjectCacheSegment(projectKey);
+  const compactLane = compactLaneCacheSegment(laneKey);
+
+  const allowedLayouts: Array<[string, string]> = [
+    [projectKey, laneKey],
+    [compactProj, compactLane],
+  ];
+
+  for (const [projBucket, expectedLane] of allowedLayouts) {
+    const expectedBase = path.resolve(cacheRoot, projBucket, container);
     if (!isWithinStorageRoot(expectedBase, resolvedCandidate)) continue;
     const rel = path.relative(expectedBase, resolvedCandidate);
     if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
     const segments = rel.split(path.sep).filter(Boolean);
-    if (segments.length >= 1 && segments.length <= 2 && segments.every((seg) => isValidSingleStorageSegment(seg))) {
-      return true;
-    }
+    if (segments.length !== 2) continue;
+    if (!eqSegment(segments[0], expectedLane)) continue;
+    if (!isValidSingleStorageSegment(segments[1])) continue;
+    return true;
   }
   return false;
 }
 
-function verifyManagedMetaFile(
+/**
+ * Verify complete identity & lifecycle parity between a durable storage-index record
+ * and the on-disk workspace-meta.json inside the managed directory.
+ */
+export function verifyManagedMetaFile(
   rec: StorageAllocationRecord,
-  storage: ValidatedStoragePaths,
+  storage: Pick<ValidatedStoragePaths, 'hostName'>,
 ): {ok: true} | {ok: false; reason: string} {
   const metaPath = path.join(rec.path, 'workspace-meta.json');
   try {
@@ -457,14 +500,25 @@ function verifyManagedMetaFile(
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.version !== 1) {
       return {ok: false, reason: 'meta_invalid_schema'};
     }
+    const pidMatch =
+      typeof raw.projectId === 'string' &&
+      raw.projectId.toLowerCase() === String(rec.projectId || '').toLowerCase();
+    const taskMatch = (raw.taskId ?? null) === (rec.taskKey ?? null);
+    const workMatch = (raw.workId ?? null) === (rec.workId ?? null);
     if (
       raw.allocationId !== rec.allocationId ||
       raw.host !== storage.hostName ||
-      raw.projectId !== rec.projectId ||
+      !pidMatch ||
       raw.projectKey !== rec.projectKey ||
+      raw.entityId !== rec.entityId ||
+      raw.laneKey !== rec.laneKey ||
+      raw.conversationId !== rec.conversationId ||
+      raw.runId !== rec.runId ||
       raw.dataClass !== rec.dataClass ||
       raw.state !== rec.state ||
-      (raw.closedAtUtc ?? null) !== (rec.closedAtUtc ?? null)
+      (raw.closedAtUtc ?? null) !== (rec.closedAtUtc ?? null) ||
+      !taskMatch ||
+      !workMatch
     ) {
       return {ok: false, reason: 'meta_field_mismatch'};
     }
@@ -474,8 +528,59 @@ function verifyManagedMetaFile(
   }
 }
 
+function verifyDiskQuarantineManifest(
+  entryDir: string,
+  qid: string,
+  storage: Pick<ValidatedStoragePaths, 'hostName' | 'cache'>,
+): {ok: true; manifest: QuarantineManifestEntry; payloadPath: string} | {ok: false; status: number; code: string; reason: string} {
+  const manifestPath = path.join(entryDir, 'quarantine-manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return {ok: false, status: 404, code: 'QUARANTINE_NOT_FOUND', reason: `Quarantine manifest not found: ${qid}`};
+  }
+  try {
+    assertNoReparseInChain(manifestPath);
+  } catch (err: any) {
+    return {ok: false, status: 409, code: 'QUARANTINE_MANIFEST_INVALID', reason: String(err?.message || err)};
+  }
+  let manifest: QuarantineManifestEntry;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as QuarantineManifestEntry;
+  } catch {
+    return {ok: false, status: 409, code: 'QUARANTINE_MANIFEST_INVALID', reason: 'Quarantine manifest JSON is unreadable'};
+  }
+  if (
+    !manifest ||
+    typeof manifest !== 'object' ||
+    manifest.version !== 1 ||
+    manifest.quarantineId !== qid ||
+    manifest.host !== storage.hostName ||
+    (manifest.dataClass !== 'cache_run_temp' && manifest.dataClass !== 'cache_task_scratch') ||
+    typeof manifest.allocationId !== 'string' ||
+    !manifest.allocationId ||
+    typeof manifest.projectKey !== 'string' ||
+    typeof manifest.laneKey !== 'string' ||
+    typeof manifest.originalPath !== 'string'
+  ) {
+    return {ok: false, status: 409, code: 'QUARANTINE_MANIFEST_INVALID', reason: 'Quarantine manifest ownership or schema mismatch'};
+  }
+  if (!isStrictManagedCacheLeaf(storage.cache, manifest.projectKey, manifest.laneKey, manifest.dataClass, manifest.originalPath)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'QUARANTINE_OUTSIDE_SCOPE',
+      reason: 'Manifest original path is outside managed cache boundaries',
+    };
+  }
+  const expectedPayload = path.join(entryDir, 'payload');
+  if (normPath(manifest.quarantinedPath) !== normPath(expectedPayload) || !fs.existsSync(expectedPayload)) {
+    return {ok: false, status: 409, code: 'QUARANTINE_PAYLOAD_MISSING', reason: 'Quarantined payload directory is missing'};
+  }
+  return {ok: true, manifest, payloadPath: expectedPayload};
+}
+
 interface SubtreeInspection {
   walkComplete: boolean;
+  stoppedEarly: boolean;
   hasReparsePoint: boolean;
   files: number;
   dirs: number;
@@ -485,13 +590,17 @@ interface SubtreeInspection {
   entries: Array<{relPath: string; fullPath: string; bytes: number}>;
 }
 
-async function inspectSubtreeForQuarantine(rootPath: string): Promise<SubtreeInspection> {
+async function inspectSubtreeForQuarantine(
+  rootPath: string,
+  shouldStop?: () => boolean,
+): Promise<SubtreeInspection> {
   const fullRoot = path.resolve(rootPath);
   assertNoReparseInChain(fullRoot);
   const rootStat = await fs.promises.lstat(fullRoot);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     return {
       walkComplete: false,
+      stoppedEarly: false,
       hasReparsePoint: rootStat.isSymbolicLink(),
       files: 0,
       dirs: 0,
@@ -508,12 +617,18 @@ async function inspectSubtreeForQuarantine(rootPath: string): Promise<SubtreeIns
   let maxActivityMs = rootStat.mtimeMs;
   let hasReparsePoint = false;
   let walkComplete = true;
+  let stoppedEarly = false;
   let visited = 0;
   let opsSinceYield = 0;
   const entries: Array<{relPath: string; fullPath: string; bytes: number}> = [];
 
   const stack: string[] = [fullRoot];
   while (stack.length > 0) {
+    if (shouldStop?.()) {
+      stoppedEarly = true;
+      walkComplete = false;
+      break;
+    }
     const dir = stack.pop()!;
     let dh: fs.Dir;
     try {
@@ -533,6 +648,11 @@ async function inspectSubtreeForQuarantine(rootPath: string): Promise<SubtreeIns
         if (opsSinceYield >= YIELD_EVERY_OPS) {
           opsSinceYield = 0;
           await yieldLoop();
+          if (shouldStop?.()) {
+            stoppedEarly = true;
+            walkComplete = false;
+            break;
+          }
         }
         const entryPath = path.join(dir, dirent.name);
         let st: fs.Stats;
@@ -557,7 +677,6 @@ async function inspectSubtreeForQuarantine(rootPath: string): Promise<SubtreeIns
           const relPath = path.relative(fullRoot, entryPath).split(path.sep).join('/');
           entries.push({relPath, fullPath: entryPath, bytes: st.size});
         } else {
-          // Special device / FIFO / socket -> fail closed.
           walkComplete = false;
           break;
         }
@@ -565,7 +684,7 @@ async function inspectSubtreeForQuarantine(rootPath: string): Promise<SubtreeIns
     } catch {
       walkComplete = false;
     }
-    if (!walkComplete || hasReparsePoint) break;
+    if (!walkComplete || hasReparsePoint || stoppedEarly) break;
   }
 
   entries.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
@@ -576,6 +695,7 @@ async function inspectSubtreeForQuarantine(rootPath: string): Promise<SubtreeIns
 
   return {
     walkComplete,
+    stoppedEarly,
     hasReparsePoint,
     files,
     dirs,
@@ -586,81 +706,123 @@ async function inspectSubtreeForQuarantine(rootPath: string): Promise<SubtreeIns
   };
 }
 
-async function hashFileSha256(filePath: string): Promise<string> {
+async function hashFileSha256(filePath: string, shouldStop?: () => boolean): Promise<string> {
   return new Promise((resolve, reject) => {
     const h = createHash('sha256');
     const rs = fs.createReadStream(filePath);
-    rs.on('data', (chunk) => h.update(chunk));
-    rs.on('error', reject);
-    rs.on('end', () => resolve(h.digest('hex')));
+    let aborted = false;
+    rs.on('data', (chunk) => {
+      if (shouldStop?.()) {
+        aborted = true;
+        rs.destroy();
+        reject(Object.assign(new Error('Operation cancelled by Stop/shutdown'), {status: 409, code: 'STOPPED'}));
+        return;
+      }
+      h.update(chunk);
+    });
+    rs.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
+    rs.on('end', () => {
+      if (!aborted) resolve(h.digest('hex'));
+    });
   });
 }
 
-async function computeFileHashes(
+/**
+ * Streams 100% of regular files in sorted relPath order into a single cumulative contentSha256,
+ * guaranteeing complete SHA-256 content verification regardless of directory size or file count.
+ */
+async function computeFullContentDigest(
   inspection: SubtreeInspection,
-): Promise<{verificationMode: QuarantineManifestEntry['verificationMode']; fileHashes: QuarantineFileHash[]}> {
-  const fullMode =
-    inspection.files <= FULL_HASH_MAX_FILES && inspection.bytes <= FULL_HASH_MAX_BYTES;
-  const selected: Array<{relPath: string; fullPath: string; bytes: number}> = [];
-  if (fullMode) {
-    selected.push(...inspection.entries);
-  } else {
-    // Always hash workspace-meta.json plus representative boundary files within cap.
-    const picked = new Set<string>();
-    const addIfRoom = (
-      item: {relPath: string; fullPath: string; bytes: number} | undefined,
-      budget: {bytes: number},
-    ) => {
-      if (!item || picked.has(item.relPath)) return;
-      if (selected.length >= SAMPLE_HASH_MAX_FILES) return;
-      if (budget.bytes + item.bytes > SAMPLE_HASH_MAX_BYTES && selected.length > 0) return;
-      picked.add(item.relPath);
-      selected.push(item);
-      budget.bytes += item.bytes;
-    };
-    const budget = {bytes: 0};
-    addIfRoom(
-      inspection.entries.find((e) => e.relPath === 'workspace-meta.json'),
-      budget,
-    );
-    for (const item of inspection.entries.slice(0, 20)) addIfRoom(item, budget);
-    for (const item of inspection.entries.slice(-20)) addIfRoom(item, budget);
-    const bySize = [...inspection.entries].sort((a, b) => b.bytes - a.bytes);
-    for (const item of bySize.slice(0, 24)) addIfRoom(item, budget);
+  shouldStop?: () => boolean,
+): Promise<{
+  verificationMode: 'full_content_sha256';
+  contentSha256: string;
+  fileHashes: QuarantineFileHash[];
+  verifiedFileCount: number;
+}> {
+  const aggregate = createHash('sha256');
+  const recordIndividual = inspection.entries.length <= FULL_PER_FILE_LIST_MAX;
+  const fileHashes: QuarantineFileHash[] = [];
+  let ops = 0;
+
+  for (const item of inspection.entries) {
+    if (shouldStop?.()) {
+      throw Object.assign(new Error('Operation cancelled by Stop/shutdown'), {status: 409, code: 'STOPPED'});
+    }
+    const sha256 = await hashFileSha256(item.fullPath, shouldStop);
+    aggregate.update(`${item.relPath}\0${item.bytes}\0${sha256}\n`);
+    if (recordIndividual) {
+      fileHashes.push({relPath: item.relPath, bytes: item.bytes, sha256});
+    }
+    ops++;
+    if (ops % 32 === 0) await yieldLoop();
   }
 
-  const fileHashes: QuarantineFileHash[] = [];
-  for (const item of selected) {
-    const sha256 = await hashFileSha256(item.fullPath);
-    fileHashes.push({relPath: item.relPath, bytes: item.bytes, sha256});
-  }
   return {
-    verificationMode: fullMode ? 'full_sha256' : 'sampled_sha256_plus_tree',
+    verificationMode: 'full_content_sha256',
+    contentSha256: aggregate.digest('hex'),
     fileHashes,
+    verifiedFileCount: inspection.entries.length,
   };
 }
 
-function resolveEffectivePolicy(storage: ValidatedStoragePaths, options: QuarantinePolicyOptions) {
+/**
+ * Resolve effective quarantine limits while enforcing trusted policy protective bounds:
+ * - minClosedAgeDays cannot be weakened below trusted policy minimum.
+ * - quarantineTtlDays cannot be shortened below trusted policy minimum.
+ * - maxQuarantineBytes cannot exceed trusted policy maximum.
+ */
+export function resolveEffectiveQuarantinePolicy(
+  storage: Pick<ValidatedStoragePaths, 'policy'>,
+  options: Pick<QuarantinePolicyOptions, 'minClosedAgeDays' | 'quarantineTtlDays' | 'maxQuarantineBytes'> = {},
+): {minClosedAgeDays: number; quarantineTtlDays: number; maxQuarantineBytes: number} {
   const p = storage.policy?.quarantine;
-  const minClosedAgeDays = Math.max(
-    1,
-    Math.floor(options.minClosedAgeDays ?? p?.minClosedAgeDays ?? DEFAULT_MIN_CLOSED_AGE_DAYS),
-  );
-  const quarantineTtlDays = Math.max(
-    1,
-    Math.floor(options.quarantineTtlDays ?? p?.quarantineTtlDays ?? DEFAULT_QUARANTINE_TTL_DAYS),
-  );
-  const maxQuarantineBytes = Math.max(
-    1,
-    Math.floor(options.maxQuarantineBytes ?? p?.maxQuarantineBytes ?? DEFAULT_MAX_QUARANTINE_BYTES),
-  );
-  return {minClosedAgeDays, quarantineTtlDays, maxQuarantineBytes};
+  const policyMinAge = Math.max(1, Math.floor(p?.minClosedAgeDays ?? DEFAULT_MIN_CLOSED_AGE_DAYS));
+  const policyTtl = Math.max(1, Math.floor(p?.quarantineTtlDays ?? DEFAULT_QUARANTINE_TTL_DAYS));
+  const policyMaxBytes = Math.max(1, Math.floor(p?.maxQuarantineBytes ?? DEFAULT_MAX_QUARANTINE_BYTES));
+
+  const reqMinAge =
+    options.minClosedAgeDays !== undefined && Number.isFinite(options.minClosedAgeDays)
+      ? Math.max(1, Math.floor(options.minClosedAgeDays))
+      : policyMinAge;
+  const reqTtl =
+    options.quarantineTtlDays !== undefined && Number.isFinite(options.quarantineTtlDays)
+      ? Math.max(1, Math.floor(options.quarantineTtlDays))
+      : policyTtl;
+  const reqMaxBytes =
+    options.maxQuarantineBytes !== undefined && Number.isFinite(options.maxQuarantineBytes)
+      ? Math.max(1, Math.floor(options.maxQuarantineBytes))
+      : policyMaxBytes;
+
+  return {
+    minClosedAgeDays: Math.max(policyMinAge, reqMinAge),
+    quarantineTtlDays: Math.max(policyTtl, reqTtl),
+    maxQuarantineBytes: Math.min(policyMaxBytes, reqMaxBytes),
+  };
 }
 
 function samePhysicalVolume(a: string, b: string): boolean {
   const ra = path.parse(path.resolve(a)).root.toLowerCase();
   const rb = path.parse(path.resolve(b)).root.toLowerCase();
   return ra.length > 0 && ra === rb;
+}
+
+function checkLiveBarriers(rec: StorageAllocationRecord, barriers: QuarantineBarriers): string | null {
+  if (barriers.activeRunIds?.has(rec.runId) || hasNormalizedPath(barriers.activePaths, rec.path)) {
+    return 'active_lane_run';
+  }
+  if (
+    (rec.workId && barriers.activeWorkIds?.has(rec.workId)) ||
+    (rec.taskKey && barriers.activeWorkIds?.has(rec.taskKey))
+  ) {
+    return 'active_work';
+  }
+  if (rec.conversationId && barriers.activeConversationIds?.has(rec.conversationId)) {
+    return 'active_conversation';
+  }
+  return null;
 }
 
 async function evaluateAllocationCandidate(
@@ -700,20 +862,12 @@ async function evaluateAllocationCandidate(
   if (rec.state !== 'closed' && rec.state !== 'closed_error') {
     return {candidate: {...baseCandidate, blockedReason: `state_${rec.state}`}, inspection: null};
   }
-  if (!isStrictManagedCacheLeaf(storage.cache, rec.projectKey, rec.dataClass, rec.path)) {
+  if (!isStrictManagedCacheLeaf(storage.cache, rec.projectKey, rec.laneKey, rec.dataClass, rec.path)) {
     return {candidate: {...baseCandidate, blockedReason: 'path_outside_managed_cache'}, inspection: null};
   }
-  if (barriers.activeRunIds?.has(rec.runId) || barriers.activePaths?.has(normPath(rec.path))) {
-    return {candidate: {...baseCandidate, blockedReason: 'active_lane_run'}, inspection: null};
-  }
-  if (
-    (rec.workId && barriers.activeWorkIds?.has(rec.workId)) ||
-    (rec.taskKey && barriers.activeWorkIds?.has(rec.taskKey))
-  ) {
-    return {candidate: {...baseCandidate, blockedReason: 'active_work'}, inspection: null};
-  }
-  if (rec.conversationId && barriers.activeConversationIds?.has(rec.conversationId)) {
-    return {candidate: {...baseCandidate, blockedReason: 'active_conversation'}, inspection: null};
+  const barrierReason = checkLiveBarriers(rec, barriers);
+  if (barrierReason) {
+    return {candidate: {...baseCandidate, blockedReason: barrierReason}, inspection: null};
   }
   if (!fs.existsSync(rec.path)) {
     return {candidate: {...baseCandidate, blockedReason: 'path_missing'}, inspection: null};
@@ -731,11 +885,11 @@ async function evaluateAllocationCandidate(
   if (!Number.isFinite(closedAtMs)) {
     return {candidate: {...baseCandidate, blockedReason: 'missing_closed_timestamp'}, inspection: null};
   }
-  if (isRecordedChildPossiblyAlive(rec)) {
+  if (await isRecordedChildPossiblyAliveAsync(rec)) {
     return {candidate: {...baseCandidate, blockedReason: 'live_child_process'}, inspection: null};
   }
 
-  const inspection = await inspectSubtreeForQuarantine(rec.path);
+  const inspection = await inspectSubtreeForQuarantine(rec.path, barriers.shouldStop);
   const effectiveLatestMs = Math.max(closedAtMs, inspection.maxActivityMs);
   const ageMs = now - effectiveLatestMs;
   const ageDays = Math.round((Math.max(0, ageMs) / 86_400_000) * 100) / 100;
@@ -748,6 +902,9 @@ async function evaluateAllocationCandidate(
     bytes: inspection.bytes,
   };
 
+  if (inspection.stoppedEarly) {
+    return {candidate: {...populated, blockedReason: 'stopped'}, inspection};
+  }
   if (inspection.hasReparsePoint) {
     return {candidate: {...populated, blockedReason: 'reparse_inside_target'}, inspection};
   }
@@ -771,6 +928,7 @@ export async function planManagedCacheQuarantine(
   const loaded = loadValidatedStoragePaths(cfg, {
     hostNameOverride: options.hostNameOverride,
     allowCustomRoots: options.allowCustomRoots,
+    minFreeBytes: 0,
   });
   if (!loaded.ok) {
     throw Object.assign(new Error(loaded.warning || `Storage policy unavailable (${loaded.reason})`), {
@@ -780,7 +938,7 @@ export async function planManagedCacheQuarantine(
   }
   const storage = loaded.paths;
   const now = options.now ?? Date.now();
-  const {minClosedAgeDays, quarantineTtlDays, maxQuarantineBytes} = resolveEffectivePolicy(storage, options);
+  const {minClosedAgeDays, quarantineTtlDays, maxQuarantineBytes} = resolveEffectiveQuarantinePolicy(storage, options);
   const minClosedAgeMs = minClosedAgeDays * 86_400_000;
   const quarantineRoot = quarantineRootForStorage(storage);
   const qIndex = readQuarantineIndex(quarantineRoot);
@@ -794,6 +952,7 @@ export async function planManagedCacheQuarantine(
   const barriers = options.barriers ?? {};
   const candidates: QuarantineCandidate[] = [];
   let stoppedEarly = false;
+  let simulatedUsedBytes = currentQuarantineBytes;
 
   const allocs = Object.values(index.allocations)
     .filter((rec) => rec.dataClass === 'cache_run_temp' || rec.dataClass === 'cache_task_scratch')
@@ -808,7 +967,20 @@ export async function planManagedCacheQuarantine(
       break;
     }
     const {candidate} = await evaluateAllocationCandidate(rec, storage, now, minClosedAgeMs, barriers);
-    candidates.push(candidate);
+    if (candidate.blockedReason === 'stopped') {
+      stoppedEarly = true;
+      break;
+    }
+    if (candidate.eligible) {
+      if (simulatedUsedBytes + candidate.bytes > maxQuarantineBytes) {
+        candidates.push({...candidate, eligible: false, blockedReason: 'quarantine_budget_exceeded'});
+      } else {
+        simulatedUsedBytes += candidate.bytes;
+        candidates.push(candidate);
+      }
+    } else {
+      candidates.push(candidate);
+    }
   }
 
   const eligible = candidates.filter((c) => c.eligible);
@@ -838,6 +1010,7 @@ export async function executeManagedCacheQuarantine(
   const loaded = loadValidatedStoragePaths(cfg, {
     hostNameOverride: options.hostNameOverride,
     allowCustomRoots: options.allowCustomRoots,
+    minFreeBytes: 0,
   });
   if (!loaded.ok) {
     throw Object.assign(new Error(loaded.warning || `Storage policy unavailable (${loaded.reason})`), {
@@ -847,10 +1020,10 @@ export async function executeManagedCacheQuarantine(
   }
   const storage = loaded.paths;
   const now = options.now ?? Date.now();
-  const {minClosedAgeDays, quarantineTtlDays, maxQuarantineBytes} = resolveEffectivePolicy(storage, options);
+  const {minClosedAgeDays, quarantineTtlDays, maxQuarantineBytes} = resolveEffectiveQuarantinePolicy(storage, options);
   const minClosedAgeMs = minClosedAgeDays * 86_400_000;
   const quarantineRoot = quarantineRootForStorage(storage);
-  const barriers = options.barriers ?? {};
+  const initialBarriers = options.barriers ?? {};
 
   return withQuarantineLock(cfg, async () => {
     fs.mkdirSync(quarantineRoot, {recursive: true});
@@ -878,11 +1051,13 @@ export async function executeManagedCacheQuarantine(
     let totalQuarantinedBytes = 0;
 
     for (const initialRec of allocs) {
-      if (barriers.shouldStop?.()) {
+      const liveBarriers0 = initialBarriers.refreshBarriers ? initialBarriers.refreshBarriers() : initialBarriers;
+      const shouldStop = liveBarriers0.shouldStop ?? initialBarriers.shouldStop;
+      if (shouldStop?.()) {
         stoppedEarly = true;
         break;
       }
-      // Re-read fresh record under lock right before quarantine.
+
       const freshIndex = readDurableStorageIndexStrict(cfg);
       const rec = freshIndex.allocations[initialRec.allocationId];
       if (!rec) {
@@ -894,7 +1069,11 @@ export async function executeManagedCacheQuarantine(
         continue;
       }
 
-      const firstPass = await evaluateAllocationCandidate(rec, storage, now, minClosedAgeMs, barriers);
+      const firstPass = await evaluateAllocationCandidate(rec, storage, now, minClosedAgeMs, liveBarriers0);
+      if (firstPass.candidate.blockedReason === 'stopped') {
+        stoppedEarly = true;
+        break;
+      }
       if (!firstPass.candidate.eligible || !firstPass.inspection) {
         skipped.push({
           allocationId: rec.allocationId,
@@ -914,10 +1093,19 @@ export async function executeManagedCacheQuarantine(
       }
 
       try {
-        const {verificationMode, fileHashes} = await computeFileHashes(firstPass.inspection);
+        const {verificationMode, contentSha256, fileHashes} = await computeFullContentDigest(
+          firstPass.inspection,
+          shouldStop,
+        );
 
-        // Re-verify immediately before rename that nothing mutated while hashing.
-        if (barriers.shouldStop?.()) {
+        if (options._testHooks?.afterHashingBeforeRecheck) {
+          await options._testHooks.afterHashingBeforeRecheck();
+        }
+
+        // Refresh authoritative live barriers right after async hashing and before rename!
+        const liveBarriers = initialBarriers.refreshBarriers ? initialBarriers.refreshBarriers() : initialBarriers;
+        const stopNow = liveBarriers.shouldStop ?? initialBarriers.shouldStop;
+        if (stopNow?.()) {
           stoppedEarly = true;
           break;
         }
@@ -927,7 +1115,25 @@ export async function executeManagedCacheQuarantine(
           skipped.push({allocationId: rec.allocationId, path: rec.path, reason: 'index_changed_during_recheck'});
           continue;
         }
-        const recheck = await inspectSubtreeForQuarantine(rec.path);
+        const liveBarrierReason = checkLiveBarriers(recheckRec, liveBarriers);
+        if (liveBarrierReason) {
+          skipped.push({allocationId: rec.allocationId, path: rec.path, reason: liveBarrierReason});
+          continue;
+        }
+        if (await isRecordedChildPossiblyAliveAsync(recheckRec)) {
+          skipped.push({allocationId: rec.allocationId, path: rec.path, reason: 'live_child_process'});
+          continue;
+        }
+        const metaRecheck = verifyManagedMetaFile(recheckRec, storage);
+        if (!metaRecheck.ok) {
+          skipped.push({allocationId: rec.allocationId, path: rec.path, reason: metaRecheck.reason});
+          continue;
+        }
+        const recheck = await inspectSubtreeForQuarantine(rec.path, stopNow);
+        if (recheck.stoppedEarly) {
+          stoppedEarly = true;
+          break;
+        }
         if (
           !recheck.walkComplete ||
           recheck.hasReparsePoint ||
@@ -940,49 +1146,69 @@ export async function executeManagedCacheQuarantine(
           continue;
         }
 
+        // Final synchronous fence check immediately before irreversible rename.
+        const finalBarriers = initialBarriers.refreshBarriers ? initialBarriers.refreshBarriers() : liveBarriers;
+        if ((finalBarriers.shouldStop ?? stopNow)?.()) {
+          stoppedEarly = true;
+          break;
+        }
+        const finalBarrierReason = checkLiveBarriers(recheckRec, finalBarriers);
+        if (finalBarrierReason) {
+          skipped.push({allocationId: rec.allocationId, path: rec.path, reason: finalBarrierReason});
+          continue;
+        }
+
+        // Opaque bounded ASCII ID independent of Unicode/space characters in projectKey.
         const dateTag = new Date(now).toISOString().slice(0, 10).replace(/-/g, '');
-        const quarantineId = `q-${dateTag}-${rec.projectKey}-${rec.allocationId}-${randomBytes(3).toString('hex')}`;
+        const quarantineId = `q-${dateTag}-${randomBytes(6).toString('hex')}`;
         const entryDir = path.join(quarantineRoot, quarantineId);
         const payloadPath = path.join(entryDir, 'payload');
         const quarantinedAtUtc = new Date(now).toISOString();
         const expiresAtUtc = new Date(now + quarantineTtlDays * 86_400_000).toISOString();
 
+        const manifest: QuarantineManifestEntry = {
+          version: 1,
+          quarantineId,
+          allocationId: rec.allocationId,
+          host: storage.hostName,
+          projectId: rec.projectId,
+          projectKey: rec.projectKey,
+          laneKey: rec.laneKey,
+          entityId: rec.entityId,
+          conversationId: rec.conversationId,
+          runId: rec.runId,
+          dataClass: rec.dataClass as 'cache_run_temp' | 'cache_task_scratch',
+          originalPath: rec.path,
+          originalState: rec.state as 'closed' | 'closed_error',
+          originalClosedAtUtc: rec.closedAtUtc!,
+          quarantinedPath: payloadPath,
+          quarantinedAtUtc,
+          expiresAtUtc,
+          files: recheck.files,
+          dirs: recheck.dirs,
+          bytes: recheck.bytes,
+          maxActivityUtc: new Date(recheck.maxActivityMs).toISOString(),
+          verificationMode,
+          treeSha256: recheck.treeSha256,
+          contentSha256,
+          fileHashes,
+        };
+
         fs.mkdirSync(entryDir, {mode: 0o700});
         let moved = false;
+        let savedToQIndex = false;
         try {
           fs.renameSync(rec.path, payloadPath);
           moved = true;
 
-          const manifest: QuarantineManifestEntry = {
-            version: 1,
-            quarantineId,
-            allocationId: rec.allocationId,
-            host: storage.hostName,
-            projectId: rec.projectId,
-            projectKey: rec.projectKey,
-            laneKey: rec.laneKey,
-            entityId: rec.entityId,
-            conversationId: rec.conversationId,
-            runId: rec.runId,
-            dataClass: rec.dataClass as 'cache_run_temp' | 'cache_task_scratch',
-            originalPath: rec.path,
-            originalState: rec.state as 'closed' | 'closed_error',
-            originalClosedAtUtc: rec.closedAtUtc!,
-            quarantinedPath: payloadPath,
-            quarantinedAtUtc,
-            expiresAtUtc,
-            files: recheck.files,
-            dirs: recheck.dirs,
-            bytes: recheck.bytes,
-            maxActivityUtc: new Date(recheck.maxActivityMs).toISOString(),
-            verificationMode,
-            treeSha256: recheck.treeSha256,
-            fileHashes,
-          };
+          if (options._testHooks?.afterRenameBeforePersist) {
+            options._testHooks.afterRenameBeforePersist();
+          }
 
           atomicWriteJson(path.join(entryDir, 'quarantine-manifest.json'), manifest);
           qIndex.items[quarantineId] = manifest;
           saveQuarantineIndex(quarantineRoot, qIndex);
+          savedToQIndex = true;
 
           mutateDurableStorageIndex(cfg, (idx) => {
             const target = idx.allocations[rec.allocationId];
@@ -1005,6 +1231,7 @@ export async function executeManagedCacheQuarantine(
             bytes: recheck.bytes,
             expiresAtUtc,
             treeSha256: recheck.treeSha256,
+            contentSha256,
           });
 
           currentQuarantineBytes += recheck.bytes;
@@ -1021,23 +1248,94 @@ export async function executeManagedCacheQuarantine(
             expiresAtUtc,
             verificationMode,
             treeSha256: recheck.treeSha256,
+            contentSha256,
           });
         } catch (err: any) {
-          if (moved && !fs.existsSync(rec.path) && fs.existsSync(payloadPath)) {
-            try {
-              fs.renameSync(payloadPath, rec.path);
-            } catch {}
+          const persistErrMsg = String(err?.message || err);
+          let reverseRenameError: string | null = null;
+          if (moved && fs.existsSync(payloadPath)) {
+            if (options._testHooks?.beforeReverseRename) {
+              try {
+                options._testHooks.beforeReverseRename();
+              } catch {}
+            }
+            if (!fs.existsSync(rec.path)) {
+              try {
+                fs.renameSync(payloadPath, rec.path);
+              } catch (revErr: any) {
+                reverseRenameError = String(revErr?.message || revErr);
+              }
+            } else {
+              reverseRenameError = 'original_path_occupied';
+            }
           }
-          try {
-            fs.rmSync(entryDir, {recursive: true, force: true});
-          } catch {}
-          errors.push({
-            allocationId: rec.allocationId,
-            path: rec.path,
-            error: String(err?.message || err),
-          });
+
+          const payloadStillInQuarantine = fs.existsSync(payloadPath);
+          if (!payloadStillInQuarantine) {
+            // Safe cleanup ONLY when payload is confirmed absent from quarantine entryDir (never recursive rm!).
+            if (savedToQIndex) {
+              delete qIndex.items[quarantineId];
+              try {
+                saveQuarantineIndex(quarantineRoot, qIndex);
+              } catch {}
+            }
+            try {
+              const mp = path.join(entryDir, 'quarantine-manifest.json');
+              if (fs.existsSync(mp)) fs.unlinkSync(mp);
+            } catch {}
+            try {
+              fs.rmdirSync(entryDir);
+            } catch {}
+            errors.push({
+              allocationId: rec.allocationId,
+              path: rec.path,
+              error: persistErrMsg,
+            });
+          } else {
+            // CRITICAL SAFETY (G176-R1-01): Never delete an unrecovered payload!
+            // Preserve entryDir intact with manifest, recovery marker, and reconciled indexes so owner can restore.
+            try {
+              atomicWriteJson(path.join(entryDir, 'quarantine-manifest.json'), manifest);
+            } catch {}
+            try {
+              atomicWriteJson(path.join(entryDir, 'rollback-recovery.json'), {
+                version: 1,
+                recordedAtUtc: new Date().toISOString(),
+                quarantineId,
+                allocationId: rec.allocationId,
+                originalPath: rec.path,
+                payloadPath,
+                persistError: persistErrMsg,
+                reverseRenameError,
+                recoverableViaRestore: true,
+              });
+            } catch {}
+            try {
+              qIndex.items[quarantineId] = manifest;
+              saveQuarantineIndex(quarantineRoot, qIndex);
+            } catch {}
+            try {
+              mutateDurableStorageIndex(cfg, (idx) => {
+                const target = idx.allocations[rec.allocationId];
+                if (target) {
+                  target.state = 'quarantined';
+                  target.quarantineId = quarantineId;
+                  target.quarantinedAtUtc = quarantinedAtUtc;
+                }
+              });
+            } catch {}
+            errors.push({
+              allocationId: rec.allocationId,
+              path: rec.path,
+              error: `rollback_preserved_in_quarantine (${quarantineId}): ${persistErrMsg}${reverseRenameError ? `; reverse=${reverseRenameError}` : ''}`,
+            });
+          }
         }
       } catch (err: any) {
+        if (err?.code === 'STOPPED') {
+          stoppedEarly = true;
+          break;
+        }
         errors.push({
           allocationId: rec.allocationId,
           path: rec.path,
@@ -1068,6 +1366,7 @@ export function listQuarantinedItems(
   const loaded = loadValidatedStoragePaths(cfg, {
     hostNameOverride: options.hostNameOverride,
     allowCustomRoots: options.allowCustomRoots,
+    minFreeBytes: 0,
   });
   if (!loaded.ok) {
     return {
@@ -1084,7 +1383,7 @@ export function listQuarantinedItems(
   }
   const storage = loaded.paths;
   const now = options.now ?? Date.now();
-  const {minClosedAgeDays, quarantineTtlDays, maxQuarantineBytes} = resolveEffectivePolicy(storage, options);
+  const {minClosedAgeDays, quarantineTtlDays, maxQuarantineBytes} = resolveEffectiveQuarantinePolicy(storage);
   const quarantineRoot = quarantineRootForStorage(storage);
   let qIndex: QuarantineIndexFile;
   try {
@@ -1126,6 +1425,7 @@ export function listQuarantinedItems(
       bytes: b,
       verificationMode: m.verificationMode,
       treeSha256: m.treeSha256,
+      ...(m.contentSha256 ? {contentSha256: m.contentSha256} : {}),
       payloadExists,
     });
   }
@@ -1147,14 +1447,23 @@ export function listQuarantinedItems(
 export async function restoreQuarantinedItem(
   cfg: Config,
   quarantineId: string,
-  options: {now?: number; hostNameOverride?: string; allowCustomRoots?: boolean} = {},
+  options: {
+    now?: number;
+    hostNameOverride?: string;
+    allowCustomRoots?: boolean;
+    shouldStop?: () => boolean;
+  } = {},
 ): Promise<QuarantineRestoreResult> {
-  if (typeof quarantineId !== 'string' || !/^[a-zA-Z0-9._-]{4,120}$/.test(quarantineId)) {
+  if (!isValidQuarantineEntryId(quarantineId)) {
     throw Object.assign(new Error('Invalid quarantineId'), {status: 400, code: 'INVALID_QUARANTINE_ID'});
+  }
+  if (options.shouldStop?.()) {
+    throw Object.assign(new Error('Restore blocked by active Stop or shutdown'), {status: 409, code: 'STOPPED'});
   }
   const loaded = loadValidatedStoragePaths(cfg, {
     hostNameOverride: options.hostNameOverride,
     allowCustomRoots: options.allowCustomRoots,
+    minFreeBytes: 0,
   });
   if (!loaded.ok) {
     throw Object.assign(new Error(loaded.warning || 'Storage policy unavailable'), {
@@ -1166,44 +1475,20 @@ export async function restoreQuarantinedItem(
   const quarantineRoot = quarantineRootForStorage(storage);
 
   return withQuarantineLock(cfg, async () => {
+    if (options.shouldStop?.()) {
+      throw Object.assign(new Error('Restore blocked by active Stop or shutdown'), {status: 409, code: 'STOPPED'});
+    }
     assertNoReparseInChain(quarantineRoot);
     const entryDir = path.join(quarantineRoot, quarantineId);
-    if (!isWithinStorageRoot(quarantineRoot, entryDir)) {
+    if (!isWithinStorageRoot(quarantineRoot, entryDir) || normPath(entryDir) === normPath(quarantineRoot)) {
       throw Object.assign(new Error('Quarantine path escapes root'), {status: 400, code: 'INVALID_QUARANTINE_ID'});
     }
-    const manifestPath = path.join(entryDir, 'quarantine-manifest.json');
-    if (!fs.existsSync(manifestPath)) {
-      throw Object.assign(new Error(`Quarantine item not found: ${quarantineId}`), {
-        status: 404,
-        code: 'QUARANTINE_NOT_FOUND',
-      });
+    const verified = verifyDiskQuarantineManifest(entryDir, quarantineId, storage);
+    if (!verified.ok) {
+      throw Object.assign(new Error(verified.reason), {status: verified.status, code: verified.code});
     }
-    assertNoReparseInChain(manifestPath);
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as QuarantineManifestEntry;
-    if (
-      !manifest ||
-      manifest.version !== 1 ||
-      manifest.quarantineId !== quarantineId ||
-      manifest.host !== storage.hostName
-    ) {
-      throw Object.assign(new Error('Quarantine manifest host or ID mismatch'), {
-        status: 409,
-        code: 'QUARANTINE_MANIFEST_INVALID',
-      });
-    }
-    const expectedPayload = path.join(entryDir, 'payload');
-    if (normPath(manifest.quarantinedPath) !== normPath(expectedPayload) || !fs.existsSync(expectedPayload)) {
-      throw Object.assign(new Error('Quarantined payload directory is missing'), {
-        status: 409,
-        code: 'QUARANTINE_PAYLOAD_MISSING',
-      });
-    }
-    if (!isStrictManagedCacheLeaf(storage.cache, manifest.projectKey, manifest.dataClass, manifest.originalPath)) {
-      throw Object.assign(new Error('Manifest restore target is outside managed cache boundaries'), {
-        status: 409,
-        code: 'QUARANTINE_RESTORE_OUTSIDE_SCOPE',
-      });
-    }
+    const {manifest, payloadPath: expectedPayload} = verified;
+
     if (fs.existsSync(manifest.originalPath)) {
       throw Object.assign(new Error(`Restore target already exists: ${manifest.originalPath}`), {
         status: 409,
@@ -1214,8 +1499,11 @@ export async function restoreQuarantinedItem(
     fs.mkdirSync(parentDir, {recursive: true});
     assertNoReparseInChain(parentDir);
 
-    // Full integrity verification BEFORE restoring!
-    const inspection = await inspectSubtreeForQuarantine(expectedPayload);
+    // Full integrity verification BEFORE restoring (with cooperative Stop checks).
+    const inspection = await inspectSubtreeForQuarantine(expectedPayload, options.shouldStop);
+    if (inspection.stoppedEarly) {
+      throw Object.assign(new Error('Restore cancelled by Stop or shutdown'), {status: 409, code: 'STOPPED'});
+    }
     if (!inspection.walkComplete || inspection.hasReparsePoint) {
       throw Object.assign(new Error('Quarantined payload failed safety walk or contains reparse points'), {
         status: 409,
@@ -1232,22 +1520,40 @@ export async function restoreQuarantinedItem(
         code: 'QUARANTINE_SHA_MISMATCH',
       });
     }
-    const entryByRel = new Map(inspection.entries.map((e) => [e.relPath, e]));
-    for (const expectedHash of manifest.fileHashes) {
-      const actual = entryByRel.get(expectedHash.relPath);
-      if (!actual || actual.bytes !== expectedHash.bytes) {
-        throw Object.assign(new Error(`Quarantined file missing or size changed: ${expectedHash.relPath}`), {
+
+    let verifiedFileHashes = 0;
+    if (manifest.contentSha256) {
+      const digest = await computeFullContentDigest(inspection, options.shouldStop);
+      if (digest.contentSha256 !== manifest.contentSha256) {
+        throw Object.assign(new Error('Quarantined payload full SHA-256 content mismatch; restore aborted'), {
           status: 409,
           code: 'QUARANTINE_SHA_MISMATCH',
         });
       }
-      const actualSha = await hashFileSha256(actual.fullPath);
-      if (actualSha !== expectedHash.sha256) {
-        throw Object.assign(new Error(`Quarantined file SHA-256 mismatch: ${expectedHash.relPath}`), {
-          status: 409,
-          code: 'QUARANTINE_SHA_MISMATCH',
-        });
+      verifiedFileHashes = digest.verifiedFileCount;
+    } else {
+      const entryByRel = new Map(inspection.entries.map((e) => [e.relPath, e]));
+      for (const expectedHash of manifest.fileHashes) {
+        const actual = entryByRel.get(expectedHash.relPath);
+        if (!actual || actual.bytes !== expectedHash.bytes) {
+          throw Object.assign(new Error(`Quarantined file missing or size changed: ${expectedHash.relPath}`), {
+            status: 409,
+            code: 'QUARANTINE_SHA_MISMATCH',
+          });
+        }
+        const actualSha = await hashFileSha256(actual.fullPath, options.shouldStop);
+        if (actualSha !== expectedHash.sha256) {
+          throw Object.assign(new Error(`Quarantined file SHA-256 mismatch: ${expectedHash.relPath}`), {
+            status: 409,
+            code: 'QUARANTINE_SHA_MISMATCH',
+          });
+        }
+        verifiedFileHashes++;
       }
+    }
+
+    if (options.shouldStop?.()) {
+      throw Object.assign(new Error('Restore cancelled by Stop or shutdown before move'), {status: 409, code: 'STOPPED'});
     }
 
     fs.renameSync(expectedPayload, manifest.originalPath);
@@ -1267,7 +1573,10 @@ export async function restoreQuarantinedItem(
     saveQuarantineIndex(quarantineRoot, qIndex);
 
     try {
-      fs.unlinkSync(manifestPath);
+      const manifestPath = path.join(entryDir, 'quarantine-manifest.json');
+      if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
+      const recoveryPath = path.join(entryDir, 'rollback-recovery.json');
+      if (fs.existsSync(recoveryPath)) fs.unlinkSync(recoveryPath);
       fs.rmdirSync(entryDir);
     } catch {}
 
@@ -1280,8 +1589,9 @@ export async function restoreQuarantinedItem(
       restoredPath: manifest.originalPath,
       files: manifest.files,
       bytes: manifest.bytes,
-      verifiedFileHashes: manifest.fileHashes.length,
+      verifiedFileHashes,
       treeSha256: manifest.treeSha256,
+      ...(manifest.contentSha256 ? {contentSha256: manifest.contentSha256} : {}),
     });
 
     return {
@@ -1292,29 +1602,43 @@ export async function restoreQuarantinedItem(
       restoredPath: manifest.originalPath,
       files: manifest.files,
       bytes: manifest.bytes,
-      verifiedFileHashes: manifest.fileHashes.length,
+      verifiedFileHashes,
       treeSha256: manifest.treeSha256,
+      ...(manifest.contentSha256 ? {contentSha256: manifest.contentSha256} : {}),
       restoredAtUtc,
     };
   });
 }
 
-async function safeDeleteDirectoryNoReparse(rootBound: string, targetDir: string): Promise<void> {
+async function safeDeleteDirectoryNoReparse(
+  rootBound: string,
+  targetDir: string,
+  shouldStop?: () => boolean,
+): Promise<void> {
   const fullTarget = path.resolve(targetDir);
   if (!isWithinStorageRoot(rootBound, fullTarget) || normPath(fullTarget) === normPath(rootBound)) {
     throw new Error(`Refusing to delete path outside quarantine root: ${fullTarget}`);
   }
   assertNoReparseInChain(fullTarget);
-  const check = await inspectSubtreeForQuarantine(fullTarget);
+  const check = await inspectSubtreeForQuarantine(fullTarget, shouldStop);
+  if (check.stoppedEarly) {
+    throw Object.assign(new Error('Purge cancelled by Stop or shutdown'), {status: 409, code: 'STOPPED'});
+  }
   if (check.hasReparsePoint || !check.walkComplete) {
     throw new Error(`Refusing to delete directory with reparse points or incomplete walk: ${fullTarget}`);
   }
   if (process.platform === 'win32') {
     for (const entry of check.entries) {
+      if (shouldStop?.()) {
+        throw Object.assign(new Error('Purge cancelled by Stop or shutdown'), {status: 409, code: 'STOPPED'});
+      }
       try {
         await fs.promises.chmod(entry.fullPath, 0o666);
       } catch {}
     }
+  }
+  if (shouldStop?.()) {
+    throw Object.assign(new Error('Purge cancelled by Stop or shutdown'), {status: 409, code: 'STOPPED'});
   }
   await fs.promises.rm(fullTarget, {recursive: true, force: false, maxRetries: 3, retryDelay: 100});
 }
@@ -1325,14 +1649,41 @@ export async function purgeExpiredQuarantine(
     now?: number;
     hostNameOverride?: string;
     allowCustomRoots?: boolean;
+    projectKey?: string;
     quarantineIds?: readonly string[];
     expiredOnly?: boolean;
     shouldStop?: () => boolean;
   } = {},
 ): Promise<QuarantinePurgeResult> {
+  const expiredOnly = options.expiredOnly !== false;
+  if (!expiredOnly) {
+    if (
+      !Array.isArray(options.quarantineIds) ||
+      options.quarantineIds.length === 0 ||
+      options.quarantineIds.some((id) => !isValidQuarantineEntryId(id))
+    ) {
+      throw Object.assign(
+        new Error('Early purge requires an explicit non-empty list of valid quarantineIds'),
+        {status: 400, code: 'EARLY_PURGE_SELECTION_REQUIRED'},
+      );
+    }
+  } else if (options.quarantineIds !== undefined) {
+    if (
+      !Array.isArray(options.quarantineIds) ||
+      options.quarantineIds.length === 0 ||
+      options.quarantineIds.some((id) => !isValidQuarantineEntryId(id))
+    ) {
+      throw Object.assign(new Error('quarantineIds must be a non-empty array of valid quarantine IDs'), {
+        status: 400,
+        code: 'INVALID_QUARANTINE_ID',
+      });
+    }
+  }
+
   const loaded = loadValidatedStoragePaths(cfg, {
     hostNameOverride: options.hostNameOverride,
     allowCustomRoots: options.allowCustomRoots,
+    minFreeBytes: 0,
   });
   if (!loaded.ok) {
     throw Object.assign(new Error(loaded.warning || 'Storage policy unavailable'), {
@@ -1342,7 +1693,6 @@ export async function purgeExpiredQuarantine(
   }
   const storage = loaded.paths;
   const now = options.now ?? Date.now();
-  const expiredOnly = options.expiredOnly !== false;
   const quarantineRoot = quarantineRootForStorage(storage);
 
   return withQuarantineLock(cfg, async () => {
@@ -1352,6 +1702,7 @@ export async function purgeExpiredQuarantine(
     assertNoReparseInChain(quarantineRoot);
     const qIndex = readQuarantineIndex(quarantineRoot);
     const filterIds = options.quarantineIds ? new Set(options.quarantineIds) : null;
+    const projectFilterLow = options.projectKey ? options.projectKey.trim().toLowerCase() : null;
 
     const purged: QuarantinePurgeResult['purged'] = [];
     const skipped: QuarantinePurgeResult['skipped'] = [];
@@ -1359,29 +1710,79 @@ export async function purgeExpiredQuarantine(
     let stoppedEarly = false;
     let freedBytes = 0;
 
-    for (const [qid, manifest] of Object.entries(qIndex.items)) {
+    for (const [qid, indexEntry] of Object.entries(qIndex.items)) {
       if (filterIds && !filterIds.has(qid)) continue;
+      if (projectFilterLow && String(indexEntry?.projectKey || '').toLowerCase() !== projectFilterLow) continue;
       if (options.shouldStop?.()) {
         stoppedEarly = true;
         break;
       }
+
+      if (!isValidQuarantineEntryId(qid)) {
+        errors.push({quarantineId: qid, error: 'invalid_quarantine_id_in_index'});
+        continue;
+      }
+
+      const entryDir = path.join(quarantineRoot, qid);
+      if (!isWithinStorageRoot(quarantineRoot, entryDir) || normPath(entryDir) === normPath(quarantineRoot)) {
+        errors.push({quarantineId: qid, error: 'quarantine_path_escapes_root'});
+        continue;
+      }
+      if (!fs.existsSync(entryDir)) {
+        errors.push({quarantineId: qid, error: 'quarantine_entry_missing_reconcile_required'});
+        continue;
+      }
+
+      // Verify on-disk manifest ownership, host, cache class, and exact payload path BEFORE expiry/deletion.
+      const diskCheck = verifyDiskQuarantineManifest(entryDir, qid, storage);
+      if (!diskCheck.ok) {
+        errors.push({quarantineId: qid, error: `${diskCheck.code}: ${diskCheck.reason}`});
+        continue;
+      }
+      const manifest = diskCheck.manifest;
+      if (
+        manifest.allocationId !== indexEntry.allocationId ||
+        manifest.projectKey !== indexEntry.projectKey ||
+        manifest.dataClass !== indexEntry.dataClass ||
+        normPath(manifest.originalPath) !== normPath(indexEntry.originalPath)
+      ) {
+        errors.push({quarantineId: qid, error: 'quarantine_index_manifest_mismatch'});
+        continue;
+      }
+      if (projectFilterLow && manifest.projectKey.toLowerCase() !== projectFilterLow) {
+        continue;
+      }
+
+      // Verify durable storage-index record confirms this allocation is quarantined under this exact qid.
+      const durableIndex = readDurableStorageIndexStrict(cfg);
+      const durableRec = durableIndex.allocations[manifest.allocationId];
+      if (
+        !durableRec ||
+        durableRec.state !== 'quarantined' ||
+        durableRec.quarantineId !== qid ||
+        durableRec.host !== storage.hostName ||
+        durableRec.dataClass !== manifest.dataClass ||
+        normPath(durableRec.path) !== normPath(manifest.originalPath)
+      ) {
+        errors.push({quarantineId: qid, error: 'quarantine_durable_allocation_mismatch'});
+        continue;
+      }
+
       const expMs = Date.parse(manifest.expiresAtUtc);
       if (expiredOnly && (!Number.isFinite(expMs) || expMs > now)) {
         skipped.push({quarantineId: qid, reason: 'not_expired'});
         continue;
       }
-      const entryDir = path.join(quarantineRoot, qid);
+
       try {
-        if (fs.existsSync(entryDir)) {
-          await safeDeleteDirectoryNoReparse(quarantineRoot, entryDir);
-        }
+        await safeDeleteDirectoryNoReparse(quarantineRoot, entryDir, options.shouldStop);
         const purgedAtUtc = new Date(now).toISOString();
         delete qIndex.items[qid];
         saveQuarantineIndex(quarantineRoot, qIndex);
 
         mutateDurableStorageIndex(cfg, (idx) => {
           const rec = idx.allocations[manifest.allocationId];
-          if (rec) {
+          if (rec && rec.state === 'quarantined' && rec.quarantineId === qid) {
             rec.state = 'purged';
             rec.purgedAtUtc = purgedAtUtc;
           }
@@ -1397,16 +1798,21 @@ export async function purgeExpiredQuarantine(
           bytes: manifest.bytes,
         });
 
-        freedBytes += Math.max(0, Number(manifest.bytes) || 0);
+        const bytesFreed = Math.max(0, Number(manifest.bytes) || 0);
+        freedBytes += bytesFreed;
         purged.push({
           quarantineId: qid,
           allocationId: manifest.allocationId,
           projectKey: manifest.projectKey,
-          bytes: manifest.bytes,
+          bytes: bytesFreed,
           files: manifest.files,
           purgedAtUtc,
         });
       } catch (err: any) {
+        if (err?.code === 'STOPPED') {
+          stoppedEarly = true;
+          break;
+        }
         errors.push({quarantineId: qid, error: String(err?.message || err)});
       }
     }

@@ -180,6 +180,7 @@ export async function handleManagerInternalRoute(
         ) ||
       lanes.hasAnyTransition() ||
       state.identityPublishing ||
+      (state.activeStorageOps || 0) > 0 ||
       state.backupRunning ||
       backupScheduler.busy ||
       ctx.sidecarAudit?.hasActiveAudits() ||

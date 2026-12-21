@@ -139,6 +139,7 @@ const state: ManagerRuntimeState = {
   identityPublishing: false,
   backupRunning: false,
   handoverFrozen: false,
+  activeStorageOps: 0,
   summaryListVersion: 0,
   summaryListCache: null,
   notificationSeq: 0,

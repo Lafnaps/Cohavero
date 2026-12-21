@@ -30,6 +30,13 @@ export interface VaultHygieneFinding {
   severity: VaultFindingSeverity;
 }
 
+export interface VaultProjectAggregate {
+  bytes: number;
+  files: number;
+  warningsCount: number;
+  topWarnings: VaultHygieneFinding[];
+}
+
 export interface VaultHygieneSummary {
   vaultRoot: string;
   scannedFiles: number;
@@ -43,6 +50,7 @@ export interface VaultHygieneSummary {
   byCategory: Record<VaultFindingCategory, {count: number; bytes: number}>;
   topWarnings: VaultHygieneFinding[];
   topInfo: VaultHygieneFinding[];
+  byProject?: Record<string, VaultProjectAggregate>;
 }
 
 export interface ZoneMetadataSummary {
@@ -268,7 +276,14 @@ export async function scanZoneMetadataBoundedAsync(
  */
 export async function scanVaultHygieneAsync(
   vaultRoot: string,
-  options: {maxDepth?: number; maxEntries?: number; timeoutMs?: number; topLimit?: number; budget?: UnifiedWalkBudget} = {},
+  options: {
+    maxDepth?: number;
+    maxEntries?: number;
+    timeoutMs?: number;
+    topLimit?: number;
+    budget?: UnifiedWalkBudget;
+    rootIsProjectsDir?: boolean;
+  } = {},
 ): Promise<VaultHygieneSummary> {
   const maxDepth = options.maxDepth ?? 8;
   const topLimit = options.topLimit ?? 25;
@@ -297,6 +312,26 @@ export async function scanVaultHygieneAsync(
   let truncated = false;
   const warnings: VaultHygieneFinding[] = [];
   const infos: VaultHygieneFinding[] = [];
+  const byProjectMap = new Map<string, VaultProjectAggregate>();
+  const projectKeyForRelPath = (relPath: string): string | null => {
+    const segs = relPath.split(/[\\/]+/).filter(Boolean);
+    if (segs.length === 0) return null;
+    if (segs[0].toLowerCase() === 'projects' && segs.length >= 2) {
+      return segs[1];
+    }
+    if (options.rootIsProjectsDir && segs.length >= 1 && !segs[0].startsWith('_')) {
+      return segs[0];
+    }
+    return null;
+  };
+  const ensureProjectAgg = (dirName: string): VaultProjectAggregate => {
+    let agg = byProjectMap.get(dirName);
+    if (!agg) {
+      agg = {bytes: 0, files: 0, warningsCount: 0, topWarnings: []};
+      byProjectMap.set(dirName, agg);
+    }
+    return agg;
+  };
 
   // G164-18: Verify vaultRoot AND every ancestor has NO reparse/junction BEFORE traversal!
   try {
@@ -315,6 +350,7 @@ export async function scanVaultHygieneAsync(
       byCategory,
       topWarnings: [],
       topInfo: [],
+      byProject: {},
     };
   }
 
@@ -365,6 +401,12 @@ export async function scanVaultHygieneAsync(
             scannedBytes += st.size;
 
             const relPath = path.relative(root, full);
+            const projDir = projectKeyForRelPath(relPath);
+            const projAgg = projDir ? ensureProjectAgg(projDir) : null;
+            if (projAgg) {
+              projAgg.files++;
+              projAgg.bytes += st.size;
+            }
             const ext = path.extname(entry.name).toLowerCase();
             let finding: VaultHygieneFinding | null = null;
 
@@ -387,6 +429,10 @@ export async function scanVaultHygieneAsync(
               byCategory[finding.category].bytes += st.size;
               if (finding.severity === 'warn') {
                 if (warnings.length < 2_000) warnings.push(finding);
+                if (projAgg) {
+                  projAgg.warningsCount++;
+                  if (projAgg.topWarnings.length < 40) projAgg.topWarnings.push(finding);
+                }
               } else {
                 if (infos.length < 2_000) infos.push(finding);
               }
@@ -403,6 +449,16 @@ export async function scanVaultHygieneAsync(
 
   warnings.sort((a, b) => b.bytes - a.bytes);
   infos.sort((a, b) => b.bytes - a.bytes);
+  const byProject: Record<string, VaultProjectAggregate> = {};
+  for (const [dirName, agg] of byProjectMap.entries()) {
+    agg.topWarnings.sort((a, b) => b.bytes - a.bytes);
+    byProject[dirName] = {
+      bytes: agg.bytes,
+      files: agg.files,
+      warningsCount: agg.warningsCount,
+      topWarnings: agg.topWarnings.slice(0, topLimit),
+    };
+  }
 
   return {
     vaultRoot: root,
@@ -421,6 +477,7 @@ export async function scanVaultHygieneAsync(
     byCategory,
     topWarnings: warnings.slice(0, topLimit),
     topInfo: infos.slice(0, topLimit),
+    byProject,
   };
 }
 

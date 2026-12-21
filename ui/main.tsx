@@ -153,6 +153,7 @@ const post = (url: string, value: unknown = {}) =>
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(value),
+    ...(url.startsWith("/storage/quarantine/") ? { signal: AbortSignal.timeout(45000) } : {}),
   });
 function App() {
   useVisibleViewport();
