@@ -2511,7 +2511,9 @@ function App() {
               <PendingDelivery key={'pending:'+c.id} chatId={c.id}
                 revision={JSON.stringify([detail.messageRevision,c.updatedAt,detail.pendingRequests])}
                 snapshotData={detail.pendingInputs}
-                api={api}/>
+                api={api}
+                post={post}
+                onCancelled={()=>refreshQueue.current?.request({list:true,detail:true},true)}/>
               {readReceipts.error && readReceipts.unreadCount > 0 && (
                 <div className="read-receipt-banner" role="status">
                   <span>{readReceipts.error}</span>

@@ -226,6 +226,8 @@ export const zhCNSecondary: StrictLocaleCatalog<SecondaryMessages, 'zh-CN'> = {
   'pendingDeliv.stateUncertain': '接收未确认',
   'pendingDeliv.attachmentFallback': '含附件的消息',
   'pendingDeliv.attachmentsCount': '附件数：{count}',
+  'pendingDeliv.cancelling': '正在取消…',
+  'pendingDeliv.cancelWorkTitle': '在任务启动前取消这条排队中的同事委派任务',
 
   // Client connection transport messages
   'conn.staleEpoch': '在界面更新前丢弃了旧管理器纪元的过期响应',

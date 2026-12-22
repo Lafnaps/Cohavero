@@ -226,6 +226,8 @@ export const ruSecondary: StrictLocaleCatalog<SecondaryMessages, 'ru'> = {
   'pendingDeliv.stateUncertain': 'Получение не подтверждено',
   'pendingDeliv.attachmentFallback': 'Сообщение с вложениями',
   'pendingDeliv.attachmentsCount': 'Вложений: {count}',
+  'pendingDeliv.cancelling': 'Отменяю…',
+  'pendingDeliv.cancelWorkTitle': 'Отменить это ожидающее поручение коллеги до его запуска',
 
   // Client connection transport messages
   'conn.staleEpoch': 'Устаревший ответ прежней эпохи менеджера отброшен до обновления интерфейса',

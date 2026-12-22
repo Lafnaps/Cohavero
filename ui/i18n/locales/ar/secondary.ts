@@ -226,6 +226,8 @@ export const arSecondary: StrictLocaleCatalog<SecondaryMessages, 'ar'> = {
   'pendingDeliv.stateUncertain': 'الاستلام غير مؤكد',
   'pendingDeliv.attachmentFallback': 'رسالة بمرفقات',
   'pendingDeliv.attachmentsCount': 'المرفقات: {count}',
+  'pendingDeliv.cancelling': 'جارٍ الإلغاء…',
+  'pendingDeliv.cancelWorkTitle': 'إلغاء مهمة الزميل المعلّقة هذه قبل بدئها',
 
   // Client connection transport messages
   'conn.staleEpoch': 'تم تجاهل استجابة قديمة من دورة مدير سابقة قبل تحديث الواجهة',

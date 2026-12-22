@@ -223,6 +223,8 @@ export const enSecondary = {
   'pendingDeliv.stateUncertain': 'Receipt unconfirmed',
   'pendingDeliv.attachmentFallback': 'Message with attachments',
   'pendingDeliv.attachmentsCount': 'Attachments: {count}',
+  'pendingDeliv.cancelling': 'Cancelling…',
+  'pendingDeliv.cancelWorkTitle': 'Cancel this queued colleague assignment before it starts',
 
   // Client connection transport messages
   'conn.staleEpoch': 'Stale response from a previous manager epoch discarded before UI update',

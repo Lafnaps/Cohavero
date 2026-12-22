@@ -5,6 +5,8 @@ import {validateTaskReportContinuationOptions} from './owner-tasks.ts';
 import {validateWaitFor} from './owner-attention.ts';
 import {validateReportText} from './task-limits.ts';
 import {json, body as readBody} from './http.ts';
+import {CommandRejectedError} from './command-errors.ts';
+import {checkUnstartedDispatchedWorkCancel} from './workflow/mail-lifecycle.ts';
 import {exportBackup} from './backup.ts';
 import {dataLimits} from './data-limits.ts';
 import {receiveAttachment} from './attachment-storage.ts';
@@ -440,8 +442,16 @@ export async function handleManagerInternalRoute(
             return 'Root owner task is inactive or stopped (Stop)';
           }
         }
+        if (work.status === 'dispatched') {
+          if (work.conversationId && lanes.isBusy(work.conversationId, {includeRequests: true})) {
+            return 'Delivery is currently in progress on the recipient lane; wait or stop the worker first';
+          }
+          const check = checkUnstartedDispatchedWorkCancel(workspaceMail, work);
+          if (!check.ok) return check.error;
+          return null;
+        }
         if (!['queued', 'waiting_children', 'waiting_owner', 'cancelled'].includes(work.status)) {
-          return 'cancel_work can only cancel queued, waiting_children, or waiting_owner work items';
+          return 'cancel_work can only cancel queued, unstarted dispatched, waiting_children, or waiting_owner work items';
         }
         return null;
       };
@@ -453,12 +463,28 @@ export async function handleManagerInternalRoute(
         const denial = checkCancelWorkAuthority(work);
         if (denial) throw Error(denial);
         const reason = typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim().slice(0, 500) : undefined;
-        const {work: cancelled, cancelledChildren} = workspaceMail.cancelTree(work.id, {
+        const assertInactive = (cid: string) => {
+          if (lanes.isBusy(cid, {includeRequests: true}) || store.get(cid).status === 'running') {
+            throw new CommandRejectedError(
+              'BUSY',
+              'Task is still running; stop the worker in chat first',
+              409,
+            );
+          }
+        };
+        const {work: cancelled, cancelledChildren, affectedConversationIds} = workspaceMail.cancelTree(work.id, {
           cancelQueuedChildren: data.cancelQueuedChildren === true,
           reason,
+          assertConversationInactive: assertInactive,
         });
-        notify(id);
-        if (cancelled.conversationId) notify(cancelled.conversationId);
+        notify(id, true);
+        const notified = new Set<string>([id]);
+        for (const cid of affectedConversationIds) {
+          if (cid && !notified.has(cid)) {
+            notified.add(cid);
+            notify(cid, true);
+          }
+        }
         setImmediate(() => void ctx.dispatch.workspaceTick());
         json(res, 200, {ok: true, work: cancelled, cancelledChildren});
         return true;

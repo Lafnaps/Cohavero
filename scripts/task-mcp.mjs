@@ -74,7 +74,7 @@ const tools = [
   {
     name: "cancel_work",
     description:
-      "Cancel an obsolete queued, waiting_children, or waiting_owner delegated work within the current active owner task tree (never cancels running, dispatched, or uncertain turns).",
+      "Cancel an obsolete queued, unstarted dispatched (queued in lane and not yet sent to the engine, e.g. waiting for quota), waiting_children, or waiting_owner delegated work within the current active owner task tree (never cancels running, already-started, or uncertain turns).",
     inputSchema: {
       type: "object",
       properties: {

@@ -575,6 +575,127 @@ export function assertIncomingWorkCas(
   }
 }
 
+export type DispatchedCancelCheck =
+  | {ok: true; conversationId: string; messageId: string}
+  | {ok: false; code: 'BUSY' | 'NEEDS_RECOVERY' | 'CONFLICT'; error: string; status: number};
+
+/**
+ * Verify that a `dispatched` work item is strictly unstarted (its linked message is still
+ * queued in the lane, never submitted to any native engine turn, and the lane is not
+ * running or reconciling). Shared by MCP `cancel_work`, `cancelWorkInTransaction`, and
+ * `cancelWorkTree(cancelQueuedChildren)`.
+ */
+export function checkUnstartedDispatchedWorkCancel(
+  mail: WorkspaceMail,
+  w: Work,
+): DispatchedCancelCheck {
+  if (w.origin === 'chat' || w.status !== 'dispatched') {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      status: 409,
+      error: 'Cancellation is only available before the next work turn is dispatched',
+    };
+  }
+  if (!w.conversationId || !w.messageId) {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      status: 409,
+      error: 'Delivery binding is unconfirmed; cancelling dispatched work is unavailable.',
+    };
+  }
+  let c: Conversation;
+  try {
+    c = mail.store.get(w.conversationId);
+  } catch {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      status: 409,
+      error: 'Target conversation is unavailable; cancelling dispatched work is unavailable.',
+    };
+  }
+  if (c.status === 'reconciling') {
+    return {
+      ok: false,
+      code: 'NEEDS_RECOVERY',
+      status: 409,
+      error: 'Reconcile history after the disconnect first; cancelling work is unavailable.',
+    };
+  }
+  if (c.status === 'running') {
+    return {
+      ok: false,
+      code: 'BUSY',
+      status: 409,
+      error: 'Task is still running; stop the worker in chat first',
+    };
+  }
+  if (mail.store.pendingInputMetadata(c.id, false).length > 0) {
+    return {
+      ok: false,
+      code: 'BUSY',
+      status: 409,
+      error: 'Previous turn is still active; stop the worker in chat first',
+    };
+  }
+  const m = mail.store.message(w.messageId);
+  if (!m || m.conversationId !== w.conversationId || m.workId !== w.id) {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      status: 409,
+      error: 'Delivery record is unconfirmed; cancelling dispatched work is unavailable.',
+    };
+  }
+  if (
+    m.status !== 'queued' ||
+    !!m.nativeTurnId ||
+    !!m.turnIdentity ||
+    m.completionPending === true ||
+    c.executionBinding?.pendingInputId === m.id ||
+    c.currentExecution?.inputId === m.id
+  ) {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      status: 409,
+      error: 'Delivery has already started; stop the worker first',
+    };
+  }
+  const attemptRow = mail.store.db
+    .prepare('SELECT data FROM workspace_attempts WHERE id=? AND work_id=?')
+    .get(m.id, w.id) as {data: string} | undefined;
+  if (attemptRow) {
+    let attemptData: any;
+    try {
+      attemptData = JSON.parse(attemptRow.data);
+    } catch {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        status: 409,
+        error: 'Delivery attempt record is damaged; cancelling dispatched work is unavailable.',
+      };
+    }
+    if (
+      attemptData?.status !== 'queued' ||
+      attemptData?.startedAt != null ||
+      attemptData?.finishedAt != null ||
+      attemptData?.nativeTurnId != null
+    ) {
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        status: 409,
+        error: 'Delivery has already started; stop the worker first',
+      };
+    }
+  }
+  return {ok: true, conversationId: w.conversationId, messageId: w.messageId};
+}
+
 export function cancelWorkInTransaction(
   mail: WorkspaceMail,
   id: string,
@@ -607,6 +728,16 @@ export function cancelWorkInTransaction(
   const stopped = ['uncertain', 'waiting_owner', 'waiting_children'].includes(w.status);
   if (w.status !== 'queued' && w.status !== 'dispatched' && !stopped)
     throw mailConflict('Cancellation is only available before the next work turn is dispatched');
+  if (w.status === 'dispatched') {
+    if (w.conversationId) assertConversationInactive?.(w.conversationId);
+    const check = checkUnstartedDispatchedWorkCancel(mail, w);
+    if (!check.ok) {
+      if (check.code === 'BUSY' || check.code === 'NEEDS_RECOVERY') {
+        throw new CommandRejectedError(check.code, check.error, check.status);
+      }
+      throw mailConflict(check.error, check.status);
+    }
+  }
   if (stopped && w.conversationId) {
     assertConversationInactive?.(w.conversationId);
     const c = mail.store.get(w.conversationId);
@@ -633,12 +764,29 @@ export function cancelWorkInTransaction(
     }
     if (m) {
       const c = mail.store.get(m.conversationId);
+      const updates: Partial<Conversation> = {};
       if (
         ['queued', 'waiting_quota', 'retry_wait'].includes(c.status) &&
         !mail.store.hasActiveOrQueuedMessage(c.id)
-      )
-        mail.store.update(c.id, {status: 'idle', error: null, retryAt: null});
+      ) {
+        updates.status = 'idle';
+        updates.error = null;
+        updates.retryAt = null;
+      }
+      if (c.ownerAttentionReport?.taskId === w.id) {
+        updates.ownerAttentionReport = undefined;
+      }
+      if (Object.keys(updates).length > 0) {
+        mail.store.update(c.id, updates);
+      }
     }
+  } else if (w.conversationId) {
+    try {
+      const c = mail.store.get(w.conversationId);
+      if (c.ownerAttentionReport?.taskId === w.id) {
+        mail.store.update(c.id, {ownerAttentionReport: undefined});
+      }
+    } catch {}
   }
   w.status = 'cancelled';
   w.failureKind = undefined;
@@ -652,10 +800,22 @@ export function cancelWorkInTransaction(
 export function cancelWorkTree(
   mail: WorkspaceMail,
   id: string,
-  options?: {cancelQueuedChildren?: boolean; reason?: string},
-): {work: Work; cancelledChildren: string[]} {
+  options?: {
+    cancelQueuedChildren?: boolean;
+    reason?: string;
+    assertConversationInactive?: (conversationId: string) => void;
+  },
+): {work: Work; cancelledChildren: string[]; affectedConversationIds: string[]} {
   return runMailTransaction(mail.store, () => {
-    const work = cancelWorkInTransaction(mail, id, options?.reason);
+    const affected = new Set<string>();
+    const work = cancelWorkInTransaction(mail, id, options?.reason, options?.assertConversationInactive);
+    if (work.conversationId) affected.add(work.conversationId);
+    if (work.parent) {
+      try {
+        const parentConvId = mail.get(work.parent).conversationId;
+        if (parentConvId) affected.add(parentConvId);
+      } catch {}
+    }
     const cancelledChildren: string[] = [];
     if (options?.cancelQueuedChildren === true) {
       const stack = [...mail.children(work.id)];
@@ -668,11 +828,81 @@ export function cancelWorkTree(
         if (ch.status === 'queued' && !ch.messageId) {
           cancelWorkInTransaction(mail, ch.id, options.reason || 'Cancelled along with parent work');
           cancelledChildren.push(ch.id);
+          if (ch.conversationId) affected.add(ch.conversationId);
+        } else if (ch.status === 'dispatched') {
+          let inactive = true;
+          if (ch.conversationId && options?.assertConversationInactive) {
+            try {
+              options.assertConversationInactive(ch.conversationId);
+            } catch {
+              inactive = false;
+            }
+          }
+          if (inactive && checkUnstartedDispatchedWorkCancel(mail, ch).ok) {
+            cancelWorkInTransaction(
+              mail,
+              ch.id,
+              options.reason || 'Cancelled along with parent work',
+              options?.assertConversationInactive,
+            );
+            cancelledChildren.push(ch.id);
+            if (ch.conversationId) affected.add(ch.conversationId);
+          }
         }
       }
     }
     mail.unblockParents();
-    return {work, cancelledChildren};
+    return {work, cancelledChildren, affectedConversationIds: [...affected]};
+  });
+}
+
+export function cancelDispatchedQueuedWork(
+  mail: WorkspaceMail,
+  id: string,
+  expectedConversationId: string,
+  expectedMessageId: string,
+  options?: {
+    expectedUpdatedAt?: number;
+    reason?: string;
+    assertConversationInactive?: (conversationId: string) => void;
+  },
+): {work: Work; parentConversationId: string | null} {
+  return runMailTransaction(mail.store, () => {
+    let w: Work;
+    try {
+      w = mail.get(id);
+    } catch {
+      throw new CommandRejectedError('INCOMING_WORK_CHANGED', 'Incoming work not found or already closed', 409);
+    }
+    if (
+      w.origin === 'chat' ||
+      w.conversationId !== expectedConversationId ||
+      w.status !== 'dispatched' ||
+      w.messageId !== expectedMessageId ||
+      (options?.expectedUpdatedAt !== undefined && w.updatedAt !== options.expectedUpdatedAt)
+    ) {
+      throw new CommandRejectedError(
+        'INCOMING_WORK_CHANGED',
+        'Incoming work has already changed status. Refresh state and try again.',
+        409,
+      );
+    }
+    const cancelled = cancelWorkInTransaction(
+      mail,
+      id,
+      options?.reason || 'Cancelled by owner in lane chat',
+      options?.assertConversationInactive,
+    );
+    let parentConversationId: string | null = null;
+    if (cancelled.parent) {
+      try {
+        parentConversationId = mail.get(cancelled.parent).conversationId || null;
+      } catch {
+        parentConversationId = null;
+      }
+    }
+    mail.unblockParents();
+    return {work: cancelled, parentConversationId};
   });
 }
 

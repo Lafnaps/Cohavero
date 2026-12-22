@@ -47,6 +47,7 @@ import {
 } from './workflow/mail-dispatch.ts';
 import {
   canCloseStaleRunningWork,
+  cancelDispatchedQueuedWork,
   cancelUncertainWorkInTransaction,
   cancelWorkForOwnerOverride,
   cancelWorkInTransaction,
@@ -416,9 +417,26 @@ export class WorkspaceMail {
 
   cancelTree(
     id: string,
-    options?: {cancelQueuedChildren?: boolean; reason?: string},
-  ): {work: Work; cancelledChildren: string[]} {
+    options?: {
+      cancelQueuedChildren?: boolean;
+      reason?: string;
+      assertConversationInactive?: (conversationId: string) => void;
+    },
+  ): {work: Work; cancelledChildren: string[]; affectedConversationIds: string[]} {
     return cancelWorkTree(this, id, options);
+  }
+
+  cancelDispatchedQueued(
+    id: string,
+    expectedConversationId: string,
+    expectedMessageId: string,
+    options?: {
+      expectedUpdatedAt?: number;
+      reason?: string;
+      assertConversationInactive?: (conversationId: string) => void;
+    },
+  ): {work: Work; parentConversationId: string | null} {
+    return cancelDispatchedQueuedWork(this, id, expectedConversationId, expectedMessageId, options);
   }
 
   cancelUncertainInTransaction(id: string, expectedConversationId: string): Work {

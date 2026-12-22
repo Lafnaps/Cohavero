@@ -207,6 +207,8 @@ main.reading-history .history-context-shell { visibility: visible; pointer-event
 .pending-delivery article p { margin: 4px 0; white-space: pre-wrap; }
 .pending-delivery article small { display: block; color: #bfd0da; }
 .pending-delivery .delivery-error { color: #ffbfad; }
+.pending-delivery-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.pending-delivery-cancel { min-height: 28px; padding: 3px 10px; font-size: 12px; border-radius: 8px; cursor: pointer; }
 .workspace .composer .send:disabled, .workspace .composer .send[aria-disabled="true"] { border-color: #536674; }
 @media (max-width: 1100px) {
   .workspace-header.has-chat .breadcrumb { display: none; }
@@ -1527,6 +1529,9 @@ input:focus, select:focus, textarea:focus { border-color: #90b8e985; }
 .current-work { background: linear-gradient(180deg, #0c1726, #09121f); border-bottom: 1px solid #8ab6e01f; }
 .pending-delivery { border-top: 1px solid #8ab6e01f; }
 .pending-delivery article { border-top-color: #8ab6e01a; }
+.pending-delivery-cancel { background: var(--control-paint); border: 1px solid #d17c7c52; color: #ffbfad; }
+.pending-delivery-cancel:hover:not(:disabled) { background: var(--control-hover-paint); border-color: #e4919180; }
+.pending-delivery-cancel:disabled { opacity: 0.6; cursor: default; }
 .run-session-dialog { background: var(--dialog-paint); border: 1px solid #95bee73d; border-radius: 16px; color: var(--ink); }
 .status-fact, .status-disclosure { background: var(--card-paint); border-color: #8cb6e024; border-radius: 10px; }
 .progress-panel, .result-drawer { background: var(--panel-paint); border-inline-start: 1px solid #8ab6e020; color: var(--ink); }

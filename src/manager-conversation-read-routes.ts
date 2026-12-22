@@ -126,8 +126,21 @@ export async function handleConversationReadRoute(
     return true;
   }
 
+  const pendingInputOptions = () => {
+    let historical = false;
+    try {
+      ctx.dispatch.assertCurrentEntity(c);
+    } catch {
+      historical = true;
+    }
+    return {
+      conversationBusy: lanes.isBusy(id, {includeRequests: true}),
+      historical,
+    };
+  };
+
   if (parts[3] === 'pending-inputs') {
-    const items = pendingInputs(store, id);
+    const items = pendingInputs(store, id, pendingInputOptions());
     const files = Object.fromEntries(
       [...new Set(items.flatMap((m) => m.attachments))].map((a) => [a, safePublicAttachment(store, a)]),
     );
@@ -281,7 +294,7 @@ export async function handleConversationReadRoute(
       return originCode ? {...m, originCode} : m;
     });
     const {currentSession, attention, activity} = projected;
-    const pendingItems = pendingInputs(store, id);
+    const pendingItems = pendingInputs(store, id, pendingInputOptions());
     const pendingFiles = Object.fromEntries(
       [...new Set(pendingItems.flatMap((m) => m.attachments))].map((a) => [a, safePublicAttachment(store, a)]),
     );

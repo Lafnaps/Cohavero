@@ -1100,7 +1100,8 @@ export async function handleManagerWorkspaceRoute(
       const hasCas =
         data.expectedConversationId !== undefined ||
         data.expectedUpdatedAt !== undefined ||
-        data.expectedStatus !== undefined;
+        data.expectedStatus !== undefined ||
+        data.expectedMessageId !== undefined;
       const assertInactive = (cid: string) => {
         if (lanes.isBusy(cid, { includeRequests: true }) || store.get(cid).status === "running")
           throw new CommandRejectedError(
@@ -1110,40 +1111,78 @@ export async function handleManagerWorkspaceRoute(
           );
       };
       if (hasCas) {
-        if (
-          typeof data.expectedConversationId !== "string" ||
-          !data.expectedConversationId.trim() ||
-          (data.expectedUpdatedAt !== undefined &&
-            (typeof data.expectedUpdatedAt !== "number" ||
-              !Number.isSafeInteger(data.expectedUpdatedAt))) ||
-          (data.expectedStatus !== undefined &&
-            !["waiting_owner", "uncertain"].includes(data.expectedStatus))
-        ) {
-          throw new CommandRejectedError(
-            "INVALID_INPUT",
-            "Invalid work version check fields",
-            400,
+        const isDispatchedCas =
+          data.expectedStatus === "dispatched" || data.expectedMessageId !== undefined;
+        if (isDispatchedCas) {
+          if (
+            typeof data.expectedConversationId !== "string" ||
+            !data.expectedConversationId.trim() ||
+            typeof data.expectedMessageId !== "string" ||
+            !data.expectedMessageId.trim() ||
+            (data.expectedStatus !== undefined && data.expectedStatus !== "dispatched") ||
+            (data.expectedUpdatedAt !== undefined &&
+              (typeof data.expectedUpdatedAt !== "number" ||
+                !Number.isSafeInteger(data.expectedUpdatedAt)))
+          ) {
+            throw new CommandRejectedError(
+              "INVALID_INPUT",
+              "Invalid work version check fields",
+              400,
+            );
+          }
+          const cancelled = workspaceMail.cancelDispatchedQueued(
+            parts[3],
+            data.expectedConversationId.trim(),
+            data.expectedMessageId.trim(),
+            {
+              expectedUpdatedAt: data.expectedUpdatedAt,
+              reason: typeof data.reason === "string" ? data.reason : undefined,
+              assertConversationInactive: (cid) => checkLaneAction("cancel_incoming_work", cid),
+            },
           );
+          result = cancelled.work;
+          cancelledParentConversationId = cancelled.parentConversationId;
+        } else {
+          if (
+            typeof data.expectedConversationId !== "string" ||
+            !data.expectedConversationId.trim() ||
+            (data.expectedUpdatedAt !== undefined &&
+              (typeof data.expectedUpdatedAt !== "number" ||
+                !Number.isSafeInteger(data.expectedUpdatedAt))) ||
+            (data.expectedStatus !== undefined &&
+              !["waiting_owner", "uncertain"].includes(data.expectedStatus))
+          ) {
+            throw new CommandRejectedError(
+              "INVALID_INPUT",
+              "Invalid work version check fields",
+              400,
+            );
+          }
+          const cancelled = workspaceMail.cancelForOwnerOverride(
+            parts[3],
+            data.expectedConversationId.trim(),
+            {
+              expectedUpdatedAt: data.expectedUpdatedAt,
+              expectedStatus: data.expectedStatus,
+              reason: typeof data.reason === "string" ? data.reason : undefined,
+              requireSingleBlocker: false,
+              // 116-V3-P1-01: Re-verify charter current-session, idle lane & reconciling atomically inside cancel tx.
+              assertConversationInactive: (cid) => checkLaneAction("cancel_incoming_work", cid),
+            },
+          );
+          result = cancelled.work;
+          cancelledParentConversationId = cancelled.parentConversationId;
         }
-        const cancelled = workspaceMail.cancelForOwnerOverride(
-          parts[3],
-          data.expectedConversationId.trim(),
-          {
-            expectedUpdatedAt: data.expectedUpdatedAt,
-            expectedStatus: data.expectedStatus,
-            reason: typeof data.reason === "string" ? data.reason : undefined,
-            requireSingleBlocker: false,
-            // 116-V3-P1-01: Re-verify charter current-session, idle lane & reconciling atomically inside cancel tx.
-            assertConversationInactive: (cid) => checkLaneAction("cancel_incoming_work", cid),
-          },
-        );
-        result = cancelled.work;
-        cancelledParentConversationId = cancelled.parentConversationId;
       } else {
         result = workspaceMail.cancel(parts[3], {
           reason: typeof data.reason === "string" ? data.reason : undefined,
           assertConversationInactive: assertInactive,
         });
+        if (result.parent) {
+          try {
+            cancelledParentConversationId = workspaceMail.get(result.parent).conversationId || null;
+          } catch {}
+        }
       }
     }
     if (!result) throw Error("Unknown work action");

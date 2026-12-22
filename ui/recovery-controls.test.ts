@@ -4,7 +4,7 @@ import {observeCurrentSession} from '../src/current-session';
 import {projectCurrentPolicy} from '../src/current-session';
 import {eligibilityDecision} from '../src/lane-availability';
 import {conversationControlState} from './lane-status-view';
-import {pendingDeliverySnapshot} from './pending-delivery-state';
+import {canCancelPendingWork, pendingDeliverySnapshot, pendingWorkCancelPayload} from './pending-delivery-state';
 import {composerPrimary} from './interface-state';
 import {queuedDeliveryLabel} from './deferred-delivery';
 import {resumeAction} from './activity-state';
@@ -55,4 +55,30 @@ test('full queue rejects partial or cross-chat data and preserves uncertain deli
   for(const data of [{conversationId:'other',items,complete:true},{conversationId:'chat',items,complete:false},
     {conversationId:'chat',items:[{id:'accepted',deliveryState:'accepted'}],complete:true}])
     assert.throws(()=>pendingDeliverySnapshot(data,'chat'));
+});
+
+test('PendingDelivery only exposes work cancellation for server-verified queued workspace_work items and builds CAS payload',()=>{
+  const queuedWork = {
+    id: 'msg-1',
+    deliveryState: 'queued',
+    purpose: 'workspace_work',
+    workId: 'work-1',
+    canCancelWork: true,
+    workUpdatedAt: 1797780889276,
+  };
+  assert.equal(canCancelPendingWork(queuedWork), true);
+  assert.deepEqual(pendingWorkCancelPayload('chat-1', queuedWork), {
+    reason: 'Cancelled by owner in lane chat',
+    expectedConversationId: 'chat-1',
+    expectedStatus: 'dispatched',
+    expectedMessageId: 'msg-1',
+    expectedUpdatedAt: 1797780889276,
+  });
+
+  // Fail closed when server confirmation is missing, state moved past queued, or message is user-authored
+  assert.equal(canCancelPendingWork({...queuedWork, canCancelWork: undefined}), false);
+  assert.equal(canCancelPendingWork({...queuedWork, deliveryState: 'sending'}), false);
+  assert.equal(canCancelPendingWork({...queuedWork, deliveryState: 'uncertain'}), false);
+  assert.equal(canCancelPendingWork({...queuedWork, purpose: undefined}), false);
+  assert.equal(canCancelPendingWork({...queuedWork, workId: ''}), false);
 });
