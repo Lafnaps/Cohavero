@@ -681,7 +681,9 @@ export function createSessionProjector(ctx: ManagerContext) {
           snapshot = displayRunSnapshot();
         }
         const project = () => projectConversationSession(c, snapshot, options);
-        return preferValidReadCache && !fresh && !options?.observeExternalProcesses ? readProjection(project) : project();
+        return (preferValidReadCache && !fresh) || options?.observeExternalProcesses
+          ? readProjection(project)
+          : project();
       },
       {},
       {entryStack: false},

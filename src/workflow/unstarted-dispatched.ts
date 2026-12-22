@@ -1,10 +1,19 @@
+import type {CommandRejectCode} from '../command-errors.ts';
 import type {Store} from '../store.ts';
 import type {Conversation} from '../types.ts';
 import type {Work} from '../workspace-mail.ts';
 
 export type DispatchedCancelCheck =
   | {ok: true; conversationId: string; messageId: string}
-  | {ok: false; code: 'BUSY' | 'NEEDS_RECOVERY' | 'CONFLICT'; error: string; status: number};
+  | {
+      ok: false;
+      code: Extract<
+        CommandRejectCode,
+        'BUSY' | 'NEEDS_RECOVERY' | 'INCOMING_WORK_CHANGED' | 'INCOMING_WORK_UNCONFIRMED'
+      >;
+      error: string;
+      status: number;
+    };
 
 /**
  * Verify that a `dispatched` work item is strictly unstarted:
@@ -25,7 +34,7 @@ export function checkUnstartedDispatchedWork(
   if (w.origin === 'chat' || w.status !== 'dispatched') {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_CHANGED',
       status: 409,
       error: 'Cancellation is only available before the next work turn is dispatched',
     };
@@ -33,7 +42,7 @@ export function checkUnstartedDispatchedWork(
   if (!w.conversationId || !w.messageId) {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_UNCONFIRMED',
       status: 409,
       error: 'Delivery binding is unconfirmed; cancelling dispatched work is unavailable.',
     };
@@ -44,7 +53,7 @@ export function checkUnstartedDispatchedWork(
   } catch {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_UNCONFIRMED',
       status: 409,
       error: 'Target conversation is unavailable; cancelling dispatched work is unavailable.',
     };
@@ -83,7 +92,7 @@ export function checkUnstartedDispatchedWork(
   ) {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_UNCONFIRMED',
       status: 409,
       error: 'Delivery record is unconfirmed; cancelling dispatched work is unavailable.',
     };
@@ -98,7 +107,7 @@ export function checkUnstartedDispatchedWork(
   ) {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_CHANGED',
       status: 409,
       error: 'Delivery has already started; stop the worker first',
     };
@@ -109,7 +118,7 @@ export function checkUnstartedDispatchedWork(
   if (!attemptRow) {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_UNCONFIRMED',
       status: 409,
       error: 'Delivery attempt receipt is missing; cancelling dispatched work is unavailable.',
     };
@@ -117,7 +126,7 @@ export function checkUnstartedDispatchedWork(
   if (attemptRow.work_id !== w.id) {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_UNCONFIRMED',
       status: 409,
       error: 'Delivery attempt receipt belongs to another work; cancelling dispatched work is unavailable.',
     };
@@ -128,7 +137,7 @@ export function checkUnstartedDispatchedWork(
   } catch {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_UNCONFIRMED',
       status: 409,
       error: 'Delivery attempt record is damaged; cancelling dispatched work is unavailable.',
     };
@@ -142,7 +151,7 @@ export function checkUnstartedDispatchedWork(
   ) {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_UNCONFIRMED',
       status: 409,
       error: 'Delivery attempt receipt identity is mismatched; cancelling dispatched work is unavailable.',
     };
@@ -155,7 +164,7 @@ export function checkUnstartedDispatchedWork(
   ) {
     return {
       ok: false,
-      code: 'CONFLICT',
+      code: 'INCOMING_WORK_CHANGED',
       status: 409,
       error: 'Delivery has already started; stop the worker first',
     };

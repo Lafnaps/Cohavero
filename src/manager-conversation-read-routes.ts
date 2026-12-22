@@ -4,7 +4,8 @@ import {AttachmentMetadataError} from './store.ts';
 import {findNewerInFamily} from './live-model-catalog.ts';
 import {CodexAgent} from './codex.ts';
 import {geminiSettingsView} from './gemini-integration.ts';
-import {pendingInputs} from './delivery.ts';
+import {hasQueuedDispatchedWorkCandidate, pendingInputs} from './delivery.ts';
+import {observeDispatchedLaneAvailability} from './dispatched-lane-guard.ts';
 import {conversationHistoryView} from './harness-workflow/conversation-history-view.ts';
 import {progressTaskStates} from './progress-task-state.ts';
 import {chatProgressVersion, historyRevision} from './history-revision.ts';
@@ -126,34 +127,28 @@ export async function handleConversationReadRoute(
     return true;
   }
 
-  const pendingInputOptions = (projectedSession?: {execution?: {kind?: string}} | null) => {
-    let historical = false;
-    try {
-      ctx.dispatch.assertCurrentEntity(c);
-    } catch {
-      historical = true;
+  const readPendingItems = async () => {
+    if (!hasQueuedDispatchedWorkCandidate(store, id)) {
+      return pendingInputs(store, id);
     }
-    let externalActive = projectedSession?.execution?.kind === 'external_run';
-    if (!projectedSession && typeof ctx.sessions?.displayRunSnapshot === 'function') {
-      const snapshot = ctx.sessions.displayRunSnapshot();
-      if (snapshot?.error) historical = true;
-      if (typeof ctx.sessions?.projectConversationSession === 'function') {
-        const obs = ctx.sessions.projectConversationSession(c, snapshot);
-        externalActive = obs?.execution?.kind === 'external_run';
-      }
-    } else if (projectedSession && typeof ctx.sessions?.displayRunSnapshot === 'function') {
-      const snapshot = ctx.sessions.displayRunSnapshot();
-      if (snapshot?.error) historical = true;
-    }
-    return {
+    const observed = await observeDispatchedLaneAvailability(ctx, store.get(id));
+    const freshConv = store.get(id);
+    const identityDrifted =
+      (freshConv.nativeId || null) !== observed.nativeId ||
+      freshConv.engine !== observed.engine ||
+      freshConv.profile !== observed.profile ||
+      freshConv.project !== observed.project ||
+      (freshConv.entity || null) !== observed.entity ||
+      (freshConv.entityId || null) !== observed.entityId;
+    return pendingInputs(store, id, {
       conversationBusy: lanes.isBusy(id, {includeRequests: true}),
-      historical,
-      externalActive,
-    };
+      historical: Boolean(observed.historicalError),
+      externalActive: Boolean(observed.externalActive || observed.discoveryError || identityDrifted),
+    });
   };
 
   if (parts[3] === 'pending-inputs') {
-    const items = pendingInputs(store, id, pendingInputOptions());
+    const items = await readPendingItems();
     const files = Object.fromEntries(
       [...new Set(items.flatMap((m) => m.attachments))].map((a) => [a, safePublicAttachment(store, a)]),
     );
@@ -307,7 +302,7 @@ export async function handleConversationReadRoute(
       return originCode ? {...m, originCode} : m;
     });
     const {currentSession, attention, activity} = projected;
-    const pendingItems = pendingInputs(store, id, pendingInputOptions(currentSession));
+    const pendingItems = await readPendingItems();
     const pendingFiles = Object.fromEntries(
       [...new Set(pendingItems.flatMap((m) => m.attachments))].map((a) => [a, safePublicAttachment(store, a)]),
     );

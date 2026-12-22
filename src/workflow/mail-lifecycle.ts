@@ -625,10 +625,7 @@ export function cancelWorkInTransaction(
     if (w.conversationId) assertConversationInactive?.(w.conversationId, w);
     const check = checkUnstartedDispatchedWorkCancel(mail, w);
     if (!check.ok) {
-      if (check.code === 'BUSY' || check.code === 'NEEDS_RECOVERY') {
-        throw new CommandRejectedError(check.code, check.error, check.status);
-      }
-      throw mailConflict(check.error, check.status);
+      throw new CommandRejectedError(check.code, check.error, check.status);
     }
   }
   if (stopped && w.conversationId) {

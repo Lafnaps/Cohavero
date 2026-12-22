@@ -11,6 +11,12 @@ import {
   tryAttachmentOrBusyRejection,
 } from "./command-errors.ts";
 import { assertLaneActionAllowed, type LaneGuardAction } from "./lane-action-guards.ts";
+import {
+  assertObservedDispatchedLane,
+  assertScopedCurrentEntity,
+  observeDispatchedLaneAvailability,
+  type ObservedDispatchedLane,
+} from "./dispatched-lane-guard.ts";
 import { isLaneEffectivelyStopped } from "./owner-stop-store.ts";
 import type { ManagerContext } from "./manager-context.ts";
 import { json, semanticEtag } from "./http.ts";
@@ -977,26 +983,11 @@ export async function handleManagerWorkspaceRoute(
       const conv = store.get(cid);
       let historicalError: string | undefined;
       try {
-        ctx.dispatch.assertCurrentEntity(conv);
+        assertScopedCurrentEntity(ctx, conv);
       } catch (err: any) {
         historicalError = err?.message || "Conversation is no longer the current session of this entity";
       }
-      let externalActive = false;
-      if (
-        typeof ctx.sessions?.displayRunSnapshot === "function" &&
-        typeof ctx.sessions?.projectConversationSession === "function"
-      ) {
-        const snapshot = ctx.sessions.displayRunSnapshot();
-        if (snapshot?.error && !historicalError) {
-          historicalError = snapshot.error;
-        }
-        const projected = ctx.sessions.projectConversationSession(conv, snapshot, {
-          ignoreOwnChanging: options?.ignoreChanging,
-        });
-        externalActive = projected?.execution?.kind === "external_run";
-      }
       assertLaneActionAllowed(action, {
-        externalActive,
         historicalError,
         busy: lanes.isBusy(cid, { includeRequests: true, ignoreChanging: options?.ignoreChanging }),
         conversationStatus: conv.status,
@@ -1145,14 +1136,21 @@ export async function handleManagerWorkspaceRoute(
               400,
             );
           }
+          const expectedConvId = data.expectedConversationId.trim();
+          let observedLane: ObservedDispatchedLane | null = null;
+          try {
+            observedLane = await observeDispatchedLaneAvailability(ctx, store.get(expectedConvId));
+          } catch {
+            observedLane = null;
+          }
           const cancelled = workspaceMail.cancelDispatchedQueued(
             parts[3],
-            data.expectedConversationId.trim(),
+            expectedConvId,
             data.expectedMessageId.trim(),
             {
               expectedUpdatedAt: data.expectedUpdatedAt,
               reason: typeof data.reason === "string" ? data.reason : undefined,
-              assertConversationInactive: (cid) => checkLaneAction("cancel_incoming_work", cid),
+              assertConversationInactive: (cid) => assertObservedDispatchedLane(ctx, cid, observedLane),
             },
           );
           result = cancelled.work;
@@ -1189,11 +1187,26 @@ export async function handleManagerWorkspaceRoute(
           cancelledParentConversationId = cancelled.parentConversationId;
         }
       } else {
+        let observedLegacyLane: ObservedDispatchedLane | null = null;
+        try {
+          const preWork = workspaceMail.get(parts[3]);
+          if (preWork.status === "dispatched" && preWork.conversationId) {
+            observedLegacyLane = await observeDispatchedLaneAvailability(
+              ctx,
+              store.get(preWork.conversationId),
+            );
+          }
+        } catch {
+          observedLegacyLane = null;
+        }
         result = workspaceMail.cancel(parts[3], {
           reason: typeof data.reason === "string" ? data.reason : undefined,
           assertConversationInactive: (cid, work) => {
-            if (work?.status === "dispatched") checkLaneAction("cancel_incoming_work", cid);
-            else assertInactive(cid);
+            if (work?.status === "dispatched") {
+              assertObservedDispatchedLane(ctx, cid, observedLegacyLane);
+            } else {
+              assertInactive(cid);
+            }
           },
         });
         if (result.parent) {

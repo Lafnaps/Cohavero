@@ -9,9 +9,15 @@ import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {Store} from '../src/store.ts';
 import {OwnerTasks} from '../src/owner-tasks.ts';
+import {OwnerStopStore} from '../src/owner-stop-store.ts';
+import {WorkspaceInsights} from '../src/workspace-insights.ts';
+import {ChatDeltaCache} from '../src/chat-delta.ts';
 import {WorkspaceMail} from '../src/workspace-mail.ts';
 import {LaneRuntime} from '../src/lane-runtime.ts';
 import {pendingInputs} from '../src/delivery.ts';
+import {entities} from '../src/catalog.ts';
+import {eligibilityDecision} from '../src/lane-availability.ts';
+import {createSessionProjector} from '../src/manager-session-projection.ts';
 import {commandRejectedBody, isCommandRejectedError} from '../src/command-errors.ts';
 import {handleManagerInternalRoute} from '../src/manager-internal-routes.ts';
 import {handleManagerWorkspaceRoute} from '../src/manager-workspace-routes.ts';
@@ -19,6 +25,7 @@ import {handleConversationReadRoute} from '../src/manager-conversation-read-rout
 import {createTestManagerContext} from './manager-test-context.ts';
 import {I18nProvider} from '../ui/i18n/index.ts';
 import {PendingDelivery} from '../ui/pending-delivery.tsx';
+import {createPendingCancelController} from '../ui/pending-delivery-state.ts';
 
 function setupFixture(t: test.TestContext) {
   const dir = fs.mkdtempSync(path.join(process.env.AW_TEST_ROOT || os.tmpdir(), 'dispatched-cancel-'));
@@ -164,8 +171,18 @@ function setupFixture(t: test.TestContext) {
     },
     sessions: {
       displayRunSnapshot: () => ({checkedAt: new Date().toISOString(), runs: [], error: ''} as any),
-      projectConversationSession: (c: any) =>
-        externalActiveChats.has(c.id) ? ({execution: {kind: 'external_run'}} as any) : ({execution: {kind: 'absent'}} as any),
+      currentSessionForConversation: async (c: any) =>
+        externalActiveChats.has(c.id)
+          ? ({
+              identity: {conversationId: c.id, engine: c.engine, nativeSessionId: c.nativeId || null},
+              execution: {kind: 'external_run', state: 'observed', reason: 'External RUN active'},
+              ownership: {mode: 'external', reason: 'External RUN active'},
+            } as any)
+          : ({
+              identity: {conversationId: c.id, engine: c.engine, nativeSessionId: c.nativeId || null},
+              execution: {kind: 'saved', state: 'absent', reason: ''},
+              ownership: {mode: 'saved', reason: ''},
+            } as any),
     },
     turnEngine: {
       pump: async (cid: string) => {
@@ -1001,4 +1018,461 @@ test('R1-04: externalActive and historical recipient sessions block projection, 
   assert.equal(legacyRes.status, 200);
   assert.equal(f.mail.get(child.id).status, 'cancelled');
   assert.equal(f.store.get(f.revChat.id).status, 'idle');
+});
+
+test('R2-01 & R2-02: real createSessionProjector observes external processes, rejects discovery errors and session drift, and avoids scanning unrelated projects', async (t) => {
+  const dir = fs.mkdtempSync(path.join(process.env.AW_TEST_ROOT || os.tmpdir(), 'r2-real-projector-'));
+  const projectsDir = path.join(dir, 'projects');
+  const alphaDir = path.join(projectsDir, 'Alpha');
+  const alphaEntitiesDir = path.join(alphaDir, 'Entities');
+  const brokenDir = path.join(projectsDir, 'UnrelatedBroken');
+  const brokenEntitiesDir = path.join(brokenDir, 'Entities');
+  fs.mkdirSync(alphaEntitiesDir, {recursive: true});
+  fs.mkdirSync(brokenEntitiesDir, {recursive: true});
+
+  const projectId = randomUUID();
+  const revEntityId = randomUUID();
+  const leadEntityId = randomUUID();
+  const revNativeId = randomUUID();
+
+  fs.mkdirSync(path.join(alphaDir, '.cohavero'), {recursive: true});
+  fs.writeFileSync(
+    path.join(alphaDir, '.cohavero', 'project.json'),
+    JSON.stringify({schemaVersion: 1, projectId, name: 'Alpha', description: '', revision: 1}),
+  );
+  // Broken unrelated project: any accidental unscoped entities(cfg) scan throws immediately!
+  fs.mkdirSync(path.join(brokenDir, '.cohavero'), {recursive: true});
+  fs.writeFileSync(path.join(brokenDir, '.cohavero', 'project.json'), '{not-valid-json');
+  fs.writeFileSync(path.join(brokenEntitiesDir, 'Ghost.md'), '# Ghost\n');
+
+  const leadCharter = path.join(alphaEntitiesDir, 'Lead.md');
+  const revCharter = path.join(alphaEntitiesDir, 'Reviewer.md');
+  fs.writeFileSync(
+    leadCharter,
+    `---\nentity: Lead\nentity_id: ${leadEntityId}\nworkdir: ${alphaDir}\nengine: gemini\nhome_profile: .gemini\nmodel: gemini-4-neon\n---\n# Lead\n`,
+  );
+  fs.writeFileSync(
+    revCharter,
+    `---\nentity: Reviewer\nentity_id: ${revEntityId}\nworkdir: ${alphaDir}\nengine: gemini\nhome_profile: .gemini\nmodel: claude-opus-5-5\nsession_id: ${revNativeId}\n---\n# Reviewer\n`,
+  );
+
+  const store = new Store(path.join(dir, 'workspace.sqlite'));
+  const mail = new WorkspaceMail(store);
+  const ownerTasks = new OwnerTasks(store, mail);
+  const ownerStops = new OwnerStopStore(store);
+  const insights = new WorkspaceInsights(store, mail);
+  const lanes = new LaneRuntime();
+
+  const leadSpec = {
+    id: leadEntityId,
+    project: projectId,
+    entity: 'Lead',
+    title: 'Lead',
+    charter: leadCharter,
+    cwd: alphaDir,
+    engine: 'gemini',
+    defaultEngine: 'gemini',
+    lastEngine: 'gemini',
+    profile: '.gemini',
+    model: 'gemini-4-neon',
+    effort: 'high',
+    pool: ['.gemini'],
+    autoContinue: false,
+    bootstrap: '',
+    aliases: [],
+    engines: {
+      codex: {profile: '.codex', model: 'gpt-6.2-astra', effort: 'high', sessionId: null},
+      claude: {profile: '.claude', model: 'claude-opus-5-5', effort: 'high', sessionId: null},
+      gemini: {profile: '.gemini', model: 'gemini-4-neon', effort: 'high', sessionId: null},
+    },
+  } as any;
+  const revSpec = {
+    id: revEntityId,
+    project: projectId,
+    entity: 'Reviewer',
+    title: 'Reviewer',
+    charter: revCharter,
+    cwd: alphaDir,
+    engine: 'gemini',
+    defaultEngine: 'gemini',
+    lastEngine: 'gemini',
+    profile: '.gemini',
+    model: 'claude-opus-5-5',
+    effort: 'high',
+    pool: ['.gemini'],
+    autoContinue: false,
+    bootstrap: '',
+    aliases: [],
+    engines: {
+      codex: {profile: '.codex', model: 'gpt-6.2-astra', effort: 'high', sessionId: null},
+      claude: {profile: '.claude', model: 'claude-opus-5-5', effort: 'high', sessionId: null},
+      gemini: {profile: '.gemini', model: 'claude-opus-5-5', effort: 'high', sessionId: revNativeId},
+    },
+  } as any;
+
+  mail.sync([leadSpec, revSpec]);
+  const leadEnt = mail.resolve(`${projectId}/Lead`);
+  const revEnt = mail.resolve(`${projectId}/Reviewer`);
+
+  const leadChat = store.create({
+    engine: 'gemini',
+    profile: '.gemini',
+    model: 'gemini-4-neon',
+    cwd: alphaDir,
+    project: projectId,
+    entity: 'Lead',
+    entityId: leadEntityId,
+    title: 'Lead',
+    status: 'running',
+  });
+  const revChat = store.create({
+    engine: 'gemini',
+    profile: '.gemini',
+    model: 'claude-opus-5-5',
+    cwd: alphaDir,
+    project: projectId,
+    entity: 'Reviewer',
+    entityId: revEntityId,
+    nativeId: revNativeId,
+    title: 'Reviewer',
+    status: 'idle',
+  });
+
+  const cfg = {
+    runtime: dir,
+    work: path.join(dir, 'work'),
+    cache: path.join(dir, 'cache'),
+    projects: projectsDir,
+    userRoot: path.join(dir, 'profiles'),
+    testMode: true,
+    localHostId: 'test-host',
+    localHostLabel: 'TestHost',
+  } as any;
+
+  // Sanity check: unscoped entities(cfg) really fails on UnrelatedBroken/project.json
+  assert.throws(() => entities(cfg));
+
+  let externalSample: any = {checkedAt: new Date().toISOString(), processes: [], error: null};
+  let probeCalls = 0;
+  let probeHook: (() => void) | null = null;
+  let assertCurrentCalls = 0;
+
+  const ctx = createTestManagerContext({
+    cfg,
+    store,
+    workspaceMail: mail,
+    ownerTasks,
+    ownerStops,
+    insights,
+    chatDelta: new ChatDeltaCache(),
+    lanes,
+    projectCatalog: {value: {entities: [leadSpec, revSpec], projects: []}, refresh: () => {}} as any,
+    entitySpec: (c: any) => (c.entity === 'Reviewer' ? revSpec : leadSpec),
+    readProjection: (fn) => store.readInputs.run(fn),
+    observeExternalProcesses: async () => {
+      probeCalls += 1;
+      if (probeHook) {
+        const h = probeHook;
+        probeHook = null;
+        h();
+      }
+      return externalSample;
+    },
+    dispatch: {
+      assertCurrentEntity: (c: any, readSpecs?: any[]) => {
+        assertCurrentCalls += 1;
+        // Mirror real dispatcher fallback: undefined readSpecs triggers full entities(cfg)
+        const list = readSpecs ?? entities(cfg);
+        const found = list.find((e: any) => e.id === c.entityId || (e.project === c.project && e.entity === c.entity));
+        if (!found) throw Error('Entity charter is unavailable');
+      },
+      incomingAdmission: () => ({allowed: true, eligibility: eligibilityDecision('READY', 'rev-1')}),
+      workspaceTick: async () => {},
+    } as any,
+    body: async (req) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      return raw.trim() ? JSON.parse(raw) : {};
+    },
+  });
+  ctx.sessions = createSessionProjector(ctx);
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const parts = url.pathname.split('/').filter(Boolean);
+      if (
+        parts[0] === 'api' &&
+        parts[1] === 'conversations' &&
+        parts[2] &&
+        req.method === 'GET' &&
+        (await handleConversationReadRoute(req, res, url, parts, store.get(parts[2]), ctx))
+      ) {
+        return;
+      }
+      if (await handleManagerWorkspaceRoute(req, res, url, parts, ctx)) return;
+      res.writeHead(404, {'Content-Type': 'application/json'});
+      res.end(JSON.stringify({error: 'Not found'}));
+    } catch (e: any) {
+      if (isCommandRejectedError(e) || e?.notAccepted === true) {
+        res.writeHead(e.status || 409, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify(commandRejectedBody(e)));
+        return;
+      }
+      res.writeHead(e?.status || 400, {'Content-Type': 'application/json'});
+      res.end(JSON.stringify({error: e?.message || String(e)}));
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  t.after(async () => {
+    await new Promise<void>((r) => server.close(() => r()));
+    store.close();
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  const base = `http://127.0.0.1:${(server.address() as any).port}`;
+
+  // R2-02: Ordinary chat / pending-inputs read with NO queued workspace_work performs 0 external probes and never scans UnrelatedBroken
+  probeCalls = 0;
+  assertCurrentCalls = 0;
+  const emptyPendingRes = await fetch(`${base}/api/conversations/${revChat.id}/pending-inputs`);
+  assert.equal(emptyPendingRes.status, 200);
+  assert.equal(((await emptyPendingRes.json()) as any).items.length, 0);
+  assert.equal(probeCalls, 0);
+  assert.equal(assertCurrentCalls, 0);
+
+  const emptyChatRes = await fetch(`${base}/api/conversations/${revChat.id}?view=chat`);
+  const emptyChatText = await emptyChatRes.text();
+  assert.equal(emptyChatRes.status, 200, emptyChatText);
+  assert.equal(probeCalls, 0);
+
+  // Dispatch an unstarted work waiting for quota onto Reviewer
+  const leadInputId = 'owner-lead-' + randomUUID().slice(0, 8);
+  store.enqueue(leadChat.id, leadInputId, 'Start review', []);
+  store.patchMessage(leadInputId, {status: 'accepted', nativeTurnId: 'turn-1', continuationMode: 'continue'});
+  const rootTask = ownerTasks.bind(leadChat.id, leadInputId, {continuationMode: 'continue'})!;
+  const child = mail.submit(leadEnt.id, {
+    to: revEnt.id,
+    key: 'r2-real-work-' + randomUUID().slice(0, 8),
+    text: 'Real projector audit',
+    parent: rootTask.id,
+    cause: rootTask.id,
+  }).work;
+  const mid = mail.attachAutoDispatch(child.id, revChat.id, () => {}, {
+    expectedStopRevision: 'rev-1',
+    policyUpdatedAt: Date.now(),
+    autoDispatchSince: Date.now(),
+    cutoffWorkRowId: 0,
+    ownerConversationId: leadChat.id,
+    ownerTaskId: rootTask.id,
+  })!;
+  store.update(revChat.id, {status: 'waiting_quota', error: '.gemini: 10% quota reserve kept for owner'});
+  const workBefore = mail.get(child.id);
+
+  // R2-01 (a): Real external process holding revNativeId blocks BOTH read routes and BOTH cancel endpoints
+  externalSample = {
+    checkedAt: new Date().toISOString(),
+    error: null,
+    processes: [{pid: 888888, parentPid: 1, name: 'gemini.exe', commandLine: `gemini --resume ${revNativeId}`}],
+  };
+  let pJson: any = await (await fetch(`${base}/api/conversations/${revChat.id}/pending-inputs`)).json();
+  assert.equal(pJson.items[0]?.canCancelWork, undefined);
+  let chatJson: any = await (await fetch(`${base}/api/conversations/${revChat.id}?view=chat`)).json();
+  assert.equal(chatJson.pendingInputs.items[0]?.canCancelWork, undefined);
+
+  let casRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      expectedConversationId: revChat.id,
+      expectedStatus: 'dispatched',
+      expectedMessageId: mid,
+      expectedUpdatedAt: workBefore.updatedAt,
+    }),
+  });
+  assert.equal(casRes.status, 409);
+  assert.equal(((await casRes.json()) as any).code, 'EXTERNAL_SESSION_ACTIVE');
+
+  let legacyRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({reason: 'Tasks cancel while external RUN active'}),
+  });
+  assert.equal(legacyRes.status, 409);
+  assert.equal(((await legacyRes.json()) as any).code, 'EXTERNAL_SESSION_ACTIVE');
+  assert.equal(mail.get(child.id).status, 'dispatched');
+
+  // R2-01 (b): External process discovery failure fails closed across BOTH read routes and BOTH cancel endpoints
+  externalSample = {
+    checkedAt: new Date().toISOString(),
+    error: 'Failed to inspect external session processes: timeout',
+    processes: [],
+  };
+  pJson = await (await fetch(`${base}/api/conversations/${revChat.id}/pending-inputs`)).json();
+  assert.equal(pJson.items[0]?.canCancelWork, undefined);
+  chatJson = await (await fetch(`${base}/api/conversations/${revChat.id}?view=chat`)).json();
+  assert.equal(chatJson.pendingInputs.items[0]?.canCancelWork, undefined);
+
+  casRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      expectedConversationId: revChat.id,
+      expectedStatus: 'dispatched',
+      expectedMessageId: mid,
+      expectedUpdatedAt: workBefore.updatedAt,
+    }),
+  });
+  assert.equal(casRes.status, 409);
+  assert.equal(((await casRes.json()) as any).code, 'INCOMING_WORK_UNCONFIRMED');
+
+  legacyRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({reason: 'Tasks cancel during discovery failure'}),
+  });
+  assert.equal(legacyRes.status, 409);
+  assert.equal(((await legacyRes.json()) as any).code, 'INCOMING_WORK_UNCONFIRMED');
+
+  // R2-01 (c): Clean external observation advertises canCancelWork in BOTH read routes (still without scanning UnrelatedBroken)
+  externalSample = {checkedAt: new Date().toISOString(), error: null, processes: []};
+  pJson = await (await fetch(`${base}/api/conversations/${revChat.id}/pending-inputs`)).json();
+  assert.equal(pJson.items[0]?.canCancelWork, true);
+  chatJson = await (await fetch(`${base}/api/conversations/${revChat.id}?view=chat`)).json();
+  assert.equal(chatJson.pendingInputs.items[0]?.canCancelWork, true);
+
+  // R2-01 (d): Session identity drift during async external observation rejects inside transaction
+  const rotatedNativeId = randomUUID();
+  probeHook = () => {
+    store.update(revChat.id, {nativeId: rotatedNativeId});
+  };
+  casRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      expectedConversationId: revChat.id,
+      expectedStatus: 'dispatched',
+      expectedMessageId: mid,
+      expectedUpdatedAt: workBefore.updatedAt,
+    }),
+  });
+  assert.equal(casRes.status, 409);
+  assert.equal(((await casRes.json()) as any).code, 'INCOMING_WORK_CHANGED');
+  assert.equal(mail.get(child.id).status, 'dispatched');
+
+  // Restore nativeId -> cancellation succeeds cleanly
+  store.update(revChat.id, {nativeId: revNativeId});
+  casRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      expectedConversationId: revChat.id,
+      expectedStatus: 'dispatched',
+      expectedMessageId: mid,
+      expectedUpdatedAt: workBefore.updatedAt,
+    }),
+  });
+  assert.equal(casRes.status, 200);
+  assert.equal(mail.get(child.id).status, 'cancelled');
+  assert.equal(store.get(revChat.id).status, 'idle');
+});
+
+test('R2-03: receipt invalidation and start markers return typed 409 codes that trigger PendingDelivery UI stale refresh', async (t) => {
+  const f = setupFixture(t);
+  await new Promise<void>((r) => f.server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(f.server.address() as any).port}`;
+
+  const child = f.mail.submit(f.leadEnt.id, {
+    to: f.revEnt.id,
+    key: 'r2-03-receipt-ui-' + randomUUID().slice(0, 8),
+    text: 'Typed receipt conflict test',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const mid = f.dispatchQueuedToQuotaWait(child.id, f.revChat.id);
+
+  // Initial projection advertises canCancelWork: true
+  const initialPending: any = await (await fetch(`${base}/api/conversations/${f.revChat.id}/pending-inputs`)).json();
+  assert.equal(initialPending.items.length, 1);
+  const projectedItem = initialPending.items[0];
+  assert.equal(projectedItem.canCancelWork, true);
+
+  const livePost = async (route: string, payload?: unknown) => {
+    const res = await fetch(`${base}/api${route}`, {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify(payload ?? {}),
+    });
+    const body: any = await res.json();
+    if (!res.ok) {
+      throw Object.assign(new Error(body.error || 'Request failed'), body, {status: res.status});
+    }
+    return body;
+  };
+
+  // Case 1: Receipt invalidated (deleted) without changing work.updatedAt -> 409 INCOMING_WORK_UNCONFIRMED -> UI refreshes
+  const savedAttempt = f.store.db
+    .prepare('SELECT work_id, data FROM workspace_attempts WHERE id=?')
+    .get(mid) as {work_id: string; data: string};
+  f.store.db.prepare('DELETE FROM workspace_attempts WHERE id=?').run(mid);
+
+  const ctrl = createPendingCancelController(f.revChat.id);
+  let refreshes = 0;
+  let reloads = 0;
+  let lastStatus = 0;
+  let lastCode = '';
+  const ok1 = await ctrl.submit(projectedItem, {
+    post: async (route, payload) => {
+      try {
+        return await livePost(route, payload);
+      } catch (e: any) {
+        lastStatus = e.status;
+        lastCode = e.code;
+        throw e;
+      }
+    },
+    onCancelled: () => {
+      refreshes += 1;
+    },
+    onReload: () => {
+      reloads += 1;
+    },
+  });
+  assert.equal(ok1, false);
+  assert.equal(lastStatus, 409);
+  assert.equal(lastCode, 'INCOMING_WORK_UNCONFIRMED');
+  assert.equal(refreshes, 1, 'INCOMING_WORK_UNCONFIRMED must trigger stale UI refresh');
+  assert.equal(reloads, 1);
+  assert.equal(ctrl.isButtonDisabled(projectedItem.id), false);
+
+  // Case 2: Attempt acquires startedAt without changing work.updatedAt -> 409 INCOMING_WORK_CHANGED -> UI refreshes
+  f.store.db
+    .prepare('INSERT INTO workspace_attempts(id,work_id,data) VALUES(?,?,?)')
+    .run(mid, savedAttempt.work_id, JSON.stringify({...JSON.parse(savedAttempt.data), startedAt: Date.now()}));
+
+  const ok2 = await ctrl.submit(projectedItem, {
+    post: async (route, payload) => {
+      try {
+        return await livePost(route, payload);
+      } catch (e: any) {
+        lastStatus = e.status;
+        lastCode = e.code;
+        throw e;
+      }
+    },
+    onCancelled: () => {
+      refreshes += 1;
+    },
+    onReload: () => {
+      reloads += 1;
+    },
+  });
+  assert.equal(ok2, false);
+  assert.equal(lastStatus, 409);
+  assert.equal(lastCode, 'INCOMING_WORK_CHANGED');
+  assert.equal(refreshes, 2, 'INCOMING_WORK_CHANGED must trigger stale UI refresh');
+  assert.equal(reloads, 2);
+
+  // Fresh pending-inputs after refresh no longer advertises canCancelWork
+  const refreshedPending: any = await (await fetch(`${base}/api/conversations/${f.revChat.id}/pending-inputs`)).json();
+  assert.equal(refreshedPending.items[0]?.canCancelWork, undefined);
 });

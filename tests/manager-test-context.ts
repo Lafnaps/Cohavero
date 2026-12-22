@@ -76,7 +76,12 @@ export function createTestManagerContext(overrides: TestManagerContextOverrides 
       attention: null,
       activity: null,
     }),
-    currentSessionForConversation: async () => null as any,
+    currentSessionForConversation: async (c: Conversation) =>
+      ({
+        identity: {conversationId: c.id, engine: c.engine, nativeSessionId: c.nativeId || null},
+        execution: {kind: 'saved', state: 'absent', reason: ''},
+        ownership: {mode: 'saved', reason: ''},
+      }) as any,
     currentSessionViews: async () => [],
     checkSettingLifecycle: async () => {},
     continuationPermissions: () => [],

@@ -19,6 +19,36 @@ export interface PendingInputsOptions {
   externalActive?: boolean;
 }
 
+/**
+ * Fast synchronous pre-check (SQLite-only, zero filesystem/process calls) to decide
+ * whether a conversation has any queued `workspace_work` item that could qualify for
+ * `canCancelWork` in pending-input projections.
+ */
+export function hasQueuedDispatchedWorkCandidate(store: Store, chat: string): boolean {
+  const ids = store.pendingInputMetadata(chat, true);
+  if (ids.length === 0) return false;
+  for (const meta of ids) {
+    if (meta.role !== "system" || meta.status !== "queued") continue;
+    const m = store.message(meta.id);
+    if (!m || m.status !== "queued" || m.role !== "system" || m.purpose !== "workspace_work" || !m.workId) {
+      continue;
+    }
+    try {
+      const row = store.db
+        .prepare("SELECT status, data FROM workspace_work WHERE id=?")
+        .get(m.workId) as RawWorkRow | undefined;
+      if (!row) continue;
+      const w = parseWorkRow(row);
+      if (w.conversationId === chat && w.messageId === m.id && checkUnstartedDispatchedWork(store, w).ok) {
+        return true;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
 function unstartedQueuedWorkMeta(
   store: Store,
   chatId: string,
