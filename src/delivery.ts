@@ -1,7 +1,8 @@
 import type { Store } from "./store.ts";
-import type { Conversation, Message } from "./types.ts";
+import type { Message } from "./types.ts";
 import { CommandRejectedError } from "./command-errors.ts";
 import { parseWorkRow, type RawWorkRow } from "./workflow/work-row.ts";
+import { checkUnstartedDispatchedWork } from "./workflow/unstarted-dispatched.ts";
 
 export function deliveryMode(
   value: unknown,
@@ -15,29 +16,23 @@ export function deliveryMode(
 export interface PendingInputsOptions {
   conversationBusy?: boolean;
   historical?: boolean;
+  externalActive?: boolean;
 }
 
 function unstartedQueuedWorkMeta(
   store: Store,
-  chat: Conversation | undefined,
-  hasActiveNonQueued: boolean,
+  chatId: string,
   m: Message,
   options?: PendingInputsOptions,
 ): { canCancelWork: true; workUpdatedAt: number } | null {
   if (
     options?.conversationBusy ||
     options?.historical ||
-    !chat ||
-    ["running", "reconciling"].includes(chat.status) ||
-    hasActiveNonQueued ||
+    options?.externalActive ||
     m.status !== "queued" ||
+    m.role !== "system" ||
     m.purpose !== "workspace_work" ||
-    !m.workId ||
-    !!m.nativeTurnId ||
-    !!m.turnIdentity ||
-    m.completionPending === true ||
-    chat.executionBinding?.pendingInputId === m.id ||
-    chat.currentExecution?.inputId === m.id
+    !m.workId
   ) {
     return null;
   }
@@ -47,28 +42,8 @@ function unstartedQueuedWorkMeta(
       .get(m.workId) as RawWorkRow | undefined;
     if (!row) return null;
     const w = parseWorkRow(row);
-    if (
-      w.origin === "chat" ||
-      w.status !== "dispatched" ||
-      w.conversationId !== chat.id ||
-      w.messageId !== m.id
-    ) {
-      return null;
-    }
-    const attemptRow = store.db
-      .prepare("SELECT data FROM workspace_attempts WHERE id=? AND work_id=?")
-      .get(m.id, w.id) as { data: string } | undefined;
-    if (attemptRow) {
-      const attemptData = JSON.parse(attemptRow.data);
-      if (
-        attemptData?.status !== "queued" ||
-        attemptData?.startedAt != null ||
-        attemptData?.finishedAt != null ||
-        attemptData?.nativeTurnId != null
-      ) {
-        return null;
-      }
-    }
+    if (w.conversationId !== chatId || w.messageId !== m.id) return null;
+    if (!checkUnstartedDispatchedWork(store, w).ok) return null;
     return { canCancelWork: true, workUpdatedAt: w.updatedAt };
   } catch {
     return null;
@@ -81,17 +56,6 @@ function unstartedQueuedWorkMeta(
 export function pendingInputs(store: Store, chat: string, options?: PendingInputsOptions) {
   const ids = store.pendingInputMetadata(chat, true);
   if (ids.length === 0) return [];
-  let conv: Conversation | undefined;
-  try {
-    conv = store.get(chat);
-  } catch {
-    conv = undefined;
-  }
-  const hasActiveNonQueued = ids.some(
-    (meta) =>
-      meta.role !== "assistant" &&
-      (meta.status !== "queued" || meta.completionPending === true),
-  );
   return ids.flatMap(meta => {
     const m = store.message(meta.id);
     if (!m || m.role === 'assistant') return [];
@@ -104,7 +68,7 @@ export function pendingInputs(store: Store, chat: string, options?: PendingInput
       : m.deliveryMode === 'immediate' ? 'Waiting for the current runner to become available.' : 'Queued after the current turn.';
     const cancelMeta =
       deliveryState === "queued"
-        ? unstartedQueuedWorkMeta(store, conv, hasActiveNonQueued, m, options)
+        ? unstartedQueuedWorkMeta(store, chat, m, options)
         : null;
     return [{...m, deliveryState, reason, ...(cancelMeta || {})}];
   });

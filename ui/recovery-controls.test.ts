@@ -4,7 +4,12 @@ import {observeCurrentSession} from '../src/current-session';
 import {projectCurrentPolicy} from '../src/current-session';
 import {eligibilityDecision} from '../src/lane-availability';
 import {conversationControlState} from './lane-status-view';
-import {canCancelPendingWork, pendingDeliverySnapshot, pendingWorkCancelPayload} from './pending-delivery-state';
+import {
+  canCancelPendingWork,
+  createPendingCancelController,
+  pendingDeliverySnapshot,
+  pendingWorkCancelPayload,
+} from './pending-delivery-state';
 import {composerPrimary} from './interface-state';
 import {queuedDeliveryLabel} from './deferred-delivery';
 import {resumeAction} from './activity-state';
@@ -81,4 +86,123 @@ test('PendingDelivery only exposes work cancellation for server-verified queued 
   assert.equal(canCancelPendingWork({...queuedWork, deliveryState: 'uncertain'}), false);
   assert.equal(canCancelPendingWork({...queuedWork, purpose: undefined}), false);
   assert.equal(canCancelPendingWork({...queuedWork, workId: ''}), false);
+});
+
+test('R1-05: PendingDelivery cancel controller blocks rapid double-clicks, keeps cancelled item disabled until refresh removes it, ignores chat switch races, and handles rejections', async () => {
+  const item = {
+    id: 'msg-1',
+    deliveryState: 'queued',
+    purpose: 'workspace_work',
+    workId: 'work-1',
+    canCancelWork: true,
+    workUpdatedAt: 1797780889276,
+  };
+
+  // 1. Rapid double-click + delayed refresh after 200 OK
+  let resolvePost!: (v: unknown) => void;
+  let postCalls = 0;
+  let onCancelledCalls = 0;
+  let onReloadCalls = 0;
+  const ctrl = createPendingCancelController('chat-1');
+  const post = () => {
+    postCalls += 1;
+    return new Promise((r) => {
+      resolvePost = r;
+    });
+  };
+
+  const p1 = ctrl.submit(item, {
+    post,
+    onCancelled: () => {
+      onCancelledCalls += 1;
+    },
+    onReload: () => {
+      onReloadCalls += 1;
+    },
+  });
+  assert.equal(ctrl.isButtonDisabled('msg-1'), true);
+  assert.equal(ctrl.isButtonCancelling('msg-1'), true);
+  // Rapid second click while first POST is in flight -> ignored
+  assert.equal(await ctrl.submit(item, {post}), false);
+  assert.equal(postCalls, 1);
+
+  resolvePost({ok: true});
+  assert.equal(await p1, true);
+  assert.equal(onCancelledCalls, 1);
+  assert.equal(onReloadCalls, 1);
+
+  // Stale snapshot still contains msg-1 while refresh is pending -> button stays disabled, no duplicate POST
+  ctrl.reconcileItems([item]);
+  assert.equal(ctrl.isButtonDisabled('msg-1'), true);
+  assert.equal(ctrl.isButtonCancelling('msg-1'), true);
+  assert.equal(await ctrl.submit(item, {post}), false);
+  assert.equal(postCalls, 1);
+
+  // Fresh snapshot confirms removal -> cleared cleanly
+  ctrl.reconcileItems([]);
+  assert.equal(ctrl.isButtonDisabled('msg-1'), false);
+  assert.equal(ctrl.isButtonCancelling('msg-1'), false);
+
+  // 2. Chat switch while POST is in flight (both resolve and reject ignored)
+  let resolveSwitched!: (v: unknown) => void;
+  let switchedCallbacks = 0;
+  const pSwitchOk = ctrl.submit(item, {
+    post: () =>
+      new Promise((r) => {
+        resolveSwitched = r;
+      }),
+    onCancelled: () => {
+      switchedCallbacks += 1;
+    },
+  });
+  ctrl.setChat('chat-2');
+  assert.equal(ctrl.getState().chatId, 'chat-2');
+  assert.equal(ctrl.isButtonDisabled('msg-1'), false);
+  resolveSwitched({ok: true});
+  assert.equal(await pSwitchOk, false);
+  assert.equal(switchedCallbacks, 0);
+  assert.equal(ctrl.getState().cancelledIds.length, 0);
+
+  let rejectSwitched!: (err: unknown) => void;
+  const pSwitchErr = ctrl.submit(item, {
+    post: () =>
+      new Promise((_, rej) => {
+        rejectSwitched = rej;
+      }),
+    onCancelled: () => {
+      switchedCallbacks += 1;
+    },
+  });
+  ctrl.setChat('chat-3');
+  rejectSwitched(Object.assign(new Error('Conflict'), {code: 'BUSY'}));
+  assert.equal(await pSwitchErr, false);
+  assert.equal(ctrl.getState().actionError, null);
+  assert.equal(switchedCallbacks, 0);
+
+  // 3. Server rejection clears lock, records error, and triggers refresh only on stale codes
+  let staleRefreshes = 0;
+  const okAfterBusy = await ctrl.submit(item, {
+    post: async () => {
+      throw Object.assign(new Error('Lane is busy'), {code: 'BUSY'});
+    },
+    onCancelled: () => {
+      staleRefreshes += 1;
+    },
+  });
+  assert.equal(okAfterBusy, false);
+  assert.equal(ctrl.isButtonDisabled('msg-1'), false);
+  assert.ok(ctrl.getState().actionError);
+  assert.equal(staleRefreshes, 1);
+
+  // Non-stale error does not trigger stale refresh
+  await ctrl.submit(item, {
+    post: async () => {
+      throw new Error('Unexpected failure');
+    },
+    onCancelled: () => {
+      staleRefreshes += 1;
+    },
+  });
+  assert.equal(staleRefreshes, 1);
+  assert.ok(ctrl.getState().actionError);
 });

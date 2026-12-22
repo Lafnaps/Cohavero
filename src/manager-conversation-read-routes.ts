@@ -126,16 +126,29 @@ export async function handleConversationReadRoute(
     return true;
   }
 
-  const pendingInputOptions = () => {
+  const pendingInputOptions = (projectedSession?: {execution?: {kind?: string}} | null) => {
     let historical = false;
     try {
       ctx.dispatch.assertCurrentEntity(c);
     } catch {
       historical = true;
     }
+    let externalActive = projectedSession?.execution?.kind === 'external_run';
+    if (!projectedSession && typeof ctx.sessions?.displayRunSnapshot === 'function') {
+      const snapshot = ctx.sessions.displayRunSnapshot();
+      if (snapshot?.error) historical = true;
+      if (typeof ctx.sessions?.projectConversationSession === 'function') {
+        const obs = ctx.sessions.projectConversationSession(c, snapshot);
+        externalActive = obs?.execution?.kind === 'external_run';
+      }
+    } else if (projectedSession && typeof ctx.sessions?.displayRunSnapshot === 'function') {
+      const snapshot = ctx.sessions.displayRunSnapshot();
+      if (snapshot?.error) historical = true;
+    }
     return {
       conversationBusy: lanes.isBusy(id, {includeRequests: true}),
       historical,
+      externalActive,
     };
   };
 
@@ -294,7 +307,7 @@ export async function handleConversationReadRoute(
       return originCode ? {...m, originCode} : m;
     });
     const {currentSession, attention, activity} = projected;
-    const pendingItems = pendingInputs(store, id, pendingInputOptions());
+    const pendingItems = pendingInputs(store, id, pendingInputOptions(currentSession));
     const pendingFiles = Object.fromEntries(
       [...new Set(pendingItems.flatMap((m) => m.attachments))].map((a) => [a, safePublicAttachment(store, a)]),
     );

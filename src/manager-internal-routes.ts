@@ -6,6 +6,7 @@ import {validateWaitFor} from './owner-attention.ts';
 import {validateReportText} from './task-limits.ts';
 import {json, body as readBody} from './http.ts';
 import {CommandRejectedError} from './command-errors.ts';
+import {nextQueued} from './delivery.ts';
 import {checkUnstartedDispatchedWorkCancel} from './workflow/mail-lifecycle.ts';
 import {exportBackup} from './backup.ts';
 import {dataLimits} from './data-limits.ts';
@@ -336,8 +337,9 @@ export async function handleManagerInternalRoute(
       });
 
     if (['list_entities', 'send_work', 'report_work', 'get_work', 'cancel_work'].includes(parts[3])) {
-      if (!c.entity) throw Error('Workspace mail is only available in a project entity chat');
-      const sender = workspaceMail.resolve(c.project + '/' + c.entity);
+      const currentSenderChat = store.get(id);
+      if (!currentSenderChat.entity) throw Error('Workspace mail is only available in a project entity chat');
+      const sender = workspaceMail.resolve(currentSenderChat.project + '/' + currentSenderChat.entity);
       if (parts[3] === 'list_entities') {
         json(res, 200, {
           entities: workspaceMail
@@ -348,20 +350,21 @@ export async function handleManagerInternalRoute(
         return true;
       }
       const checkCancelWorkAuthority = (work: ReturnType<typeof workspaceMail.get>): string | null => {
+        const senderChat = store.get(id);
         const task = ownerTasks.current(id);
         const input = store.activeInput(id);
         const sameTaskOwnerId = resolveSameTaskOwnerId({
           input,
           task,
           work,
-          conversation: c,
+          conversation: senderChat,
           store,
           workspaceMail,
           laneStopDecision,
           expectedActiveGeneration: () => readConfirmedActiveGeneration(cfg.runtime),
         });
         if (work.origin === 'chat') return 'Cannot cancel a root owner task via cancel_work';
-        if (task && input && sameTaskOwnerId && input.taskId === task.id && c.activeTaskId === task.id && task.origin === 'chat' && !laneStopDecision(c, true)) {
+        if (task && input && sameTaskOwnerId && input.taskId === task.id && senderChat.activeTaskId === task.id && task.origin === 'chat' && !laneStopDecision(senderChat, true)) {
           let ancestor = work.parent;
           let related = false;
           const seen = new Set<string>();
@@ -384,7 +387,7 @@ export async function handleManagerInternalRoute(
           if (!incoming || !input || input.workId !== incoming.id || !ar || work.from !== sender.id || work.parent !== incoming.id) {
             return 'Cancelling work requires an active owner task without Stop';
           }
-          if (laneStopDecision(c, true)) {
+          if (laneStopDecision(senderChat, true)) {
             return 'Lane is stopped (Stop)';
           }
           // R2-01: Nested autoDispatch receipts may set ownerConversationId without ownerTaskId;
@@ -459,7 +462,8 @@ export async function handleManagerInternalRoute(
         if (Object.keys(data).some((k) => !['id', 'cancelQueuedChildren', 'reason'].includes(k)) || typeof data.id !== 'string' || !data.id.trim()) {
           throw Error('Exact work ID is required for cancellation');
         }
-        const work = workspaceMail.get(String(data.id).trim());
+        const workId = String(data.id).trim();
+        const work = workspaceMail.get(workId);
         const denial = checkCancelWorkAuthority(work);
         if (denial) throw Error(denial);
         const reason = typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim().slice(0, 500) : undefined;
@@ -475,6 +479,10 @@ export async function handleManagerInternalRoute(
         const {work: cancelled, cancelledChildren, affectedConversationIds} = workspaceMail.cancelTree(work.id, {
           cancelQueuedChildren: data.cancelQueuedChildren === true,
           reason,
+          assertBeforeCancel: () => {
+            const freshDenial = checkCancelWorkAuthority(workspaceMail.get(workId));
+            if (freshDenial) throw Error(freshDenial);
+          },
           assertConversationInactive: assertInactive,
         });
         notify(id, true);
@@ -483,6 +491,9 @@ export async function handleManagerInternalRoute(
           if (cid && !notified.has(cid)) {
             notified.add(cid);
             notify(cid, true);
+          }
+          if (cid && nextQueued(store, cid)) {
+            setImmediate(() => void ctx.turnEngine.pump(cid));
           }
         }
         setImmediate(() => void ctx.dispatch.workspaceTick());

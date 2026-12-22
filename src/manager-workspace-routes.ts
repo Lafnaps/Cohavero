@@ -981,7 +981,22 @@ export async function handleManagerWorkspaceRoute(
       } catch (err: any) {
         historicalError = err?.message || "Conversation is no longer the current session of this entity";
       }
+      let externalActive = false;
+      if (
+        typeof ctx.sessions?.displayRunSnapshot === "function" &&
+        typeof ctx.sessions?.projectConversationSession === "function"
+      ) {
+        const snapshot = ctx.sessions.displayRunSnapshot();
+        if (snapshot?.error && !historicalError) {
+          historicalError = snapshot.error;
+        }
+        const projected = ctx.sessions.projectConversationSession(conv, snapshot, {
+          ignoreOwnChanging: options?.ignoreChanging,
+        });
+        externalActive = projected?.execution?.kind === "external_run";
+      }
       assertLaneActionAllowed(action, {
+        externalActive,
         historicalError,
         busy: lanes.isBusy(cid, { includeRequests: true, ignoreChanging: options?.ignoreChanging }),
         conversationStatus: conv.status,
@@ -1176,7 +1191,10 @@ export async function handleManagerWorkspaceRoute(
       } else {
         result = workspaceMail.cancel(parts[3], {
           reason: typeof data.reason === "string" ? data.reason : undefined,
-          assertConversationInactive: assertInactive,
+          assertConversationInactive: (cid, work) => {
+            if (work?.status === "dispatched") checkLaneAction("cancel_incoming_work", cid);
+            else assertInactive(cid);
+          },
         });
         if (result.parent) {
           try {
@@ -1192,7 +1210,7 @@ export async function handleManagerWorkspaceRoute(
     if (cancelledParentConversationId && cancelledParentConversationId !== result.conversationId)
       notify(cancelledParentConversationId, true);
     json(res, 200, result);
-    if (result.origin === "chat" && result.conversationId)
+    if (result.conversationId && (result.origin === "chat" || nextQueued(store, result.conversationId)))
       setImmediate(() => void ctx.turnEngine.pump(result!.conversationId!));
     setImmediate(() => void ctx.dispatch.workspaceTick());
     return true;

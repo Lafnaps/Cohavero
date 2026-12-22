@@ -2,24 +2,16 @@ import React,{useEffect,useRef,useState} from 'react';
 import {deliveryLabel} from './delivery';
 import {
   canCancelPendingWork,
+  createPendingCancelController,
   pendingDeliverySnapshot,
-  pendingWorkCancelPayload,
+  type PendingCancelController,
+  type PendingCancelState,
 } from './pending-delivery-state';
 import {readPendingInputs} from './pending-read';
 import {
-  captureServerError,
   renderStoredUiError,
   useI18n,
-  type StoredUiError,
 } from './i18n/index.ts';
-
-const STALE_CANCEL_CODES = new Set([
-  'INCOMING_WORK_CHANGED',
-  'INCOMING_WORK_UNCONFIRMED',
-  'BUSY',
-  'NEEDS_RECOVERY',
-  'REVISION_CHANGED',
-]);
 
 export function PendingDelivery({
   chatId,
@@ -49,23 +41,25 @@ export function PendingDelivery({
       : null;
   const [snapshot, setSnapshot] = useState<{ chat: string; items: any[] } | null>(null);
   const [error, setError] = useState('');
-  const [cancellingId, setCancellingId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<StoredUiError | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const activeChatRef = useRef(chatId);
-  const mountedRef = useRef(true);
-  activeChatRef.current = chatId;
+  const controllerRef = useRef<PendingCancelController | null>(null);
+  const [cancelState, setCancelState] = useState<PendingCancelState>(() => ({
+    chatId,
+    inFlightId: null,
+    cancelledIds: [],
+    actionError: null,
+  }));
+  if (!controllerRef.current) {
+    controllerRef.current = createPendingCancelController(chatId, setCancelState);
+  }
 
   useEffect(() => {
-    mountedRef.current = true;
+    const activeController = createPendingCancelController(chatId, setCancelState);
+    controllerRef.current = activeController;
+    setCancelState(activeController.getState());
     return () => {
-      mountedRef.current = false;
+      activeController.dispose();
     };
-  }, []);
-
-  useEffect(() => {
-    setCancellingId(null);
-    setActionError(null);
   }, [chatId]);
 
   useEffect(() => {
@@ -88,35 +82,22 @@ export function PendingDelivery({
     };
   }, [chatId, revision, reloadNonce, api, inlineItems !== null]);
 
+  const items = inlineItems !== null ? inlineItems : snapshot?.chat === chatId ? snapshot.items : null;
+
+  useEffect(() => {
+    controllerRef.current?.reconcileItems(items);
+  }, [items]);
+
   async function cancelQueuedWork(m: any) {
-    if (!post || cancellingId !== null || !canCancelPendingWork(m)) return;
-    const targetChatId = chatId;
-    setCancellingId(m.id);
-    setActionError(null);
-    try {
-      await post(
-        '/workspace/work/' + encodeURIComponent(m.workId) + '/cancel',
-        pendingWorkCancelPayload(targetChatId, m),
-      );
-      if (!mountedRef.current || activeChatRef.current !== targetChatId) return;
-      onCancelled?.();
-      if (inlineItems === null) setReloadNonce((n) => n + 1);
-    } catch (e: any) {
-      if (!mountedRef.current || activeChatRef.current !== targetChatId) return;
-      setActionError(captureServerError(e, 'command', { key: 'composerAct.cancelFailed' }));
-      if (STALE_CANCEL_CODES.has(e?.code)) {
-        onCancelled?.();
-        if (inlineItems === null) setReloadNonce((n) => n + 1);
-      }
-    } finally {
-      if (mountedRef.current && activeChatRef.current === targetChatId) {
-        setCancellingId(null);
-      }
-    }
+    await controllerRef.current?.submit(m, {
+      post,
+      onCancelled,
+      onReload: inlineItems === null ? () => setReloadNonce((n) => n + 1) : undefined,
+    });
   }
 
-  const items = inlineItems !== null ? inlineItems : snapshot?.chat === chatId ? snapshot.items : null;
-  const renderedActionError = renderStoredUiError(actionError, locale, t);
+  const cancelledSet = new Set(cancelState.cancelledIds);
+  const renderedActionError = renderStoredUiError(cancelState.actionError, locale, t);
   if (!error && !renderedActionError && (!items || items.length === 0)) return null;
   return <details className="pending-delivery">
     <summary>{t('pendingDeliv.summary')}{items ? ' · ' + fmt.number(items.length) : ''}{error ? ' · ' + t('pendingDeliv.refreshFailed') : ''}</summary>
@@ -124,7 +105,10 @@ export function PendingDelivery({
     {renderedActionError && <p role="alert" className="delivery-error">{renderedActionError}</p>}
     {!items && !error && <p>{t('pendingDeliv.loadingList')}</p>}
     {items?.length === 0 && <p>{t('pendingDeliv.empty')}</p>}
-    <div className="pending-delivery-list">{items?.map(m => <article key={m.id} data-pending-message-id={m.id}>
+    <div className="pending-delivery-list">{items?.map(m => {
+      const cancelling = cancelState.inFlightId === m.id || cancelledSet.has(m.id);
+      const disabled = cancelState.inFlightId !== null || cancelledSet.has(m.id);
+      return <article key={m.id} data-pending-message-id={m.id}>
       <strong>{m.deliveryState === 'queued' ? t('pendingDeliv.stateQueued') : m.deliveryState === 'sending' ? t('pendingDeliv.stateSending') : t('pendingDeliv.stateUncertain')}</strong>
       <small>{deliveryLabel(m.deliveryMode, false, t)}{m.createdAt ? ' · ' + fmt.dateTime(m.createdAt, 'dateTime', '') : ''}</small>
       <p dir="auto">{m.text || t('pendingDeliv.attachmentFallback')}</p>
@@ -135,15 +119,16 @@ export function PendingDelivery({
           <button
             type="button"
             className="pending-delivery-cancel"
-            disabled={cancellingId !== null}
-            aria-busy={cancellingId === m.id}
+            disabled={disabled}
+            aria-busy={cancelling}
             title={t('pendingDeliv.cancelWorkTitle')}
             onClick={() => void cancelQueuedWork(m)}
           >
-            {cancellingId === m.id ? t('pendingDeliv.cancelling') : t('work.cancelAssignment')}
+            {cancelling ? t('pendingDeliv.cancelling') : t('work.cancelAssignment')}
           </button>
         </div>
       )}
-    </article>)}</div>
+    </article>;
+    })}</div>
   </details>;
 }

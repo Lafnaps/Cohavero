@@ -407,7 +407,7 @@ export class WorkspaceMail {
     unblockWaitingParents(this);
   }
 
-  cancel(id: string, options?: {reason?: string; assertConversationInactive?: (conversationId: string) => void}): Work {
+  cancel(id: string, options?: {reason?: string; assertConversationInactive?: (conversationId: string, work?: Work) => void}): Work {
     return runMailTransaction(this.store, () => {
       const w = cancelWorkInTransaction(this, id, options?.reason, options?.assertConversationInactive);
       this.unblockParents();
@@ -415,14 +415,7 @@ export class WorkspaceMail {
     });
   }
 
-  cancelTree(
-    id: string,
-    options?: {
-      cancelQueuedChildren?: boolean;
-      reason?: string;
-      assertConversationInactive?: (conversationId: string) => void;
-    },
-  ): {work: Work; cancelledChildren: string[]; affectedConversationIds: string[]} {
+  cancelTree(id: string, options?: Parameters<typeof cancelWorkTree>[2]): ReturnType<typeof cancelWorkTree> {
     return cancelWorkTree(this, id, options);
   }
 
@@ -430,12 +423,8 @@ export class WorkspaceMail {
     id: string,
     expectedConversationId: string,
     expectedMessageId: string,
-    options?: {
-      expectedUpdatedAt?: number;
-      reason?: string;
-      assertConversationInactive?: (conversationId: string) => void;
-    },
-  ): {work: Work; parentConversationId: string | null} {
+    options?: Parameters<typeof cancelDispatchedQueuedWork>[4],
+  ): ReturnType<typeof cancelDispatchedQueuedWork> {
     return cancelDispatchedQueuedWork(this, id, expectedConversationId, expectedMessageId, options);
   }
 

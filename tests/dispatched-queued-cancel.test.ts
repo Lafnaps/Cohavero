@@ -142,8 +142,11 @@ function setupFixture(t: test.TestContext) {
   const rootTask = ownerTasks.bind(leadChat.id, leadInputId, {continuationMode: 'continue'})!;
 
   const notifications: Array<{id: string; list?: boolean}> = [];
+  const pumpedChats: string[] = [];
   const stoppedChats = new Set<string>();
   const historicalChats = new Set<string>();
+  const externalActiveChats = new Set<string>();
+  let beforeBodyHook: (() => Promise<void>) | null = null;
 
   const ctx = createTestManagerContext({
     cfg: {runtime: dir, work: dir, cache: dir, projects: dir} as any,
@@ -152,9 +155,22 @@ function setupFixture(t: test.TestContext) {
     ownerTasks,
     lanes,
     submitWorkspaceWork: (from, input) => mail.submit(from, input),
-    laneStopDecision: (c) => (stoppedChats.has(c.id) ? ({code: 'OWNER_LANE_STOP'} as any) : null),
+    laneStopDecision: (c) =>
+      stoppedChats.has(c.id) || c.status === 'paused_by_owner' || Boolean(c.ownerStop?.stopped)
+        ? ({code: 'OWNER_LANE_STOP'} as any)
+        : null,
     notify: (id, list) => {
       notifications.push({id, list});
+    },
+    sessions: {
+      displayRunSnapshot: () => ({checkedAt: new Date().toISOString(), runs: [], error: ''} as any),
+      projectConversationSession: (c: any) =>
+        externalActiveChats.has(c.id) ? ({execution: {kind: 'external_run'}} as any) : ({execution: {kind: 'absent'}} as any),
+    },
+    turnEngine: {
+      pump: async (cid: string) => {
+        pumpedChats.push(cid);
+      },
     },
     dispatch: {
       assertCurrentEntity: (c: any) => {
@@ -165,6 +181,11 @@ function setupFixture(t: test.TestContext) {
       workspaceTick: async () => {},
     } as any,
     body: async (req) => {
+      if (beforeBodyHook) {
+        const hook = beforeBodyHook;
+        beforeBodyHook = null;
+        await hook();
+      }
       let raw = '';
       for await (const chunk of req) raw += chunk;
       return raw.trim() ? JSON.parse(raw) : {};
@@ -249,8 +270,13 @@ function setupFixture(t: test.TestContext) {
     runnerChat,
     rootTask,
     notifications,
+    pumpedChats,
     stoppedChats,
     historicalChats,
+    externalActiveChats,
+    setBeforeBodyHook: (fn: (() => Promise<void>) | null) => {
+      beforeBodyHook = fn;
+    },
     server,
     dispatchQueued,
     dispatchQueuedToQuotaWait,
@@ -641,4 +667,338 @@ test('PendingDelivery renders Cancel assignment button only for verified queued 
     ),
   );
   assert.doesNotMatch(htmlWithoutPost, /pending-delivery-cancel/);
+});
+
+test('R1-01: MCP cancel_work revalidates fresh sender Stop committed while awaiting request body', async (t) => {
+  const f = setupFixture(t);
+  await new Promise<void>((r) => f.server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(f.server.address() as any).port}`;
+
+  const child = f.mail.submit(f.leadEnt.id, {
+    to: f.revEnt.id,
+    key: 'r1-01-stop-' + randomUUID().slice(0, 8),
+    text: 'Audit while Stop lands',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const mid = f.dispatchQueuedToQuotaWait(child.id, f.revChat.id);
+
+  // Persist owner Stop on sender conversation DURING await body(req), while owner input remains accepted
+  f.setBeforeBodyHook(async () => {
+    f.store.update(f.leadChat.id, {
+      status: 'paused_by_owner',
+      ownerStop: {
+        version: 1,
+        scope: 'lane',
+        targetId: f.leadChat.id,
+        stopped: true,
+        revision: 1,
+        updatedAt: new Date().toISOString(),
+        actor: 'owner',
+        reason: 'Stopped during body await',
+      } as any,
+    });
+  });
+
+  const res = await fetch(`${base}/internal/conversations/${f.leadChat.id}/cancel_work`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({id: child.id, reason: 'Must be rejected after Stop'}),
+  });
+  assert.equal(res.status, 400);
+  const body: any = await res.json();
+  assert.match(body.error, /Stop/i);
+  assert.equal(f.mail.get(child.id).status, 'dispatched');
+  assert.equal(f.store.message(mid)?.status, 'queued');
+});
+
+test('R1-02: missing, mismatched, malformed, started attempts or non-workspace_work messages block projection and cancellation without mutating unrelated receipts', async (t) => {
+  const f = setupFixture(t);
+  await new Promise<void>((r) => f.server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(f.server.address() as any).port}`;
+
+  const child = f.mail.submit(f.leadEnt.id, {
+    to: f.revEnt.id,
+    key: 'r1-02-attempt-' + randomUUID().slice(0, 8),
+    text: 'Attempt validation test',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const otherWork = f.mail.submit(f.leadEnt.id, {
+    to: f.helperEnt.id,
+    key: 'r1-02-other-' + randomUUID().slice(0, 8),
+    text: 'Unrelated work',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const mid = f.dispatchQueuedToQuotaWait(child.id, f.revChat.id);
+  const origAttempt = f.store.db
+    .prepare('SELECT work_id, data FROM workspace_attempts WHERE id=?')
+    .get(mid) as {work_id: string; data: string};
+
+  const assertBlockedEverywhere = async () => {
+    const pJson: any = await (await fetch(`${base}/api/conversations/${f.revChat.id}/pending-inputs`)).json();
+    assert.equal(pJson.items[0]?.canCancelWork, undefined);
+    const mcpRes = await fetch(`${base}/internal/conversations/${f.leadChat.id}/cancel_work`, {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({id: child.id}),
+    });
+    assert.notEqual(mcpRes.status, 200);
+    const httpRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        expectedConversationId: f.revChat.id,
+        expectedStatus: 'dispatched',
+        expectedMessageId: mid,
+      }),
+    });
+    assert.notEqual(httpRes.status, 200);
+    assert.equal(f.mail.get(child.id).status, 'dispatched');
+  };
+
+  // 1. Missing workspace_attempts row
+  f.store.db.prepare('DELETE FROM workspace_attempts WHERE id=?').run(mid);
+  await assertBlockedEverywhere();
+
+  // 2. Mismatched work_id in SQL column (must NOT mutate unrelated attempt row)
+  const otherReceipt = JSON.stringify({
+    id: mid,
+    workId: otherWork.id,
+    conversationId: f.helperChat.id,
+    status: 'queued',
+    createdAt: Date.now(),
+  });
+  f.store.db
+    .prepare('INSERT INTO workspace_attempts(id,work_id,data) VALUES(?,?,?)')
+    .run(mid, otherWork.id, otherReceipt);
+  await assertBlockedEverywhere();
+  const afterMismatch = f.store.db
+    .prepare('SELECT work_id, data FROM workspace_attempts WHERE id=?')
+    .get(mid) as {work_id: string; data: string};
+  assert.equal(afterMismatch.work_id, otherWork.id);
+  assert.equal(JSON.parse(afterMismatch.data).status, 'queued');
+
+  // 3. Mismatched conversationId inside JSON payload
+  f.store.db.prepare('DELETE FROM workspace_attempts WHERE id=?').run(mid);
+  f.store.db
+    .prepare('INSERT INTO workspace_attempts(id,work_id,data) VALUES(?,?,?)')
+    .run(
+      mid,
+      child.id,
+      JSON.stringify({id: mid, workId: child.id, conversationId: f.helperChat.id, status: 'queued', createdAt: Date.now()}),
+    );
+  await assertBlockedEverywhere();
+
+  // 4. Malformed JSON in workspace_attempts
+  f.store.db.prepare('UPDATE workspace_attempts SET data=? WHERE id=?').run('{broken-json', mid);
+  await assertBlockedEverywhere();
+
+  // 5. Started attempt (nativeTurnId set)
+  f.store.db
+    .prepare('UPDATE workspace_attempts SET data=? WHERE id=?')
+    .run(
+      JSON.stringify({id: mid, workId: child.id, conversationId: f.revChat.id, status: 'queued', nativeTurnId: 't-1'}),
+      mid,
+    );
+  await assertBlockedEverywhere();
+
+  // 6. Restore valid attempt, corrupt message purpose -> still blocked
+  f.store.db.prepare('UPDATE workspace_attempts SET data=? WHERE id=?').run(origAttempt.data, mid);
+  f.store.patchMessage(mid, {purpose: 'workspace_result'});
+  await assertBlockedEverywhere();
+
+  // Restore valid purpose -> cancellation succeeds
+  f.store.patchMessage(mid, {purpose: 'workspace_work'});
+  const okRes = await fetch(`${base}/internal/conversations/${f.leadChat.id}/cancel_work`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({id: child.id}),
+  });
+  assert.equal(okRes.status, 200);
+});
+
+test('R1-03: cancelling quota/retry-blocked assignment with a queued owner message clears the hold and schedules pump while preserving ownerStop', async (t) => {
+  const f = setupFixture(t);
+  await new Promise<void>((r) => f.server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(f.server.address() as any).port}`;
+
+  // Case A: MCP cancel_work with owner message queued behind quota-blocked assignment
+  const childA = f.mail.submit(f.leadEnt.id, {
+    to: f.revEnt.id,
+    key: 'r1-03-mcp-' + randomUUID().slice(0, 8),
+    text: 'Quota blocked work A',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const midA = f.dispatchQueuedToQuotaWait(childA.id, f.revChat.id);
+  const ownerMsgA = 'owner-queued-a-' + randomUUID().slice(0, 8);
+  f.store.enqueue(f.revChat.id, ownerMsgA, 'Owner follow-up waiting behind assignment', []);
+  f.pumpedChats.length = 0;
+
+  let res = await fetch(`${base}/internal/conversations/${f.leadChat.id}/cancel_work`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({id: childA.id, reason: 'Free lane for owner'}),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(f.store.message(midA)?.status, 'cancelled');
+  assert.equal(f.store.message(ownerMsgA)?.status, 'queued');
+  assert.equal(f.store.get(f.revChat.id).status, 'idle');
+  assert.equal(f.store.get(f.revChat.id).error, null);
+  assert.equal(f.store.get(f.revChat.id).retryAt, null);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(f.pumpedChats.includes(f.revChat.id), 'MCP cancel_work must schedule pump for remaining owner message');
+  f.store.patchMessage(ownerMsgA, {status: 'completed'});
+
+  // Case B: HTTP CAS cancel with owner message queued behind retry_wait assignment
+  const childB = f.mail.submit(f.leadEnt.id, {
+    to: f.revEnt.id,
+    key: 'r1-03-http-' + randomUUID().slice(0, 8),
+    text: 'Retry wait work B',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const midB = f.dispatchQueued(childB.id, f.revChat.id);
+  f.store.update(f.revChat.id, {
+    status: 'retry_wait',
+    error: 'Temporary upstream failure',
+    retryAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  const ownerMsgB = 'owner-queued-b-' + randomUUID().slice(0, 8);
+  f.store.enqueue(f.revChat.id, ownerMsgB, 'Owner message behind retry_wait', []);
+  f.pumpedChats.length = 0;
+
+  res = await fetch(`${base}/api/workspace/work/${childB.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      expectedConversationId: f.revChat.id,
+      expectedStatus: 'dispatched',
+      expectedMessageId: midB,
+      expectedUpdatedAt: f.mail.get(childB.id).updatedAt,
+    }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(f.store.message(midB)?.status, 'cancelled');
+  assert.equal(f.store.message(ownerMsgB)?.status, 'queued');
+  assert.equal(f.store.get(f.revChat.id).status, 'idle');
+  assert.equal(f.store.get(f.revChat.id).error, null);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(f.pumpedChats.includes(f.revChat.id), 'HTTP cancel must schedule pump for remaining owner message');
+  f.store.patchMessage(ownerMsgB, {status: 'completed'});
+
+  // Case C: Independent ownerStop on recipient must NOT be cleared to idle
+  const childC = f.mail.submit(f.leadEnt.id, {
+    to: f.revEnt.id,
+    key: 'r1-03-stop-' + randomUUID().slice(0, 8),
+    text: 'Stopped work C',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const midC = f.dispatchQueuedToQuotaWait(childC.id, f.revChat.id);
+  f.store.update(f.revChat.id, {
+    ownerStop: {
+      version: 1,
+      scope: 'lane',
+      targetId: f.revChat.id,
+      stopped: true,
+      revision: 2,
+      updatedAt: new Date().toISOString(),
+      actor: 'owner',
+      reason: 'Owner stopped lane',
+    } as any,
+  });
+  res = await fetch(`${base}/internal/conversations/${f.leadChat.id}/cancel_work`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({id: childC.id}),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(f.store.message(midC)?.status, 'cancelled');
+  assert.equal(f.store.get(f.revChat.id).status, 'waiting_quota');
+  assert.equal(f.store.get(f.revChat.id).ownerStop?.stopped, true);
+});
+
+test('R1-04: externalActive and historical recipient sessions block projection, CAS cancel, and legacy Tasks cancel consistently', async (t) => {
+  const f = setupFixture(t);
+  await new Promise<void>((r) => f.server.listen(0, '127.0.0.1', () => r()));
+  const base = `http://127.0.0.1:${(f.server.address() as any).port}`;
+
+  const child = f.mail.submit(f.leadEnt.id, {
+    to: f.revEnt.id,
+    key: 'r1-04-parity-' + randomUUID().slice(0, 8),
+    text: 'Lane guard parity test',
+    parent: f.rootTask.id,
+    cause: f.rootTask.id,
+  }).work;
+  const mid = f.dispatchQueuedToQuotaWait(child.id, f.revChat.id);
+  const workBefore = f.mail.get(child.id);
+
+  // 1. Externally active recipient terminal
+  f.externalActiveChats.add(f.revChat.id);
+  let pJson: any = await (await fetch(`${base}/api/conversations/${f.revChat.id}/pending-inputs`)).json();
+  assert.equal(pJson.items[0]?.canCancelWork, undefined);
+
+  let casRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      expectedConversationId: f.revChat.id,
+      expectedStatus: 'dispatched',
+      expectedMessageId: mid,
+      expectedUpdatedAt: workBefore.updatedAt,
+    }),
+  });
+  assert.equal(casRes.status, 409);
+  assert.equal((await casRes.json() as any).code, 'EXTERNAL_SESSION_ACTIVE');
+
+  let legacyRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({reason: 'Tasks panel click'}),
+  });
+  assert.equal(legacyRes.status, 409);
+  assert.equal((await legacyRes.json() as any).code, 'EXTERNAL_SESSION_ACTIVE');
+  assert.equal(f.mail.get(child.id).status, 'dispatched');
+  f.externalActiveChats.delete(f.revChat.id);
+
+  // 2. Historical recipient conversation
+  f.historicalChats.add(f.revChat.id);
+  pJson = await (await fetch(`${base}/api/conversations/${f.revChat.id}/pending-inputs`)).json();
+  assert.equal(pJson.items[0]?.canCancelWork, undefined);
+
+  casRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      expectedConversationId: f.revChat.id,
+      expectedStatus: 'dispatched',
+      expectedMessageId: mid,
+      expectedUpdatedAt: workBefore.updatedAt,
+    }),
+  });
+  assert.equal(casRes.status, 409);
+  assert.equal((await casRes.json() as any).code, 'HISTORICAL_CONVERSATION');
+
+  legacyRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({reason: 'Tasks panel click'}),
+  });
+  assert.equal(legacyRes.status, 409);
+  assert.equal((await legacyRes.json() as any).code, 'HISTORICAL_CONVERSATION');
+  assert.equal(f.mail.get(child.id).status, 'dispatched');
+  f.historicalChats.delete(f.revChat.id);
+
+  // 3. When current and not externally active, legacy Tasks cancel succeeds cleanly
+  legacyRes = await fetch(`${base}/api/workspace/work/${child.id}/cancel`, {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({reason: 'Tasks panel click'}),
+  });
+  assert.equal(legacyRes.status, 200);
+  assert.equal(f.mail.get(child.id).status, 'cancelled');
+  assert.equal(f.store.get(f.revChat.id).status, 'idle');
 });

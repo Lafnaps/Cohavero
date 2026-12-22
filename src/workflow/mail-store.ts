@@ -180,6 +180,24 @@ export function updateAttemptRow(store: Store, id: string, changes: any): void {
       .run(JSON.stringify({...JSON.parse(row.data), ...changes}), id);
 }
 
+export function updateAttemptRowForWork(store: Store, id: string, workId: string, changes: any): boolean {
+  const row = store.db
+    .prepare('SELECT data FROM workspace_attempts WHERE id=? AND work_id=?')
+    .get(id, workId) as {data: string} | undefined;
+  if (!row) return false;
+  let existing: any;
+  try {
+    existing = JSON.parse(row.data);
+  } catch {
+    return false;
+  }
+  if (!existing || typeof existing !== 'object') return false;
+  store.db
+    .prepare('UPDATE workspace_attempts SET data=? WHERE id=? AND work_id=?')
+    .run(JSON.stringify({...existing, ...changes}), id, workId);
+  return true;
+}
+
 export function queryDependentWaitingChildConversations(store: Store, parentConversationIds: string[]): string[] {
   const clean = [...new Set(parentConversationIds.filter((id) => typeof id === 'string' && id.trim()))];
   if (clean.length === 0) return [];
