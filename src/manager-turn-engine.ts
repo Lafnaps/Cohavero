@@ -1102,6 +1102,8 @@ export function createTurnEngine(ctx: ManagerContext) {
     if (
       !incoming &&
       (stopBlocked(c) ||
+        (typeof workspaceMail.blockingIncomingWorks === "function" &&
+          workspaceMail.blockingIncomingWorks(id).length > 0) ||
         [
           "running",
           "waiting_owner",

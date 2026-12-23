@@ -8,8 +8,11 @@ import { LiveModelCatalogService, buildTurnModelSignature } from "./live-model-c
 import { attachManagerEngineAutomation } from "./model-catalog-watcher.ts";
 import { StreamingDeltaCoalescer } from "./streaming-delta-coalescer.ts";
 import { NativeBootstrap } from "./harness-workflow/native-bootstrap.ts";
-import { autoAdmittedInput } from "./harness-workflow/manual-work.ts";
-import { ownerInput as isDirectOwnerInput } from "./dispatch-policy.ts";
+import {
+  ownerInput as isDirectOwnerInput,
+  isExplicitlyAdmittedManualInput as checkExplicitlyAdmittedManualInput,
+  buildContinuationStopSnapshot,
+} from "./dispatch-policy.ts";
 import { OwnerStopStore } from "./owner-stop-store.ts";
 import { classifyLaneStop, stopRevision, validOwnerStop } from "./lane-availability.ts";
 import { isApplicationOrEffectUnknownHold, resolveEventKindCode } from "./system-facts.ts";
@@ -283,15 +286,8 @@ function patch(id: string, value: Partial<Conversation>, ownerResume = false) {
 const holdNativeWriter = (id: string, error: RunConflictErrorInput) =>
   void recordNativeWriterHold({ get: (cid) => store.get(cid), patch, event }, id, error);
 
-function isExplicitlyAdmittedManualInput(c: Conversation, input: Message): boolean {
-  return (
-    isDirectOwnerInput(input) ||
-    !!input.parentWake ||
-    input.selfContinue?.kind === "handover_resume" ||
-    input.selfContinue?.kind === "audit_resume" ||
-    (!!input.taskDispatch && store.inputDispatchAllowed(input)) ||
-    autoAdmittedInput(store.db, input)
-  );
+function isExplicitlyAdmittedManualInput(_c: Conversation, input: Message): boolean {
+  return checkExplicitlyAdmittedManualInput(store, input);
 }
 
 function assertNotChanging(id: string) {
@@ -357,13 +353,7 @@ function maintenanceInputPending(c: Conversation): boolean {
 }
 
 function continuationStopSnapshot(c: Conversation, _explicitManualWork = false) {
-  return ownerStops.snapshot(
-    { ...c, project: c.project || "personal:" + c.id },
-    {
-      laneControl: c.released ? "released" : c.status === "paused_by_owner" ? "paused" : "open",
-      projectControl: workspaceMail.projectMode(c.project) === "paused" ? "paused" : "open",
-    },
-  );
+  return buildContinuationStopSnapshot(ownerStops, c, workspaceMail.projectMode(c.project));
 }
 
 function continuationStopRevision(c: Conversation) {

@@ -57,6 +57,27 @@ export interface ParentWakeContext {
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+export function completedChildNoticeKey(
+  w: Pick<Work, 'id' | 'messageId' | 'result' | 'reason' | 'resultAttachments'>,
+): string {
+  return hash([w.id, w.messageId, w.result || w.reason, w.resultAttachments || []]);
+}
+
+export function blockedChildNoticeKey(mail: WorkspaceMail, w: Work): string {
+  const execution = mail.execution(w);
+  return hash([
+    w.id,
+    w.messageId,
+    w.status,
+    w.reason,
+    w.report?.status,
+    w.report?.waitFor,
+    execution.state,
+    execution.recipientStatus,
+    execution.profile,
+  ]);
+}
+
 const verifiedStart = (chat: Conversation, ex: Conversation['currentExecution']): boolean =>
   !!ex &&
   ((ex.startStatus === 'known' && !!ex.startedAt) ||
@@ -295,7 +316,7 @@ export function reconcileRetiredParentWake(
 
       const retiredIds: string[] = [];
       const solelyEventInvalidatedIds = new Set<string>();
-      const preservedChildIdsByWake = new Map<string, Set<string>>();
+      const preservedEventsByWake = new Map<string, ParentWakeEvent[]>();
 
       for (const m of candidates) {
         const pw = m.parentWake!;
@@ -361,10 +382,7 @@ export function reconcileRetiredParentWake(
                 retiredUnconsumedFacts: preservedEvents.map((ev) => ev.facts),
               },
             });
-            preservedChildIdsByWake.set(
-              m.id,
-              new Set(preservedEvents.filter((ev) => !ev.source).map((ev) => ev.childId)),
-            );
+            preservedEventsByWake.set(m.id, preservedEvents);
           } else {
             store.patchMessage(m.id, {status: 'cancelled'});
           }
@@ -388,6 +406,26 @@ export function reconcileRetiredParentWake(
         if (activeWork) {
           const pending = activeWork.parentWakePending;
           const hadMatchingPending = Boolean(pending && retiredIds.includes(pending.wakeMessageId));
+          const retiredIdSet = new Set(retiredIds);
+          const alreadyDeliveredElsewhere = (facts: string) =>
+            store.parentWakeMetadata(chatId).some((prior) => {
+              if (retiredIdSet.has(prior.id)) return false;
+              const ppw = prior.parentWake;
+              if (!ppw?.events.some((saved) => saved.facts === facts)) return false;
+              if (
+                prior.status === 'cancelled' &&
+                !prior.nativeTurnId &&
+                !prior.turnIdentity &&
+                prior.completionPending !== true &&
+                ppw.retiredReason === 'event_invalidated' &&
+                Array.isArray(ppw.retiredUnconsumedFacts) &&
+                ppw.retiredUnconsumedFacts.includes(facts)
+              ) {
+                return false;
+              }
+              return true;
+            });
+
           if (hadMatchingPending && pending) {
             const pendingSourceMsg = pending.sourceInputId ? store.message(pending.sourceInputId) : undefined;
             const pendingMatchesCurrentTurn =
@@ -404,8 +442,13 @@ export function reconcileRetiredParentWake(
               activeWork.continuationAuth?.revokedReason !== 'project_stop';
 
             if (pendingMatchesCurrentTurn) {
-              const preservedChildIds = preservedChildIdsByWake.get(pending.wakeMessageId);
-              if (preservedChildIds && preservedChildIds.size > 0) {
+              const preserved = preservedEventsByWake.get(pending.wakeMessageId) ?? [];
+              const preservedChildIds = new Set(
+                preserved
+                  .filter((ev) => !ev.source && !alreadyDeliveredElsewhere(ev.facts))
+                  .map((ev) => ev.childId),
+              );
+              if (preservedChildIds.size > 0) {
                 if (pending.completedNoticeKeys && activeWork.completedChildNotices) {
                   const nextCompleted = {...activeWork.completedChildNotices};
                   let changed = false;
@@ -444,12 +487,54 @@ export function reconcileRetiredParentWake(
           } else if (
             !pending &&
             solelyEventInvalidatedIds.size > 0 &&
-            activeWork.report?.status === 'waiting_children' &&
             activeWork.report?.messageId === activeWork.messageId &&
             activeWork.continuationAuth?.revokedReason !== 'stop' &&
             activeWork.continuationAuth?.revokedReason !== 'project_stop'
           ) {
-            canRestoreWaitingChildren = true;
+            // R2-01: Pre-upgrade legacy queued wakes lack parentWakePending; reconstruct and verify
+            // exact notice keys for preserved undelivered siblings under the same verified binding.
+            for (const wid of solelyEventInvalidatedIds) {
+              const preserved = preservedEventsByWake.get(wid) ?? [];
+              for (const ev of preserved) {
+                if (ev.source || alreadyDeliveredElsewhere(ev.facts)) continue;
+                let ch: Work | null = null;
+                try {
+                  ch = mail.get(ev.childId);
+                } catch (err) {
+                  if (isWorkNotFoundError(err)) ch = null;
+                  else throw err;
+                }
+                if (!ch) continue;
+                if (ev.event === 'completed' && activeWork.completedChildNotices) {
+                  const expectedKey = completedChildNoticeKey(ch);
+                  if (activeWork.completedChildNotices[ch.id] === expectedKey) {
+                    const nextCompleted = {...activeWork.completedChildNotices};
+                    delete nextCompleted[ch.id];
+                    activeWork.completedChildNotices = nextCompleted;
+                    activeWorkDirty = true;
+                  }
+                } else if (ev.event === 'blocked' && activeWork.blockedChildNotices) {
+                  const expectedKey = blockedChildNoticeKey(mail, ch);
+                  if (activeWork.blockedChildNotices[ch.id] === expectedKey) {
+                    const nextBlocked = {...activeWork.blockedChildNotices};
+                    delete nextBlocked[ch.id];
+                    activeWork.blockedChildNotices = nextBlocked;
+                    activeWorkDirty = true;
+                  }
+                }
+              }
+            }
+            // R2-02: Pre-upgrade waiting_children restoration covers both report.status='waiting_children'
+            // and single-step report.status='continue' transitioned into waiting_children by TaskDisposition.
+            const legacyWaitingChildren =
+              activeWork.report?.status === 'waiting_children' ||
+              (activeWork.report?.status === 'continue' &&
+                Boolean(latestOwner) &&
+                !hasActiveTaskContinuation(activeWork, latestOwner!) &&
+                !activeWork.taskDisposition?.outcome);
+            if (legacyWaitingChildren) {
+              canRestoreWaitingChildren = true;
+            }
           }
         }
 
@@ -476,7 +561,11 @@ export function reconcileRetiredParentWake(
         }
 
         if (hasBlockingIncoming) {
-          if (['queued', 'waiting_quota', 'retry_wait', 'idle', 'waiting_children'].includes(chat.status)) {
+          if (
+            ['queued', 'waiting_quota', 'retry_wait', 'idle', 'waiting_children', 'completed'].includes(
+              chat.status,
+            )
+          ) {
             store.update(chatId, {status: 'waiting_owner', error: null, retryAt: null});
           }
         } else if (restoredWaitingChildren && ['queued', 'waiting_quota', 'retry_wait', 'idle'].includes(chat.status)) {

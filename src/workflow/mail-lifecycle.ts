@@ -2,7 +2,12 @@ import {randomUUID, createHash} from 'node:crypto';
 import {CommandRejectedError, tryAttachmentOrBusyRejection} from '../command-errors.ts';
 import {isLaneEffectivelyStopped} from '../owner-stop-store.ts';
 import {hasVerifiedOwnerDecisionGate, validateWaitFor, waitReportBinding} from '../owner-attention.ts';
-import {bindParentWake, reconcileRetiredParentWake} from '../manual-parent-wake.ts';
+import {
+  bindParentWake,
+  blockedChildNoticeKey,
+  completedChildNoticeKey,
+  reconcileRetiredParentWake,
+} from '../manual-parent-wake.ts';
 import {childrenWakeMessageId} from '../continuation-wait.ts';
 import {validateReportText} from '../task-limits.ts';
 import {recordTaskProgress} from '../task-progress.ts';
@@ -363,39 +368,14 @@ function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[
       wake.events.some((e) => e.childId === c.id && e.event === 'blocked'),
   );
   const notices = blocked
-    .map((c) => {
-      const execution = mail.execution(c);
-      return {
-        work: c,
-        key: createHash('sha256')
-          .update(
-            JSON.stringify([
-              c.id,
-              c.messageId,
-              c.status,
-              c.reason,
-              c.report?.status,
-              c.report?.waitFor,
-              execution.state,
-              execution.recipientStatus,
-              execution.profile,
-            ]),
-          )
-          .digest('hex'),
-      };
-    })
+    .map((c) => ({work: c, key: blockedChildNoticeKey(mail, c)}))
     .filter((n) => p.blockedChildNotices?.[n.work.id] !== n.key);
   if (!p.conversationId || !p.messageId || mail.stopped || mail.registryError) return;
   mail.store.transaction(() => {
     const c = mail.store.get(p.conversationId!);
     const revisions = children
       .filter((w) => w.status === 'completed')
-      .map((w) => ({
-        work: w,
-        key: createHash('sha256')
-          .update(JSON.stringify([w.id, w.messageId, w.result || w.reason, w.resultAttachments || []]))
-          .digest('hex'),
-      }))
+      .map((w) => ({work: w, key: completedChildNoticeKey(w)}))
       .filter((n) => p.completedChildNotices?.[n.work.id] !== n.key);
     if (!notices.length && !revisions.length) return;
     const receipt = mail.store.db.prepare(
@@ -466,11 +446,23 @@ function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[
 export function unblockWaitingParents(mail: WorkspaceMail): void {
   for (const c of mail.store.conversations().filter((c) => c.nativeChildren && c.nativeChildren.taskId === c.activeTaskId)) {
     reconcileRetiredParentWake(mail.store, mail, c.id);
-    const preP = mail.get(c.activeTaskId!);
+    let preP: Work;
+    try {
+      preP = mail.get(c.activeTaskId!);
+    } catch (err: any) {
+      if (err?.status === 404) continue;
+      throw err;
+    }
     const preWake = mail.parentWake(preP);
     if (!preWake?.events.some((e) => e.source === 'codex')) continue;
     mail.store.transaction(() => {
-      const p = mail.get(c.activeTaskId!);
+      let p: Work;
+      try {
+        p = mail.get(c.activeTaskId!);
+      } catch (err: any) {
+        if (err?.status === 404) return;
+        throw err;
+      }
       const wake = mail.parentWake(p);
       const events = wake?.events.filter((e) => e.source === 'codex');
       if (!wake || !events?.length) return;
@@ -576,12 +568,7 @@ export function unblockWaitingParents(mail: WorkspaceMail): void {
             mail.store.update(c.id, {status: 'queued'});
             const noticeEntries = newlyCompleted
               .filter((ch) => ch.status === 'completed')
-              .map((ch) => [
-                ch.id,
-                createHash('sha256')
-                  .update(JSON.stringify([ch.id, ch.messageId, ch.result || ch.reason, ch.resultAttachments || []]))
-                  .digest('hex'),
-              ]);
+              .map((ch) => [ch.id, completedChildNoticeKey(ch)] as const);
             if (noticeEntries.length) {
               p.completedChildNotices = {
                 ...p.completedChildNotices,
@@ -748,12 +735,70 @@ export function cancelWorkInTransaction(
       }
     } catch {}
   }
+  const previousStatus = w.status;
   w.status = 'cancelled';
   w.failureKind = undefined;
   w.hadExternalToolCalls = undefined;
   w.failureDetail = undefined;
   w.reason = reason?.trim() || 'Further execution cancelled by owner; previous results preserved';
   mail.save(w);
+
+  // R2-04: When cancelling the last unresolved incoming blocker (waiting_owner/uncertain),
+  // atomically release an incoming-work waiting_owner hold if no independent Stop, busy state,
+  // active chat waiting_owner task, or other attention report remains.
+  if (
+    w.origin !== 'chat' &&
+    w.conversationId &&
+    ['waiting_owner', 'uncertain'].includes(previousStatus)
+  ) {
+    try {
+      const c = mail.store.get(w.conversationId);
+      if (
+        c.status === 'waiting_owner' &&
+        !isLaneEffectivelyStopped(mail.store.db, c) &&
+        !mail.isConversationBusy(c.id) &&
+        mail.store.pendingInputMetadata(c.id, false).length === 0 &&
+        mail.blockingIncomingWorks(c.id).length === 0 &&
+        (!c.ownerAttentionReport || c.ownerAttentionReport.taskId === w.id)
+      ) {
+        let activeChatWork: Work | null = null;
+        if (c.activeTaskId && c.activeTaskId !== w.id) {
+          try {
+            activeChatWork = mail.get(c.activeTaskId);
+          } catch (err: any) {
+            if (err?.status === 404) activeChatWork = null;
+            else throw err;
+          }
+        }
+        if (activeChatWork?.status !== 'waiting_owner') {
+          const remainingQueued = mail.store.queuedMessages(c.id).filter((q) => q.role !== 'assistant');
+          const hasEligibleOwnerInput = remainingQueued.some(
+            (q) =>
+              !q.workId &&
+              q.purpose !== 'dispatcher_bootstrap' &&
+              mail.store.inputDispatchAllowed(q),
+          );
+          if (hasEligibleOwnerInput) {
+            mail.store.update(c.id, {
+              status: 'idle',
+              error: null,
+              retryAt: null,
+              ...(c.ownerAttentionReport?.taskId === w.id ? {ownerAttentionReport: undefined} : {}),
+            });
+          } else if (remainingQueued.length === 0) {
+            mail.store.update(c.id, {
+              status: activeChatWork?.status === 'waiting_children' ? 'waiting_children' : 'idle',
+              error: null,
+              retryAt: null,
+              ...(c.ownerAttentionReport?.taskId === w.id ? {ownerAttentionReport: undefined} : {}),
+            });
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err?.status !== 404) throw err;
+    }
+  }
   return w;
 }
 

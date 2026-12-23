@@ -8,8 +8,10 @@ import {OwnerStopStore, isProjectStoppedInDb} from '../src/owner-stop-store.ts';
 import {classifyLaneStop, stopRevision} from '../src/lane-availability.ts';
 import {Dispatcher} from '../src/dispatcher.ts';
 import {nextQueued} from '../src/delivery.ts';
-import {ownerInput as isDirectOwnerInput} from '../src/dispatch-policy.ts';
-import {autoAdmittedInput} from '../src/harness-workflow/manual-work.ts';
+import {
+  buildContinuationStopSnapshot,
+  isExplicitlyAdmittedManualInput as checkExplicitlyAdmittedManualInput,
+} from '../src/dispatch-policy.ts';
 import {NetworkRecovery} from '../src/network-recovery.ts';
 import {createBeforeTurnGuard} from '../src/manager-agent-pool.ts';
 import {createParentWakeAdmission, createWorkspaceDispatch} from '../src/manager-dispatch-loop.ts';
@@ -198,7 +200,7 @@ function twoChildFixture(
   tasks.finished(c.id, mid1, 'completed');
   tasks.disposition.final(c.id, mid1, 'parent-turn-1');
 
-  const sent: Array<{text: string; message: Message}> = [];
+  const sent: Array<{text: string; message: Message; admittedInputId: string | undefined}> = [];
   const notified: string[] = [];
   const pendingPumps = new Set<Promise<void>>();
   const lanes = new LaneRuntime();
@@ -210,11 +212,8 @@ function twoChildFixture(
     const projectStop = ownerStops.project(conv.project || 'personal:' + conv.id);
     return Boolean(projectStop?.stopped) || isProjectStoppedInDb(store.db, conv.project);
   };
-  const laneStopDecision = (conv: Conversation, explicitManualWork = false) => {
-    const snapshot = ownerStops.snapshot(conv, {
-      laneControl: explicitManualWork ? 'open' : 'paused',
-      projectControl: isProjectStopped(conv) ? 'paused' : 'open',
-    });
+  const laneStopDecision = (conv: Conversation, _explicitManualWork = false) => {
+    const snapshot = buildContinuationStopSnapshot(ownerStops, conv, mail.projectMode(conv.project));
     return classifyLaneStop(snapshot, {
       status: conv.status,
       released: conv.released,
@@ -223,12 +222,7 @@ function twoChildFixture(
     });
   };
   const isExplicitlyAdmittedManualInput = (_conv: Conversation, input: Message): boolean =>
-    isDirectOwnerInput(input) ||
-    !!input.parentWake ||
-    input.selfContinue?.kind === 'handover_resume' ||
-    input.selfContinue?.kind === 'audit_resume' ||
-    (!!input.taskDispatch && store.inputDispatchAllowed(input)) ||
-    autoAdmittedInput(store.db, input);
+    checkExplicitlyAdmittedManualInput(store, input);
 
   const trackPump = (id: string) => {
     const p = Promise.resolve()
@@ -259,16 +253,24 @@ function twoChildFixture(
       setImmediate(() => void trackPump(id));
     },
     pool: {
-      ensureAgent: async () =>
-        ({
+      ensureAgent: async (convId: string, admittedInputId?: string) => {
+        const queuedForSend = nextQueued(store, convId);
+        assert.ok(queuedForSend, 'ensureAgent must be called for a queued input');
+        assert.equal(
+          admittedInputId,
+          queuedForSend.id,
+          'production pump must pass verified admittedInputId matching the queued input to ensureAgent',
+        );
+        return {
           conversation: {},
           send: async (text: string) => {
-            const message = store.messages(c.id).findLast((m) => m.status === 'sending')!;
-            beforeTurn({threadId: store.get(c.id).nativeId!, clientUserMessageId: message.id});
-            sent.push({text, message});
+            const message = store.messages(convId).findLast((m) => m.status === 'sending')!;
+            beforeTurn({threadId: store.get(convId).nativeId!, clientUserMessageId: message.id});
+            sent.push({text, message, admittedInputId});
             return 'parent-wake-turn-' + sent.length;
           },
-        }) as any,
+        } as any;
+      },
     },
   });
 
@@ -471,7 +473,8 @@ test('R1-01: cancelling blocked child A in mixed [blocked A, completed B] wake p
   }
 
   // Case 2: Third child C is still running when A is cancelled -> completed B still gets a replacement child-update-* wake!
-  {
+  // Tests BOTH post-upgrade (with parentWakePending) AND pre-upgrade legacy records (parentWakePending absent, R2-01)!
+  for (const legacyPreUpgrade of [false, true]) {
     const f = twoChildFixture(t, {thirdChild: true});
     const origUnblock = f.mail.unblockParents.bind(f.mail);
     f.mail.unblockParents = () => {};
@@ -482,18 +485,33 @@ test('R1-01: cancelling blocked child A in mixed [blocked A, completed B] wake p
     f.mail.unblockParents();
     const mixedWake = f.store.queuedMessages(f.c.id).find((m) => m.parentWake)!;
     assert.equal(mixedWake.parentWake?.events.length, 2);
+    if (legacyPreUpgrade) {
+      const workRow = f.mail.get(f.parent.id);
+      workRow.parentWakePending = undefined;
+      f.mail.save(workRow);
+      assert.equal(f.mail.get(f.parent.id).parentWakePending, undefined);
+    }
 
     f.mail.cancel(f.a.child.id, {reason: 'Cancel A while C is still running'});
     await f.tickAndDrain();
 
     assert.equal(f.store.message(mixedWake.id)?.status, 'cancelled');
-    assert.equal(f.sent.length, 1, 'completed B must still wake parent via child-update-* while C runs');
+    assert.equal(
+      f.sent.length,
+      1,
+      `completed B must wake parent via child-update-* while C runs (legacy=${legacyPreUpgrade})`,
+    );
     assert.notEqual(f.sent[0].message.id, mixedWake.id);
     assert.ok(f.sent[0].message.id.startsWith('child-update-'));
+    assert.equal(f.sent[0].admittedInputId, f.sent[0].message.id);
     assert.deepEqual(
       f.sent[0].message.parentWake?.events.map((e) => ({childId: e.childId, event: e.event})),
       [{childId: f.b.child.id, event: 'completed'}],
     );
+
+    // Second tick must NOT re-deliver B
+    await f.tickAndDrain();
+    assert.equal(f.sent.length, 1);
   }
 
   // Case 3: Stop -> Resume AFTER mixed wake is retired MUST NOT replay preserved sibling B!
@@ -541,93 +559,151 @@ test('R1-01: cancelling blocked child A in mixed [blocked A, completed B] wake p
   }
 });
 
-test('R1-02: single-step parent with continue report restores waiting_children after blocker retirement and wakes on remaining child completion', async (t) => {
-  const f = twoChildFixture(t, {
-    continuationMode: 'single_step',
-    initialReportStatus: 'continue',
-  });
+test('R1-02 & R2-02: single-step parent with continue report restores waiting_children after blocker retirement (both with and without parentWakePending) and wakes on remaining child completion', async (t) => {
+  for (const legacyPreUpgrade of [false, true]) {
+    const f = twoChildFixture(t, {
+      continuationMode: 'single_step',
+      initialReportStatus: 'continue',
+    });
 
-  // Verify single-step disposition placed parent into waiting_children while keeping report.status === 'continue'
-  assert.equal(f.mail.get(f.parent.id).status, 'waiting_children');
-  assert.equal(f.mail.get(f.parent.id).report?.status, 'continue');
-  assert.equal(f.store.get(f.c.id).status, 'waiting_children');
+    // Verify single-step disposition placed parent into waiting_children while keeping report.status === 'continue'
+    assert.equal(f.mail.get(f.parent.id).status, 'waiting_children');
+    assert.equal(f.mail.get(f.parent.id).report?.status, 'continue');
+    assert.equal(f.store.get(f.c.id).status, 'waiting_children');
 
-  // Child A blocks -> notifyBlockedChildrenWork enqueues child-blocked-*, records parentWakePending, sets p.status='running'
-  f.finishChild(f.peerA.id, f.a.childMid, 'child-a-turn-1', 'waiting_owner', 'Blocked on A');
-  const staleBlocked = f.store
-    .queuedMessages(f.c.id)
-    .find((m) => m.id.startsWith('child-blocked-') && m.parentWake);
-  assert.ok(staleBlocked);
-  assert.equal(f.mail.get(f.parent.id).status, 'running');
-  assert.equal(f.mail.get(f.parent.id).parentWakePending?.priorStatus, 'waiting_children');
-  assert.equal(f.mail.get(f.parent.id).parentWakePending?.wakeMessageId, staleBlocked.id);
+    // Child A blocks -> notifyBlockedChildrenWork enqueues child-blocked-*, sets p.status='running'
+    f.finishChild(f.peerA.id, f.a.childMid, 'child-a-turn-1', 'waiting_owner', 'Blocked on A');
+    const staleBlocked = f.store
+      .queuedMessages(f.c.id)
+      .find((m) => m.id.startsWith('child-blocked-') && m.parentWake);
+    assert.ok(staleBlocked);
+    assert.equal(f.mail.get(f.parent.id).status, 'running');
+    if (legacyPreUpgrade) {
+      const workRow = f.mail.get(f.parent.id);
+      workRow.parentWakePending = undefined;
+      f.mail.save(workRow);
+      assert.equal(f.mail.get(f.parent.id).parentWakePending, undefined);
+    } else {
+      assert.equal(f.mail.get(f.parent.id).parentWakePending?.priorStatus, 'waiting_children');
+      assert.equal(f.mail.get(f.parent.id).parentWakePending?.wakeMessageId, staleBlocked.id);
+    }
 
-  // Resume Child A while Child B is still running -> retirement MUST restore p.status & chat.status back to waiting_children!
-  f.mail.resume(f.a.child.id, 'Proceed on A');
-  const retired = reconcileRetiredParentWake(f.store, f.mail, f.c.id);
-  assert.deepEqual(retired, [staleBlocked.id]);
-  assert.equal(f.mail.get(f.parent.id).status, 'waiting_children', 'single-step continue parent must restore waiting_children');
-  assert.equal(f.mail.get(f.parent.id).parentWakePending, undefined);
-  assert.equal(f.store.get(f.c.id).status, 'waiting_children');
+    // Resume Child A while Child B is still running -> retirement MUST restore p.status & chat.status back to waiting_children!
+    f.mail.resume(f.a.child.id, 'Proceed on A');
+    const retired = reconcileRetiredParentWake(f.store, f.mail, f.c.id);
+    assert.deepEqual(retired, [staleBlocked.id]);
+    assert.equal(
+      f.mail.get(f.parent.id).status,
+      'waiting_children',
+      `single-step continue parent must restore waiting_children (legacy=${legacyPreUpgrade})`,
+    );
+    assert.equal(f.mail.get(f.parent.id).parentWakePending, undefined);
+    assert.equal(f.store.get(f.c.id).status, 'waiting_children');
 
-  // Now cancel A and complete B -> single-step parent MUST wake automatically via scheduled workspaceTick pump!
-  f.mail.cancel(f.a.child.id, {reason: 'No longer needed'});
-  f.finishChild(f.peerB.id, f.b.childMid, 'child-b-turn-1', 'completed', 'B finished');
-  await f.tickAndDrain();
+    // Now cancel A and complete B -> single-step parent MUST wake automatically via scheduled workspaceTick pump!
+    f.mail.cancel(f.a.child.id, {reason: 'No longer needed'});
+    f.finishChild(f.peerB.id, f.b.childMid, 'child-b-turn-1', 'completed', 'B finished');
+    await f.tickAndDrain();
 
-  assert.equal(f.sent.length, 1, 'single-step parent must wake after restored waiting_children completes');
-  assert.ok(f.sent[0].message.id.startsWith('children-'));
+    assert.equal(f.sent.length, 1, `single-step parent must wake after restored waiting_children completes (legacy=${legacyPreUpgrade})`);
+    assert.ok(f.sent[0].message.id.startsWith('children-'));
+    assert.equal(f.sent[0].admittedInputId, f.sent[0].message.id);
+  }
 });
 
-test('R1-03: unresolved incoming work (waiting_owner and uncertain) retains lane hold even when an eligible owner message is queued behind retired parentWake', async (t) => {
-  for (const incomingStatus of ['waiting_owner', 'uncertain'] as const) {
+test('R1-03, R2-03 & R2-04: unresolved incoming work (waiting_owner/uncertain) holds waiting_quota and completed lanes even with queued owner input, and standalone cancel of last blocker releases hold for one scheduled delivery', async (t) => {
+  for (const laneStatus of ['waiting_quota', 'completed'] as const) {
+    for (const incomingStatus of ['waiting_owner', 'uncertain'] as const) {
+      const f = twoChildFixture(t);
+      f.finishChild(f.peerA.id, f.a.childMid, 'child-a-turn-1', 'waiting_owner', 'Blocked');
+      const staleBlocked = f.store.queuedMessages(f.c.id).find((m) => m.parentWake)!;
+      assert.ok(staleBlocked);
+
+      // Queue an eligible owner message behind the stale parentWake
+      const ownerMsgId = 'owner-next-' + randomUUID();
+      f.store.enqueue(f.c.id, ownerMsgId, 'Owner prompt queued while incoming work is unresolved', [], {
+        deliveryMode: 'after_step',
+      });
+
+      // Attach an independent blocking incoming work (waiting_owner or uncertain) on this lane
+      const peerAddr = f.mail.resolve(f.c.project + '/ChildA');
+      const parentAddr = f.mail.resolve(f.c.project + '/Parent');
+      const incoming = f.mail.submit(peerAddr.id, {
+        to: parentAddr.id,
+        key: randomUUID(),
+        text: 'Independent incoming assignment',
+      }).work;
+      incoming.status = incomingStatus;
+      incoming.conversationId = f.c.id;
+      incoming.reason = `Incoming ${incomingStatus} requires owner decision`;
+      f.mail.save(incoming);
+
+      f.store.update(f.c.id, {
+        status: laneStatus,
+        error: laneStatus === 'waiting_quota' ? 'Quota exhausted' : null,
+        retryAt: laneStatus === 'waiting_quota' ? new Date(Date.now() + 600_000).toISOString() : null,
+      });
+      f.mail.resume(f.a.child.id, 'Proceed');
+
+      // Scheduled workspaceTick MUST retire staleBlocked, hold lane in waiting_owner, and send NOTHING (no manual pump!)
+      await f.tickAndDrain();
+
+      assert.equal(
+        f.store.message(staleBlocked.id)?.status,
+        'cancelled',
+        `stale wake retires (${laneStatus}/${incomingStatus})`,
+      );
+      assert.equal(
+        f.store.get(f.c.id).status,
+        'waiting_owner',
+        `lane must hold in waiting_owner (${laneStatus}/${incomingStatus}) despite queued owner message`,
+      );
+      assert.equal(
+        f.store.message(ownerMsgId)?.status,
+        'queued',
+        `queued owner message must remain queued behind ${incomingStatus} hold`,
+      );
+      assert.equal(f.sent.length, 0, `scheduled pump must send nothing while incoming work is ${incomingStatus}`);
+
+      // R2-04: Standalone cancellation of the last incoming blocker atomically releases hold to idle
+      // and scheduled workspaceTick delivers the queued owner message exactly once!
+      f.mail.cancel(incoming.id, {reason: 'Owner cancelled incoming blocker'});
+      assert.equal(f.store.get(f.c.id).status, 'idle', 'cancelling last blocker must release waiting_owner hold');
+      await f.tickAndDrain();
+
+      assert.equal(f.sent.length, 1, `cancelling last blocker must allow scheduled delivery (${laneStatus}/${incomingStatus})`);
+      assert.equal(f.sent[0].message.id, ownerMsgId);
+      assert.equal(f.sent[0].admittedInputId, ownerMsgId);
+    }
+  }
+
+  // R2-04 safety: standalone cancel MUST preserve waiting_owner hold when a second blocker or pending native question remains
+  for (const extraHold of ['second_blocker', 'native_question'] as const) {
     const f = twoChildFixture(t);
-    f.finishChild(f.peerA.id, f.a.childMid, 'child-a-turn-1', 'waiting_owner', 'Blocked');
-    const staleBlocked = f.store.queuedMessages(f.c.id).find((m) => m.parentWake)!;
-    assert.ok(staleBlocked);
-
-    // Queue an eligible owner message behind the stale parentWake
-    const ownerMsgId = 'owner-next-' + randomUUID();
-    f.store.enqueue(f.c.id, ownerMsgId, 'Owner prompt queued while incoming work is unresolved', [], {
-      deliveryMode: 'after_step',
-    });
-
-    // Attach an independent blocking incoming work (waiting_owner or uncertain) on this lane
     const peerAddr = f.mail.resolve(f.c.project + '/ChildA');
     const parentAddr = f.mail.resolve(f.c.project + '/Parent');
-    const incoming = f.mail.submit(peerAddr.id, {
-      to: parentAddr.id,
-      key: randomUUID(),
-      text: 'Independent incoming assignment',
-    }).work;
-    incoming.status = incomingStatus;
-    incoming.conversationId = f.c.id;
-    incoming.reason = `Incoming ${incomingStatus} requires owner decision`;
-    f.mail.save(incoming);
+    const incoming1 = f.mail.submit(peerAddr.id, {to: parentAddr.id, key: randomUUID(), text: 'Blocker 1'}).work;
+    incoming1.status = 'waiting_owner';
+    incoming1.conversationId = f.c.id;
+    f.mail.save(incoming1);
 
-    // Put lane into waiting_quota and resolve blocker so staleBlocked retires
-    f.store.update(f.c.id, {
-      status: 'waiting_quota',
-      error: 'Quota exhausted',
-      retryAt: new Date(Date.now() + 600_000).toISOString(),
-    });
-    f.mail.resume(f.a.child.id, 'Proceed');
+    const ownerMsgId = 'owner-held-' + randomUUID();
+    f.store.enqueue(f.c.id, ownerMsgId, 'Owner prompt still held', [], {deliveryMode: 'after_step'});
+    f.store.update(f.c.id, {status: 'waiting_owner'});
 
+    if (extraHold === 'second_blocker') {
+      const incoming2 = f.mail.submit(peerAddr.id, {to: parentAddr.id, key: randomUUID(), text: 'Blocker 2'}).work;
+      incoming2.status = 'uncertain';
+      incoming2.conversationId = f.c.id;
+      f.mail.save(incoming2);
+    } else {
+      f.lanes.requests.set('pending-q', {conversationId: f.c.id, delivery: 'pending'} as any);
+    }
+
+    f.mail.cancel(incoming1.id, {reason: 'Cancel first blocker'});
+    assert.equal(f.store.get(f.c.id).status, 'waiting_owner', `must preserve waiting_owner under ${extraHold}`);
     await f.tickAndDrain();
-    await f.pump();
-
-    assert.equal(f.store.message(staleBlocked.id)?.status, 'cancelled', `stale wake retires (${incomingStatus})`);
-    assert.equal(
-      f.store.get(f.c.id).status,
-      'waiting_owner',
-      `lane must hold in waiting_owner when incoming work is ${incomingStatus} despite queued owner message`,
-    );
-    assert.equal(
-      f.store.message(ownerMsgId)?.status,
-      'queued',
-      `queued owner message must remain queued behind ${incomingStatus} hold`,
-    );
-    assert.equal(f.sent.length, 0, `pump must send nothing while incoming work is ${incomingStatus}`);
+    assert.equal(f.sent.length, 0, `must not dispatch owner message under ${extraHold}`);
   }
 });
 
@@ -964,4 +1040,81 @@ test('retires queued parentWake on taskRetired, sessionRotated, nativeChildren i
     assert.deepEqual(reconcileRetiredParentWake(f.store, f.mail, f.c.id), [validWake.id]);
     assert.equal(f.store.message(validWake.id)?.status, 'cancelled');
   }
+});
+
+test('R2-06: missing active work (404) on a native-children lane retires stale wake cleanly without aborting unblockParents or workspaceTick for unrelated eligible lanes', async (t) => {
+  const f = twoChildFixture(t);
+
+  // Create a second unrelated lane with a nativeChildren cohort whose activeTaskId is missing (404)
+  // AND a stale queued native-children-* wake referencing that missing active work.
+  const ghostChat = f.store.create({
+    engine: 'codex',
+    profile: 'private',
+    cwd: '.',
+    project: f.c.project,
+    entity: 'ChildB',
+    nativeId: 'ghost-native',
+  });
+  const missingTaskId = 'missing-task-' + randomUUID();
+  const ghostWakeId = 'native-children-' + randomUUID();
+  f.store.update(ghostChat.id, {
+    activeTaskId: missingTaskId,
+    status: 'queued',
+    nativeChildren: {
+      version: 1,
+      taskId: missingTaskId,
+      sourceInputId: 'missing-source',
+      rootTurnId: 'ghost-turn',
+      nativeSessionId: 'ghost-native',
+      ownerInputId: 'missing-owner',
+      authority: 'ghost-auth',
+      stopRevision: 'ghost-rev',
+      children: [{threadId: 'helper-ghost', turnId: 'h-turn', state: 'completed'}],
+    },
+  });
+  f.store.enqueue(ghostChat.id, ghostWakeId, 'Stale native wake for missing active work', [], {
+    role: 'system',
+    taskId: missingTaskId,
+    deliveryMode: 'after_step',
+  });
+  f.store.patchMessage(ghostWakeId, {
+    parentWake: {
+      version: 1,
+      taskId: missingTaskId,
+      sourceInputId: 'missing-source',
+      sourceTurnId: 'ghost-turn',
+      ownerInputId: 'missing-owner',
+      authority: 'ghost-auth',
+      stopRevision: 'ghost-rev',
+      events: [
+        {
+          source: 'codex',
+          childId: 'ghost-native',
+          inputId: 'missing-source',
+          turnId: 'ghost-turn',
+          event: 'completed',
+          facts: 'ghost-facts',
+        },
+      ],
+    },
+  });
+
+  // Also complete both children of the unrelated eligible lane f.c
+  const origUnblock = f.mail.unblockParents.bind(f.mail);
+  f.mail.unblockParents = () => {};
+  f.finishChild(f.peerA.id, f.a.childMid, 'child-a-turn-1', 'completed', 'A done');
+  f.finishChild(f.peerB.id, f.b.childMid, 'child-b-turn-1', 'completed', 'B done');
+  f.mail.unblockParents = origUnblock;
+
+  // Running unblockParents and workspaceTick MUST NOT throw or set registryError,
+  // MUST retire ghostWakeId, AND MUST wake and deliver on the unrelated eligible lane f.c!
+  assert.doesNotThrow(() => f.mail.unblockParents());
+  await f.tickAndDrain();
+
+  assert.equal(f.mail.registryError, '', 'missing native active work must not trigger registryError');
+  assert.equal(f.store.message(ghostWakeId)?.status, 'cancelled', 'stale native wake for missing work must retire');
+  assert.equal(f.store.get(ghostChat.id).status, 'idle');
+  assert.equal(f.sent.length, 1, 'unrelated eligible lane must still wake and dispatch via scheduled turnEngine');
+  assert.ok(f.sent[0].message.id.startsWith('children-'));
+  assert.equal(f.sent[0].admittedInputId, f.sent[0].message.id);
 });

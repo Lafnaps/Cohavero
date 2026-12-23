@@ -1,4 +1,7 @@
-import type {Message} from './types.ts';
+import type {Conversation, Message} from './types.ts';
+import type {Store} from './store.ts';
+import type {OwnerStopStore} from './owner-stop-store.ts';
+import {autoAdmittedInput} from './harness-workflow/manual-work.ts';
 
 /** Unified explicit-admission policy for all native turns.
  * Persisted Stop, task authority, receipts, and execution guards remain enforced. */
@@ -11,4 +14,34 @@ export function ownerInput(m: Message): boolean {
 }
 export function inputDispatchAllowed(m: Message): boolean {
   return ownerInput(m);
+}
+
+/** Production manual-input admission check shared by manager and integration tests. */
+export function isExplicitlyAdmittedManualInput(
+  store: Pick<Store, 'db' | 'inputDispatchAllowed'>,
+  input: Message,
+): boolean {
+  return (
+    ownerInput(input) ||
+    !!input.parentWake ||
+    input.selfContinue?.kind === 'handover_resume' ||
+    input.selfContinue?.kind === 'audit_resume' ||
+    (!!input.taskDispatch && store.inputDispatchAllowed(input)) ||
+    autoAdmittedInput(store.db, input)
+  );
+}
+
+/** Production continuation stop-snapshot builder shared by manager and integration tests. */
+export function buildContinuationStopSnapshot(
+  ownerStops: Pick<OwnerStopStore, 'snapshot'>,
+  c: Conversation,
+  projectMode: 'auto' | 'paused',
+) {
+  return ownerStops.snapshot(
+    {...c, project: c.project || 'personal:' + c.id},
+    {
+      laneControl: c.released ? 'released' : c.status === 'paused_by_owner' ? 'paused' : 'open',
+      projectControl: projectMode === 'paused' ? 'paused' : 'open',
+    },
+  );
 }
