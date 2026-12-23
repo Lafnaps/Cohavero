@@ -28,7 +28,21 @@ export type ParentWake = {
   stopRevision: string;
   events: ParentWakeEvent[];
   inputHash?: string;
+  retiredReason?: 'event_invalidated';
+  retiredUnconsumedFacts?: string[];
 };
+
+export interface ParentWakePending {
+  wakeMessageId: string;
+  sourceInputId: string;
+  sourceTurnId: string;
+  ownerInputId: string;
+  authority: string;
+  stopRevision: string;
+  priorStatus: 'waiting_children' | 'running';
+  blockedNoticeKeys?: Record<string, string>;
+  completedNoticeKeys?: Record<string, string>;
+}
 
 export interface ParentWakeContext {
   parentWork: Work;
@@ -149,6 +163,57 @@ export function nativeChildrenActivity(
   };
 }
 
+function isWorkNotFoundError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as {status?: unknown}).status === 404);
+}
+
+function isParentWakeEventInvalidated(
+  mail: WorkspaceMail,
+  chat: Conversation,
+  pw: ParentWake,
+  ev: ParentWakeEvent,
+): boolean {
+  if (ev.source === 'codex') {
+    const nc = chat.nativeChildren;
+    return (
+      !nc ||
+      nc.taskId !== pw.taskId ||
+      nc.sourceInputId !== pw.sourceInputId ||
+      nc.rootTurnId !== pw.sourceTurnId ||
+      nc.nativeSessionId !== chat.nativeId ||
+      nc.children.some((child) => child.state === 'unknown')
+    );
+  }
+  let ch: Work | null = null;
+  try {
+    ch = mail.get(ev.childId);
+  } catch (err) {
+    if (isWorkNotFoundError(err)) {
+      ch = null;
+    } else {
+      throw err;
+    }
+  }
+  if (!ch || ch.parent !== pw.taskId || ch.status === 'cancelled') return true;
+  if (Boolean(ch.messageId) && ch.messageId !== ev.inputId) return true;
+  if (ev.event === 'blocked') {
+    return (
+      ['completed', 'cancelled', 'queued', 'dispatched', 'running', 'uncertain'].includes(ch.status) ||
+      !ch.report ||
+      ch.report.messageId !== ev.inputId ||
+      ch.report.turnId !== ev.turnId ||
+      ch.report.status === 'completed'
+    );
+  }
+  return (
+    ch.status !== 'completed' ||
+    !ch.report ||
+    ch.report.messageId !== ev.inputId ||
+    ch.report.turnId !== ev.turnId ||
+    ch.report.status !== 'completed'
+  );
+}
+
 /**
  * Atomically retire queued `parentWake` messages (`child-blocked-*`, `child-update-*`,
  * `native-children-*`) whose causal binding can never pass admission again (task changed/closed,
@@ -156,7 +221,7 @@ export function nativeChildrenActivity(
  * `stopRevision`, or any referenced child/native event is irreversibly invalidated).
  *
  * Mirrors `reconcileRetiredSelfContinue`: zero writes when no queued `parentWake` exists, never
- * mutates lanes during active turns, reconciliation, busy transitions, or active owner/project Stop.
+ * mutates lanes during active turns, reconciliation, runtime-busy transitions, or active Stop.
  */
 export function reconcileRetiredParentWake(
   store: Store,
@@ -164,6 +229,8 @@ export function reconcileRetiredParentWake(
   chatId: string,
   options?: {isConversationBusy?: (conversationId: string) => boolean},
 ): string[] {
+  const isBusy = () =>
+    mail.isConversationBusy(chatId) || options?.isConversationBusy?.(chatId) === true;
   try {
     if (mail.stopped) return [];
     const preCandidates = store
@@ -179,10 +246,10 @@ export function reconcileRetiredParentWake(
           m.completionPending !== true,
       );
     if (preCandidates.length === 0) return [];
-    if (options?.isConversationBusy?.(chatId)) return [];
+    if (isBusy()) return [];
 
     return store.transaction(() => {
-      if (mail.stopped || options?.isConversationBusy?.(chatId)) return [];
+      if (mail.stopped || isBusy()) return [];
       const chat = store.get(chatId);
       if (
         ['running', 'reconciling'].includes(chat.status) ||
@@ -214,8 +281,12 @@ export function reconcileRetiredParentWake(
       if (activeTaskId) {
         try {
           activeWork = mail.get(activeTaskId);
-        } catch {
-          activeWork = null;
+        } catch (err) {
+          if (isWorkNotFoundError(err)) {
+            activeWork = null;
+          } else {
+            throw err;
+          }
         }
       }
       const latestOwner = activeWork ? latestOwnerInstructionId(store, chatId, activeWork.id) : null;
@@ -223,7 +294,9 @@ export function reconcileRetiredParentWake(
       const currentStopRev = stopRevision(stops.snapshot(chat, {laneControl: 'open', projectControl: 'open'}));
 
       const retiredIds: string[] = [];
-      let restorableWaitingChildren = false;
+      const solelyEventInvalidatedIds = new Set<string>();
+      const preservedChildIdsByWake = new Map<string, Set<string>>();
+
       for (const m of candidates) {
         const pw = m.parentWake!;
         const taskRetired =
@@ -243,69 +316,61 @@ export function reconcileRetiredParentWake(
           Boolean(activeWork && latestOwner && latestOwner === pw.ownerInputId) &&
           pw.authority !== hash([activeWork!.id, latestOwner, chat.nativeId]);
         const stopRevisionSuperseded = Boolean(currentStopRev) && pw.stopRevision !== currentStopRev;
-        const eventRetired =
-          !Array.isArray(pw.events) ||
-          pw.events.length === 0 ||
-          pw.events.some((ev) => {
-            if (ev.source === 'codex') {
-              const nc = chat.nativeChildren;
-              return (
-                !nc ||
-                nc.taskId !== pw.taskId ||
-                nc.sourceInputId !== pw.sourceInputId ||
-                nc.rootTurnId !== pw.sourceTurnId ||
-                nc.nativeSessionId !== chat.nativeId ||
-                nc.children.some((child) => child.state === 'unknown')
-              );
-            }
-            try {
-              const ch = mail.get(ev.childId);
-              if (ch.parent !== pw.taskId || ch.status === 'cancelled') return true;
-              if (Boolean(ch.messageId) && ch.messageId !== ev.inputId) return true;
-              if (ev.event === 'blocked') {
-                return (
-                  ['completed', 'cancelled', 'queued', 'dispatched', 'running', 'uncertain'].includes(ch.status) ||
-                  !ch.report ||
-                  ch.report.messageId !== ev.inputId ||
-                  ch.report.turnId !== ev.turnId ||
-                  ch.report.status === 'completed'
-                );
-              }
-              return (
-                ch.status !== 'completed' ||
-                !ch.report ||
-                ch.report.messageId !== ev.inputId ||
-                ch.report.turnId !== ev.turnId ||
-                ch.report.status !== 'completed'
-              );
-            } catch {
-              return true;
-            }
-          });
-        if (
+        const causalSuperseded =
           taskRetired ||
           sourceAdvanced ||
           sourceTurnAdvanced ||
           ownerAdvanced ||
           sessionRotated ||
-          stopRevisionSuperseded ||
-          eventRetired
-        ) {
-          store.patchMessage(m.id, {status: 'cancelled'});
-          retiredIds.push(m.id);
-          if (
+          stopRevisionSuperseded;
+
+        let eventRetired = false;
+        const preservedEvents: ParentWakeEvent[] = [];
+        if (!causalSuperseded) {
+          if (!Array.isArray(pw.events) || pw.events.length === 0) {
+            eventRetired = true;
+          } else {
+            for (const ev of pw.events) {
+              if (isParentWakeEventInvalidated(mail, chat, pw, ev)) {
+                eventRetired = true;
+              } else {
+                preservedEvents.push(ev);
+              }
+            }
+          }
+        }
+
+        if (causalSuperseded || eventRetired) {
+          const stopRevoked =
+            activeWork?.continuationAuth?.revokedReason === 'stop' ||
+            activeWork?.continuationAuth?.revokedReason === 'project_stop';
+          const solelyEventInvalidated =
             eventRetired &&
-            !taskRetired &&
-            !sourceAdvanced &&
-            !sourceTurnAdvanced &&
-            !ownerAdvanced &&
-            !sessionRotated &&
-            !stopRevisionSuperseded &&
-            activeWork &&
-            pw.taskId === activeWork.id &&
-            pw.sourceInputId === activeWork.messageId
-          ) {
-            restorableWaitingChildren = true;
+            !causalSuperseded &&
+            !stopRevoked &&
+            Boolean(activeWork) &&
+            pw.taskId === activeWork!.id &&
+            pw.sourceInputId === activeWork!.messageId;
+
+          if (solelyEventInvalidated && preservedEvents.length > 0) {
+            store.patchMessage(m.id, {
+              status: 'cancelled',
+              parentWake: {
+                ...pw,
+                retiredReason: 'event_invalidated',
+                retiredUnconsumedFacts: preservedEvents.map((ev) => ev.facts),
+              },
+            });
+            preservedChildIdsByWake.set(
+              m.id,
+              new Set(preservedEvents.filter((ev) => !ev.source).map((ev) => ev.childId)),
+            );
+          } else {
+            store.patchMessage(m.id, {status: 'cancelled'});
+          }
+          retiredIds.push(m.id);
+          if (solelyEventInvalidated) {
+            solelyEventInvalidatedIds.add(m.id);
           }
         }
       }
@@ -317,43 +382,111 @@ export function reconcileRetiredParentWake(
       ) {
         const remainingQueued = store.queuedMessages(chatId).filter((q) => q.role !== 'assistant');
         const hasBlockingIncoming = mail.blockingIncomingWorks(chatId).length > 0;
+        let activeWorkDirty = false;
+        let canRestoreWaitingChildren = false;
+
+        if (activeWork) {
+          const pending = activeWork.parentWakePending;
+          const hadMatchingPending = Boolean(pending && retiredIds.includes(pending.wakeMessageId));
+          if (hadMatchingPending && pending) {
+            const pendingSourceMsg = pending.sourceInputId ? store.message(pending.sourceInputId) : undefined;
+            const pendingMatchesCurrentTurn =
+              solelyEventInvalidatedIds.has(pending.wakeMessageId) &&
+              pending.sourceInputId === activeWork.messageId &&
+              Boolean(pendingSourceMsg?.nativeTurnId) &&
+              pendingSourceMsg!.nativeTurnId === pending.sourceTurnId &&
+              Boolean(latestOwner) &&
+              pending.ownerInputId === latestOwner &&
+              pending.authority === hash([activeWork.id, latestOwner, chat.nativeId]) &&
+              Boolean(currentStopRev) &&
+              pending.stopRevision === currentStopRev &&
+              activeWork.continuationAuth?.revokedReason !== 'stop' &&
+              activeWork.continuationAuth?.revokedReason !== 'project_stop';
+
+            if (pendingMatchesCurrentTurn) {
+              const preservedChildIds = preservedChildIdsByWake.get(pending.wakeMessageId);
+              if (preservedChildIds && preservedChildIds.size > 0) {
+                if (pending.completedNoticeKeys && activeWork.completedChildNotices) {
+                  const nextCompleted = {...activeWork.completedChildNotices};
+                  let changed = false;
+                  for (const [cid, recordedKey] of Object.entries(pending.completedNoticeKeys)) {
+                    if (preservedChildIds.has(cid) && nextCompleted[cid] === recordedKey) {
+                      delete nextCompleted[cid];
+                      changed = true;
+                    }
+                  }
+                  if (changed) {
+                    activeWork.completedChildNotices = nextCompleted;
+                    activeWorkDirty = true;
+                  }
+                }
+                if (pending.blockedNoticeKeys && activeWork.blockedChildNotices) {
+                  const nextBlocked = {...activeWork.blockedChildNotices};
+                  let changed = false;
+                  for (const [cid, recordedKey] of Object.entries(pending.blockedNoticeKeys)) {
+                    if (preservedChildIds.has(cid) && nextBlocked[cid] === recordedKey) {
+                      delete nextBlocked[cid];
+                      changed = true;
+                    }
+                  }
+                  if (changed) {
+                    activeWork.blockedChildNotices = nextBlocked;
+                    activeWorkDirty = true;
+                  }
+                }
+              }
+              if (pending.priorStatus === 'waiting_children') {
+                canRestoreWaitingChildren = true;
+              }
+            }
+            activeWork.parentWakePending = undefined;
+            activeWorkDirty = true;
+          } else if (
+            !pending &&
+            solelyEventInvalidatedIds.size > 0 &&
+            activeWork.report?.status === 'waiting_children' &&
+            activeWork.report?.messageId === activeWork.messageId &&
+            activeWork.continuationAuth?.revokedReason !== 'stop' &&
+            activeWork.continuationAuth?.revokedReason !== 'project_stop'
+          ) {
+            canRestoreWaitingChildren = true;
+          }
+        }
+
         let restoredWaitingChildren = false;
         if (
-          restorableWaitingChildren &&
+          canRestoreWaitingChildren &&
           remainingQueued.length === 0 &&
           ['queued', 'waiting_quota', 'retry_wait', 'idle', 'waiting_children'].includes(chat.status) &&
           activeWork &&
           activeWork.origin === 'chat' &&
           activeWork.conversationId === chatId &&
           activeWork.status === 'running' &&
-          activeWork.report?.status === 'waiting_children' &&
-          activeWork.report?.messageId === activeWork.messageId &&
-          activeWork.continuationAuth?.revokedReason !== 'stop' &&
-          activeWork.continuationAuth?.revokedReason !== 'project_stop' &&
-          store.message(activeWork.messageId)?.status === 'completed' &&
+          Boolean(activeWork.messageId) &&
+          store.message(activeWork.messageId!)?.status === 'completed' &&
           mail.children(activeWork.id).length > 0
         ) {
           activeWork.status = 'waiting_children';
-          mail.save(activeWork);
+          activeWorkDirty = true;
           restoredWaitingChildren = true;
         }
 
-        if (restoredWaitingChildren && ['queued', 'waiting_quota', 'retry_wait', 'idle'].includes(chat.status)) {
-          store.update(chatId, {
-            status: hasBlockingIncoming ? 'waiting_owner' : 'waiting_children',
-            error: null,
-            retryAt: null,
-          });
+        if (activeWork && activeWorkDirty) {
+          mail.save(activeWork);
+        }
+
+        if (hasBlockingIncoming) {
+          if (['queued', 'waiting_quota', 'retry_wait', 'idle', 'waiting_children'].includes(chat.status)) {
+            store.update(chatId, {status: 'waiting_owner', error: null, retryAt: null});
+          }
+        } else if (restoredWaitingChildren && ['queued', 'waiting_quota', 'retry_wait', 'idle'].includes(chat.status)) {
+          store.update(chatId, {status: 'waiting_children', error: null, retryAt: null});
         } else if (['queued', 'waiting_quota', 'retry_wait'].includes(chat.status)) {
           const hasEligibleOwnerInput = remainingQueued.some(
             (q) => !q.workId && q.purpose !== 'dispatcher_bootstrap' && store.inputDispatchAllowed(q),
           );
           if (remainingQueued.length === 0) {
-            const nextStatus = hasBlockingIncoming
-              ? 'waiting_owner'
-              : activeWork?.status === 'waiting_children'
-                ? 'waiting_children'
-                : 'idle';
+            const nextStatus = activeWork?.status === 'waiting_children' ? 'waiting_children' : 'idle';
             store.update(chatId, {status: nextStatus, error: null, retryAt: null});
           } else if (hasEligibleOwnerInput) {
             store.update(chatId, {status: 'idle', error: null, retryAt: null});
@@ -613,11 +746,31 @@ export function manualParentWake(store: Store, mail: WorkspaceMail, p: Work, que
     const ctx = evaluateParentWakeEligibility(store, mail, p, queued);
     if (!ctx) return;
 
-    let wakeReceipts: Pick<Message, 'id' | 'parentWake'>[] | undefined;
+    let wakeReceipts: ReturnType<Store['parentWakeMetadata']> | undefined;
     const eventConsumed = (facts: string) =>
-      (wakeReceipts ??= store.parentWakeMetadata(ctx.conversation.id)).some(
-        (prior) => prior.id !== queued?.id && prior.parentWake?.events.some((saved) => saved.facts === facts),
-      );
+      (wakeReceipts ??= store.parentWakeMetadata(ctx.conversation.id)).some((prior) => {
+        if (prior.id === queued?.id) return false;
+        const ppw = prior.parentWake;
+        if (!ppw?.events.some((saved) => saved.facts === facts)) return false;
+        if (
+          prior.status === 'cancelled' &&
+          !prior.nativeTurnId &&
+          !prior.turnIdentity &&
+          prior.completionPending !== true &&
+          ppw.retiredReason === 'event_invalidated' &&
+          Array.isArray(ppw.retiredUnconsumedFacts) &&
+          ppw.retiredUnconsumedFacts.includes(facts) &&
+          ppw.taskId === p.id &&
+          ppw.sourceInputId === ctx.sourceMessage.id &&
+          ppw.sourceTurnId === ctx.sourceMessage.nativeTurnId &&
+          ppw.ownerInputId === ctx.latestOwnerMessage.id &&
+          ppw.authority === ctx.authority &&
+          ppw.stopRevision === ctx.stopRevision
+        ) {
+          return false;
+        }
+        return true;
+      });
 
     const events: ParentWakeEvent[] = [];
     if (ctx.colleagueWakeAllowed) {

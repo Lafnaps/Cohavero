@@ -395,6 +395,7 @@ export class TaskDispositionEngine {
       if (options?.onlyIfAuthRev !== undefined && w.continuationAuth?.revision !== options.onlyIfAuthRev) return false;
 
       this.cancelQueuedTaskDispatches(chatId);
+      if (w.parentWakePending) { w.parentWakePending = undefined; changed = true; }
       if (w.continuationAuth) {
         if (w.continuationAuth.revokedAt === undefined) {
           w.continuationAuth = {...w.continuationAuth, revision: w.continuationAuth.revision + 1, revokedAt: now, revokedReason: reason};
@@ -506,7 +507,7 @@ export class TaskDispositionEngine {
         w.taskDisposition = buildDisposition(dispatches, pruneDecisions(existingDecisions, dec), [], [], outcome);
       };
       const saveAndUpdate = (workStatus: Work['status'], chatStatus: Conversation['status'], reason?: string, extraChat?: Partial<Conversation>) => {
-        w.status = workStatus;
+        w.status = workStatus; w.parentWakePending = undefined;
         if (reason !== undefined) w.reason = reason;
         this.mail.save(w);
         this.store.update(chatId, {status: chatStatus, error: null, ...extraChat});

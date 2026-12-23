@@ -479,7 +479,7 @@ export function createWorkspaceDispatch(ctx: ManagerContext) {
     let changed = false;
     try {
       // Priority 1: Retire obsolete parentWake receipts, then run proven parentWake before scheduled checks and incoming mail.
-      const isBusy = (cid: string) => lanes.isBusy(cid, { includeRequests: true });
+      const isBusy = (cid: string) => lanes.isRuntimeBusy(cid);
       for (const c of store.conversations()) {
         if (reconcileRetiredParentWake(store, workspaceMail, c.id, { isConversationBusy: isBusy }).length > 0) {
           notify(c.id, true);

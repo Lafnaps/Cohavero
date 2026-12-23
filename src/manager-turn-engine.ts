@@ -1068,7 +1068,7 @@ export function createTurnEngine(ctx: ManagerContext) {
     reconcileRetiredSelfContinue(store, id);
     if (
       reconcileRetiredParentWake(store, workspaceMail, id, {
-        isConversationBusy: (cid) => lanes.isBusy(cid, { includeRequests: true }),
+        isConversationBusy: (cid) => lanes.isRuntimeBusy(cid),
       }).length > 0
     ) {
       notify(id, true);

@@ -409,6 +409,8 @@ function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[
     const reason = completed.length
       ? 'New colleague results received. Review them and continue available work without repeating completed assignments.'
       : 'Child work is blocked. Review the saved result and reason; do not repeat completed work or restart the child work automatically.';
+    const blockedEntries = notices.map((n) => [n.work.id, n.key] as const);
+    const completedEntries = completed.map((n) => [n.work.id, n.key] as const);
     if (p.origin === 'chat') {
       const mid =
         (completed.length ? 'child-update-' : 'child-blocked-') +
@@ -437,12 +439,23 @@ function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[
         ),
       });
       mail.store.update(c.id, {status: 'queued'});
+      p.parentWakePending = {
+        wakeMessageId: mid,
+        sourceInputId: wake.sourceInputId,
+        sourceTurnId: wake.sourceTurnId,
+        ownerInputId: wake.ownerInputId,
+        authority: wake.authority,
+        stopRevision: wake.stopRevision,
+        priorStatus: p.status === 'waiting_children' ? 'waiting_children' : 'running',
+        ...(blockedEntries.length ? {blockedNoticeKeys: Object.fromEntries(blockedEntries)} : {}),
+        ...(completedEntries.length ? {completedNoticeKeys: Object.fromEntries(completedEntries)} : {}),
+      };
     }
-    p.blockedChildNotices = {...p.blockedChildNotices, ...Object.fromEntries(notices.map((n) => [n.work.id, n.key]))};
-    if (completed.length)
+    p.blockedChildNotices = {...p.blockedChildNotices, ...Object.fromEntries(blockedEntries)};
+    if (completedEntries.length)
       p.completedChildNotices = {
         ...p.completedChildNotices,
-        ...Object.fromEntries(completed.map((n) => [n.work.id, n.key])),
+        ...Object.fromEntries(completedEntries),
       };
     p.status = p.origin === 'chat' ? 'running' : 'queued';
     p.reason = reason;
@@ -451,9 +464,8 @@ function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[
 }
 
 export function unblockWaitingParents(mail: WorkspaceMail): void {
-  const isBusy = (cid: string) => mail.isConversationBusy(cid);
   for (const c of mail.store.conversations().filter((c) => c.nativeChildren && c.nativeChildren.taskId === c.activeTaskId)) {
-    reconcileRetiredParentWake(mail.store, mail, c.id, {isConversationBusy: isBusy});
+    reconcileRetiredParentWake(mail.store, mail, c.id);
     const preP = mail.get(c.activeTaskId!);
     const preWake = mail.parentWake(preP);
     if (!preWake?.events.some((e) => e.source === 'codex')) continue;
@@ -474,6 +486,15 @@ export function unblockWaitingParents(mail: WorkspaceMail): void {
       );
       mail.store.patchMessage(mid, {parentWake: bindParentWake({...wake, events}, mail.store.message(mid)!)});
       mail.store.update(c.id, {status: 'queued'});
+      p.parentWakePending = {
+        wakeMessageId: mid,
+        sourceInputId: wake.sourceInputId,
+        sourceTurnId: wake.sourceTurnId,
+        ownerInputId: wake.ownerInputId,
+        authority: wake.authority,
+        stopRevision: wake.stopRevision,
+        priorStatus: p.status === 'waiting_children' ? 'waiting_children' : 'running',
+      };
       p.status = 'running';
       p.reason = 'Internal worker results received';
       mail.save(p);
@@ -486,15 +507,18 @@ export function unblockWaitingParents(mail: WorkspaceMail): void {
         w.status === 'waiting_children' ||
         (w.origin === 'chat' &&
           w.status === 'running' &&
-          (w.report?.status === 'continue' || w.report?.status === 'waiting_children')),
+          (w.report?.status === 'continue' ||
+            w.report?.status === 'waiting_children' ||
+            w.parentWakePending?.priorStatus === 'waiting_children')),
     )) {
     let p = initial;
     if (p.origin === 'chat' && p.conversationId) {
-      if (reconcileRetiredParentWake(mail.store, mail, p.conversationId, {isConversationBusy: isBusy}).length > 0) {
+      if (reconcileRetiredParentWake(mail.store, mail, p.conversationId).length > 0) {
         try {
           p = mail.get(p.id);
-        } catch {
-          continue;
+        } catch (err: any) {
+          if (err?.status === 404) continue;
+          throw err;
         }
       }
     }
@@ -564,6 +588,16 @@ export function unblockWaitingParents(mail: WorkspaceMail): void {
                 ...Object.fromEntries(noticeEntries),
               };
             }
+            p.parentWakePending = {
+              wakeMessageId: mid,
+              sourceInputId: wake.sourceInputId,
+              sourceTurnId: wake.sourceTurnId,
+              ownerInputId: wake.ownerInputId,
+              authority: wake.authority,
+              stopRevision: wake.stopRevision,
+              priorStatus: p.status === 'waiting_children' ? 'waiting_children' : 'running',
+              ...(noticeEntries.length ? {completedNoticeKeys: Object.fromEntries(noticeEntries)} : {}),
+            };
             p.status = 'running';
             p.reason = 'Colleague results received';
             mail.save(p);

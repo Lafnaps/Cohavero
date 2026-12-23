@@ -158,6 +158,7 @@ export interface Work {
   reportError?: {messageId: string; reason: string};
   blockedChildNotices?: Record<string, string>;
   completedChildNotices?: Record<string, string>;
+  parentWakePending?: import('./manual-parent-wake.ts').ParentWakePending;
   report?: WaitReportBinding & {
     ownerAction?: {request: string; blockedStep: string};
     status: 'completed' | 'continue' | 'waiting_owner' | 'waiting_children';

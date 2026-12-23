@@ -640,7 +640,9 @@ export class Store {
     });
   }
   /** Read only messages carrying durable parentWake receipts without resolving canonical bodies. */
-  parentWakeMetadata(id:string): Pick<Message,'id'|'parentWake'>[] {
+  parentWakeMetadata(
+    id: string,
+  ): Pick<Message, 'id' | 'status' | 'parentWake' | 'nativeTurnId' | 'turnIdentity' | 'completionPending'>[] {
     return this.db.prepare(`SELECT data FROM message_journal WHERE conversation_id=? AND json_extract(data,'$.parentWake') IS NOT NULL`)
       .all(id).map((r:any)=>JSON.parse(r.data));
   }

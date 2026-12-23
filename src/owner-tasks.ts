@@ -263,6 +263,7 @@ export class OwnerTasks {
     if (w.messageId !== messageId) {
       w.report = undefined;
       w.result = undefined;
+      w.parentWakePending = undefined;
       if (!m.sender) w.progressGuard = undefined;
       if (
         w.taskDisposition?.outcome &&
