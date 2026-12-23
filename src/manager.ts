@@ -623,6 +623,7 @@ const workerPool = new WorkerPoolService({
   isLaneStopped: (c) => !!laneStopDecision(c, true),
   isProjectStopped,
   hasPendingRequests: (cid) => lanes.hasPendingRequests(cid),
+  hasOtherActiveChildren: (cid, tid) => sidecarAudit.hasActiveForConversation(cid, tid),
   stopRevision: (c) => continuationStopRevision(c),
   notify, event,
   triggerPump: (cid) => { setImmediate(() => void ctx.turnEngine?.pump(cid)); },

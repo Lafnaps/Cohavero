@@ -329,12 +329,23 @@ export function selectWorkerTarget(params: {
   const profileMap = new Map(params.allProfiles.map((p) => [p.id, p]));
 
   let accounts: any[] = [];
+  const snapshotFailedEngines = new Set<Engine>();
+  let snapshotRefreshFailed = false;
   if (params.capacity) {
     try {
       params.capacity.refresh?.();
-      accounts = params.allProfiles.map((p) => params.capacity!.account(p));
     } catch {
-      accounts = [];
+      snapshotRefreshFailed = true;
+    }
+    // F3 (P1-04): Read each profile individually so an error on a sibling profile NEVER
+    // wipes out already-loaded restrictions on other profiles, and fail closed (busy) if
+    // any profile sharing a candidate's engine failed to read (group aliases may hold blocks).
+    for (const p of params.allProfiles) {
+      try {
+        accounts.push(params.capacity.account(p));
+      } catch {
+        snapshotFailedEngines.add(p.engine);
+      }
     }
   }
 
@@ -353,6 +364,7 @@ export function selectWorkerTarget(params: {
 
   const candidates: ScoredCandidate[] = [];
   let sawAtCapacity = false;
+  let sawIncompleteSnapshot = false;
   const blockedReasons: string[] = [];
 
   for (let order = 0; order < entries.length; order++) {
@@ -379,13 +391,20 @@ export function selectWorkerTarget(params: {
     const targetModel = defaultModelFor(entry, runtimeProf, params.requestedModel);
     const targetEffort = defaultEffortFor(entry, runtimeProf, params.requestedEffort);
 
-    const quota = evaluateProfileQuotaForModel({
-      profile: runtimeProf,
-      targetModel,
-      accounts,
-      store: params.store,
-      now,
-    });
+    let quota: WorkerPoolQuotaView;
+    try {
+      quota = evaluateProfileQuotaForModel({
+        profile: runtimeProf,
+        targetModel,
+        accounts,
+        store: params.store,
+        now,
+      });
+    } catch {
+      sawIncompleteSnapshot = true;
+      blockedReasons.push(`${pid}: profile state read error`);
+      continue;
+    }
     if (quota.modelUnavailable) {
       blockedReasons.push(`${pid}: model "${targetModel}" unavailable`);
       continue;
@@ -396,6 +415,14 @@ export function selectWorkerTarget(params: {
     }
     if (quota.state === 'exhausted' || quota.blockedUntil > now) {
       blockedReasons.push(`${pid}: quota exhausted`);
+      continue;
+    }
+
+    // F3 (P1-04): If no known restriction already blocked this profile, fail closed (busy)
+    // whenever the quota snapshot for this engine is incomplete due to a read error.
+    if (params.capacity && (snapshotRefreshFailed || snapshotFailedEngines.has(entry.engine))) {
+      sawIncompleteSnapshot = true;
+      blockedReasons.push(`${pid}: quota snapshot incomplete`);
       continue;
     }
 
@@ -438,8 +465,13 @@ export function selectWorkerTarget(params: {
     return {kind: 'selected', target: candidates[0].target};
   }
 
-  if (sawAtCapacity) {
-    return {kind: 'busy', reason: 'All eligible allowlisted profiles are at maxConcurrent capacity.'};
+  if (sawAtCapacity || sawIncompleteSnapshot) {
+    return {
+      kind: 'busy',
+      reason: sawIncompleteSnapshot
+        ? 'Quota snapshot temporarily incomplete; deferring worker launch until next check.'
+        : 'All eligible allowlisted profiles are at maxConcurrent capacity.',
+    };
   }
 
   return {

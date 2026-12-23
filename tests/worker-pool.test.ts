@@ -23,7 +23,11 @@ import {
   resolveWorkerPoolScratchBase,
   type WorkerEngineExecutor,
 } from '../src/worker-pool-exec.ts';
-import {matchesAllowedPaths} from '../src/worker-pool-git.ts';
+import {
+  createWorkerWorktree,
+  matchesAllowedPaths,
+  removeWorkerWorktree,
+} from '../src/worker-pool-git.ts';
 import {
   reconcileRetiredSelfContinue,
   validateManualSelfContinue,
@@ -164,6 +168,10 @@ function createHarness(options: {
   execWorker: WorkerEngineExecutor;
   cfgOverride?: Partial<Config>;
   hasPendingRequests?: (cid: string) => boolean;
+  hasOtherActiveChildren?: (cid: string, tid?: string) => boolean;
+  createWorktree?: typeof createWorkerWorktree;
+  removeWorktree?: typeof removeWorkerWorktree;
+  cancelAwaitTimeoutMs?: number;
 }) {
   const root = makeTempDir('cohavero-wp-');
   const repo = initTempGitRepo(root);
@@ -208,6 +216,10 @@ function createHarness(options: {
     isLaneStopped: (c) => Boolean(c.ownerStop?.stopped || c.status === 'paused_by_owner'),
     isProjectStopped: (c) => Boolean(ownerStops.project(c.project || `personal:${c.id}`)?.stopped),
     hasPendingRequests: options.hasPendingRequests,
+    hasOtherActiveChildren: options.hasOtherActiveChildren,
+    createWorktree: options.createWorktree,
+    removeWorktree: options.removeWorktree,
+    cancelAwaitTimeoutMs: options.cancelAwaitTimeoutMs,
     notify: () => {},
     event: (_id, type, title, value) => {
       events.push({type, title, value});
@@ -224,7 +236,8 @@ function createHarness(options: {
     isHandoverFrozen: () => false,
     isConversationBusy: () => false,
     hasPendingRequests: options.hasPendingRequests ?? (() => false),
-    hasActiveAudits: (cid, tid) => service.hasActiveForConversation(cid, tid),
+    hasActiveAudits: (cid, tid) =>
+      service.hasActiveForConversation(cid, tid) || Boolean(options.hasOtherActiveChildren?.(cid, tid)),
     laneStopped: (c) => Boolean(c.ownerStop?.stopped || c.status === 'paused_by_owner'),
     getMessage: (mid) => store.message(mid),
   });
@@ -1482,5 +1495,810 @@ print(json.dumps(proof))
     try {
       fs.rmSync(path.dirname(restoreDest), {recursive: true, force: true});
     } catch {}
+  }
+});
+
+test('R2-F1 (P1-01): partial/failed batch cancel, late cancel completion, repeat cancel no-op, and active sibling audit guard', async () => {
+  // (a) completed + cancelled via batchId releases waiting_children -> waiting_owner
+  const hPartial = createHarness({
+    execWorker: async (params) => {
+      if (params.label === 'fast-ok') {
+        return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'ok', stderr: '', rawOutput: 'ok'};
+      }
+      await new Promise<void>((resolve) => {
+        if (params.signal.aborted) return resolve();
+        params.signal.addEventListener('abort', () => resolve(), {once: true});
+      });
+      return {exitCode: null, exitSignal: 'SIGTERM', timedOut: false, aborted: true, stdout: '', stderr: '', rawOutput: ''};
+    },
+  });
+  try {
+    hPartial.store.update(hPartial.chat.id, {status: 'running'});
+    const started = await hPartial.service.startBatch({
+      conversationId: hPartial.chat.id,
+      request: {
+        key: 'r2-f1-partial',
+        wakeOn: 'all',
+        workers: [
+          {label: 'fast-ok', goal: 'Complete first', workspace: 'read_only'},
+          {label: 'slow-hold', goal: 'Hold until cancel', workspace: 'read_only'},
+        ],
+      },
+    });
+    await waitFor(() => hPartial.service.getWorker(started.workers[0].id)?.status === 'completed');
+    hPartial.ownerTasks.report(hPartial.chat.id, {status: 'waiting_children', summary: 'Waiting on partial wave'});
+    hPartial.ownerTasks.disposition.final(hPartial.chat.id, hPartial.ownerMsgId, 'turn-1');
+    assert.equal(hPartial.store.get(hPartial.chat.id).status, 'waiting_children');
+
+    const res = await hPartial.service.cancelWorker({
+      conversationId: hPartial.chat.id,
+      batchId: started.batch.id,
+      reason: 'Cancel remaining worker in batch',
+    });
+    assert.deepEqual(res.cancelledWorkerIds, [started.workers[1].id]);
+    const bAfter = hPartial.service.getBatch(started.batch.id, hPartial.chat.id)!;
+    assert.equal(bAfter.status, 'partial');
+    assert.equal(bAfter.wakeState, 'skipped');
+    assert.equal(hPartial.store.get(hPartial.chat.id).status, 'waiting_owner');
+    assert.equal(hPartial.ownerTasks.current(hPartial.chat.id)?.status, 'waiting_owner');
+    assert.equal(hPartial.getPumped(), 0);
+  } finally {
+    hPartial.cleanup();
+  }
+
+  // (b) failed + cancelled via batchId releases waiting_children -> waiting_owner
+  const hFailed = createHarness({
+    execWorker: async (params) => {
+      if (params.label === 'fast-fail') {
+        return {exitCode: 1, exitSignal: null, timedOut: false, aborted: false, stdout: '', stderr: 'boom', rawOutput: ''};
+      }
+      await new Promise<void>((resolve) => {
+        if (params.signal.aborted) return resolve();
+        params.signal.addEventListener('abort', () => resolve(), {once: true});
+      });
+      return {exitCode: null, exitSignal: 'SIGTERM', timedOut: false, aborted: true, stdout: '', stderr: '', rawOutput: ''};
+    },
+  });
+  try {
+    hFailed.store.update(hFailed.chat.id, {status: 'running'});
+    const started = await hFailed.service.startBatch({
+      conversationId: hFailed.chat.id,
+      request: {
+        key: 'r2-f1-failed',
+        wakeOn: 'all',
+        workers: [
+          {label: 'fast-fail', goal: 'Fail first', workspace: 'read_only'},
+          {label: 'slow-hold', goal: 'Hold until cancel', workspace: 'read_only'},
+        ],
+      },
+    });
+    await waitFor(() => hFailed.service.getWorker(started.workers[0].id)?.status === 'failed');
+    hFailed.ownerTasks.report(hFailed.chat.id, {status: 'waiting_children', summary: 'Waiting on failed wave'});
+    hFailed.ownerTasks.disposition.final(hFailed.chat.id, hFailed.ownerMsgId, 'turn-1');
+    assert.equal(hFailed.store.get(hFailed.chat.id).status, 'waiting_children');
+
+    await hFailed.service.cancelWorker({
+      conversationId: hFailed.chat.id,
+      batchId: started.batch.id,
+      reason: 'Cancel remaining after failure',
+    });
+    assert.equal(hFailed.service.getBatch(started.batch.id, hFailed.chat.id)?.status, 'failed');
+    assert.equal(hFailed.service.getBatch(started.batch.id, hFailed.chat.id)?.wakeState, 'skipped');
+    assert.equal(hFailed.store.get(hFailed.chat.id).status, 'waiting_owner');
+    assert.equal(hFailed.ownerTasks.current(hFailed.chat.id)?.status, 'waiting_owner');
+    assert.equal(hFailed.getPumped(), 0);
+  } finally {
+    hFailed.cleanup();
+  }
+
+  // (c) Late finish after cancelWorker's await timeout still releases waiting_children -> waiting_owner
+  let releaseLateWorker!: () => void;
+  const hLate = createHarness({
+    cancelAwaitTimeoutMs: 50,
+    execWorker: async (params) => {
+      await new Promise<void>((resolve) => {
+        if (params.signal.aborted) return resolve();
+        params.signal.addEventListener('abort', () => resolve(), {once: true});
+      });
+      await new Promise<void>((resolve) => {
+        releaseLateWorker = resolve;
+      });
+      return {exitCode: null, exitSignal: 'SIGTERM', timedOut: false, aborted: true, stdout: '', stderr: '', rawOutput: ''};
+    },
+  });
+  try {
+    hLate.store.update(hLate.chat.id, {status: 'running'});
+    const started = await hLate.service.startBatch({
+      conversationId: hLate.chat.id,
+      request: {key: 'r2-f1-late', workers: [{label: 'late-exit', goal: 'Exit slowly after abort', workspace: 'read_only'}]},
+    });
+    hLate.ownerTasks.report(hLate.chat.id, {status: 'waiting_children', summary: 'Waiting on slow cancel'});
+    hLate.ownerTasks.disposition.final(hLate.chat.id, hLate.ownerMsgId, 'turn-1');
+    assert.equal(hLate.store.get(hLate.chat.id).status, 'waiting_children');
+
+    await hLate.service.cancelWorker({
+      conversationId: hLate.chat.id,
+      batchId: started.batch.id,
+      reason: 'Slow cancel test',
+    });
+    // Worker has not exited yet after 50ms timeout; now let it finish late
+    assert.equal(hLate.service.getWorker(started.workers[0].id)?.status, 'stopping');
+    releaseLateWorker();
+    await waitFor(() => hLate.service.getWorker(started.workers[0].id)?.status === 'cancelled');
+    assert.equal(hLate.service.getBatch(started.batch.id, hLate.chat.id)?.status, 'cancelled');
+    assert.equal(hLate.service.getBatch(started.batch.id, hLate.chat.id)?.wakeState, 'skipped');
+    assert.equal(hLate.store.get(hLate.chat.id).status, 'waiting_owner');
+    assert.equal(hLate.ownerTasks.current(hLate.chat.id)?.status, 'waiting_owner');
+  } finally {
+    hLate.cleanup();
+  }
+
+  // (d) Repeat cancel after already-finished batch preserves delivered wake_state and queued worker_resume
+  const hRepeat = createHarness({
+    execWorker: async () => ({
+      exitCode: 0,
+      exitSignal: null,
+      timedOut: false,
+      aborted: false,
+      stdout: 'done',
+      stderr: '',
+      rawOutput: 'done',
+    }),
+  });
+  try {
+    hRepeat.store.update(hRepeat.chat.id, {status: 'running'});
+    const started = await hRepeat.service.startBatch({
+      conversationId: hRepeat.chat.id,
+      request: {key: 'r2-f1-repeat', workers: [{label: 'done-fast', goal: 'Finish cleanly', workspace: 'read_only'}]},
+    });
+    await waitFor(() => hRepeat.service.getBatch(started.batch.id, hRepeat.chat.id)?.wakeState === 'delivered');
+    const wakesBefore = hRepeat.store
+      .queuedMessages(hRepeat.chat.id)
+      .filter((m) => m.selfContinue?.kind === 'worker_resume' && m.selfContinue.batchId === started.batch.id);
+    assert.equal(wakesBefore.length, 1);
+
+    const repeatCancel = await hRepeat.service.cancelWorker({
+      conversationId: hRepeat.chat.id,
+      batchId: started.batch.id,
+      reason: 'Stale repeat cancel',
+    });
+    assert.deepEqual(repeatCancel.cancelledWorkerIds, []);
+    assert.equal(hRepeat.service.getBatch(started.batch.id, hRepeat.chat.id)?.wakeState, 'delivered');
+    const wakesAfter = hRepeat.store
+      .queuedMessages(hRepeat.chat.id)
+      .filter((m) => m.selfContinue?.kind === 'worker_resume' && m.selfContinue.batchId === started.batch.id);
+    assert.equal(wakesAfter.length, 1);
+    assert.equal(wakesAfter[0].status, 'queued');
+  } finally {
+    hRepeat.cleanup();
+  }
+
+  // (e) Active sibling sidecar audit keeps waiting_children even after whole worker batch cancel
+  let activeSiblingAudit = true;
+  const hSibling = createHarness({
+    hasOtherActiveChildren: () => activeSiblingAudit,
+    execWorker: async (params) => {
+      await new Promise<void>((resolve) => {
+        if (params.signal.aborted) return resolve();
+        params.signal.addEventListener('abort', () => resolve(), {once: true});
+      });
+      return {exitCode: null, exitSignal: 'SIGTERM', timedOut: false, aborted: true, stdout: '', stderr: '', rawOutput: ''};
+    },
+  });
+  try {
+    hSibling.store.update(hSibling.chat.id, {status: 'running'});
+    const started = await hSibling.service.startBatch({
+      conversationId: hSibling.chat.id,
+      request: {key: 'r2-f1-sibling', workers: [{label: 'w1', goal: 'Wait', workspace: 'read_only'}]},
+    });
+    hSibling.ownerTasks.report(hSibling.chat.id, {status: 'waiting_children', summary: 'Waiting on workers + audit'});
+    hSibling.ownerTasks.disposition.final(hSibling.chat.id, hSibling.ownerMsgId, 'turn-1');
+    assert.equal(hSibling.store.get(hSibling.chat.id).status, 'waiting_children');
+
+    await hSibling.service.cancelWorker({
+      conversationId: hSibling.chat.id,
+      batchId: started.batch.id,
+      reason: 'Cancel workers while audit still runs',
+    });
+    assert.equal(hSibling.service.getBatch(started.batch.id, hSibling.chat.id)?.status, 'cancelled');
+    assert.equal(hSibling.store.get(hSibling.chat.id).status, 'waiting_children');
+    assert.equal(hSibling.ownerTasks.current(hSibling.chat.id)?.status, 'waiting_children');
+    activeSiblingAudit = false;
+  } finally {
+    hSibling.cleanup();
+  }
+});
+
+test('R2-F2 (P1-03): lost/closed caller agent before INSERT returns 409, task change during worktree blocks executor, normal waiting_children runs', async () => {
+  // (a) Agent vanishes + chat transitions to reconciling while resolving git base -> 409 STALE_CALLER_TURN, 0 rows, 0 launches
+  let execCount = 0;
+  const hLost = createHarness({
+    execWorker: async () => {
+      execCount++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'ok', stderr: '', rawOutput: 'ok'};
+    },
+  });
+  try {
+    hLost.store.update(hLost.chat.id, {status: 'running'});
+    const agentObj = {closed: false};
+    let agentChecks = 0;
+    await assert.rejects(
+      () =>
+        hLost.service.startBatch({
+          conversationId: hLost.chat.id,
+          request: {
+            key: 'r2-f2-lost-agent',
+            workers: [{label: 'wt-1', goal: 'Edit', workspace: 'worktree', allowedPaths: ['src/**']}],
+          },
+          callerTurn: {
+            inputId: hLost.ownerMsgId,
+            nativeTurnId: 'turn-1',
+            taskId: hLost.chat.activeTaskId!,
+            agentRef: agentObj,
+            getCurrentAgent: () => {
+              agentChecks++;
+              if (agentChecks === 1) return agentObj;
+              // Simulate agent exit transitioning chat to reconciling before INSERT while activeInput stays accepted
+              hLost.store.update(hLost.chat.id, {status: 'reconciling'});
+              return undefined;
+            },
+          },
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'STALE_CALLER_TURN',
+    );
+    assert.equal(execCount, 0);
+    assert.equal(hLost.service.listBatchesForConversation(hLost.chat.id).length, 0);
+
+    // Also reject when agent stays referenced on chat='running' but is marked closed=true before INSERT
+    hLost.store.update(hLost.chat.id, {status: 'running'});
+    let closeChecks = 0;
+    const closingAgent = {closed: false};
+    await assert.rejects(
+      () =>
+        hLost.service.startBatch({
+          conversationId: hLost.chat.id,
+          request: {
+            key: 'r2-f2-closed-agent',
+            workers: [{label: 'wt-2', goal: 'Edit', workspace: 'worktree', allowedPaths: ['src/**']}],
+          },
+          callerTurn: {
+            inputId: hLost.ownerMsgId,
+            nativeTurnId: 'turn-1',
+            taskId: hLost.chat.activeTaskId!,
+            agentRef: closingAgent,
+            getCurrentAgent: () => {
+              closeChecks++;
+              if (closeChecks >= 2) closingAgent.closed = true;
+              return closingAgent;
+            },
+          },
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'STALE_CALLER_TURN',
+    );
+    assert.equal(execCount, 0);
+    assert.equal(hLost.service.listBatchesForConversation(hLost.chat.id).length, 0);
+  } finally {
+    hLost.cleanup();
+  }
+
+  // (b) Task replaced during createWorkerWorktree -> 0 executor launches, worktree and branch cleaned up
+  let wtExecs = 0;
+  let createdWtPath = '';
+  let createdBranch = '';
+  const hSwap = createHarness({
+    createWorktree: async (params) => {
+      const created = await createWorkerWorktree(params);
+      createdWtPath = created.worktreePath;
+      createdBranch = created.branchName;
+      // Complete task 1 and replace with a new parent task while worktree is being prepared
+      hSwap.store.patchMessage(hSwap.ownerMsgId, {status: 'completed'});
+      const oldTask = hSwap.ownerTasks.current(hSwap.chat.id)!;
+      oldTask.status = 'completed';
+      hSwap.mail.save(oldTask);
+      const msg2 = '22222222-2222-4222-8222-222222222222';
+      hSwap.store.enqueue(hSwap.chat.id, msg2, 'Replacement owner task', []);
+      hSwap.store.patchMessage(msg2, {status: 'accepted', nativeTurnId: 'turn-2'});
+      hSwap.ownerTasks.bind(hSwap.chat.id, msg2);
+      return created;
+    },
+    execWorker: async () => {
+      wtExecs++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'should not run', stderr: '', rawOutput: ''};
+    },
+  });
+  try {
+    hSwap.store.update(hSwap.chat.id, {status: 'running'});
+    const started = await hSwap.service.startBatch({
+      conversationId: hSwap.chat.id,
+      request: {
+        key: 'r2-f2-task-swap',
+        workers: [{label: 'swap-w', goal: 'Edit', workspace: 'worktree', allowedPaths: ['src/**']}],
+      },
+    });
+    await waitFor(() => hSwap.service.getWorker(started.workers[0].id)?.status === 'cancelled');
+    assert.equal(wtExecs, 0);
+    assert.ok(createdWtPath);
+    assert.equal(fs.existsSync(createdWtPath), false);
+    const branches = execFileSync('git', ['branch', '--list', createdBranch], {cwd: hSwap.repo, encoding: 'utf8'}).trim();
+    assert.equal(branches, '');
+  } finally {
+    hSwap.cleanup();
+  }
+
+  // (c) Normal parent turn finishing into waiting_children on SAME task preserves accepted queue & runs cleanly
+  let normalRuns = 0;
+  const hNormal = createHarness({
+    createWorktree: async (params) => {
+      const created = await createWorkerWorktree(params);
+      hNormal.ownerTasks.report(hNormal.chat.id, {status: 'waiting_children', summary: 'Waiting on worker'});
+      hNormal.ownerTasks.disposition.final(hNormal.chat.id, hNormal.ownerMsgId, 'turn-1');
+      return created;
+    },
+    execWorker: async () => {
+      normalRuns++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'ok', stderr: '', rawOutput: 'ok'};
+    },
+  });
+  try {
+    hNormal.store.update(hNormal.chat.id, {status: 'running'});
+    const started = await hNormal.service.startBatch({
+      conversationId: hNormal.chat.id,
+      request: {
+        key: 'r2-f2-normal-wc',
+        workers: [{label: 'normal-w', goal: 'Check repo', workspace: 'worktree', allowedPaths: ['src/**']}],
+      },
+    });
+    await waitFor(() => hNormal.service.getBatch(started.batch.id, hNormal.chat.id)?.wakeState === 'delivered');
+    assert.equal(normalRuns, 1);
+    assert.equal(hNormal.service.getWorker(started.workers[0].id)?.status, 'completed');
+    assert.equal(hNormal.getPumped(), 1);
+  } finally {
+    hNormal.cleanup();
+  }
+});
+
+test('R2-F3 (P1-04): sibling profile read error never wipes out restrictions or launches blocked profile, and recovers when cleared', () => {
+  const root = makeTempDir('cohavero-wp-f3-');
+  const repo = initTempGitRepo(root);
+  const cfg = makeTestConfig(root, repo);
+  cfg.workerPool = {
+    enabled: true,
+    maxConcurrentGlobal: 4,
+    profiles: {
+      '.codex-primary': {
+        enabled: true,
+        engine: 'codex',
+        maxConcurrent: 2,
+        weight: 50,
+        model: 'gpt-6.3-astra',
+      },
+    },
+    disallowedProfiles: ['.codex-free-1'],
+  };
+  const store = new Store(cfg.databasePath!);
+  try {
+    const allProfs = makeTestProfiles(root).filter((p) => p.id === '.codex-primary' || p.id === '.codex-unlisted');
+    const capacity = new Capacity(cfg, store);
+    const realAccount = capacity.account.bind(capacity);
+
+    let restricted = true;
+    let siblingThrows = false;
+    (capacity as any).account = (p: Profile) => {
+      if (p.id === '.codex-unlisted' && siblingThrows) {
+        throw new Error('Transient error reading sibling profile .codex-unlisted');
+      }
+      const base = realAccount(p);
+      if (p.id === '.codex-primary' && restricted) {
+        return {
+          ...base,
+          state: 'restricted',
+          ordinaryUsageAllowed: false,
+          capacityNative: {ordinaryUsageAllowed: false},
+        };
+      }
+      return {
+        ...base,
+        state: 'ok',
+        ordinaryUsageAllowed: true,
+        capacityNative: {ordinaryUsageAllowed: true},
+      };
+    };
+
+    const runSelect = (requestedProfile: string) =>
+      selectWorkerTarget({
+        cfg,
+        allProfiles: allProfs,
+        capacity,
+        store,
+        activeByProfile: new Map(),
+        activeGlobalCount: 0,
+        requestedEngine: 'auto',
+        requestedProfile,
+        requestedModel: '',
+        requestedEffort: '',
+      });
+
+    // 1. Before error: restricted profile p is unavailable in both auto & explicit modes
+    assert.equal(runSelect('auto').kind, 'unavailable');
+    assert.equal(runSelect('.codex-primary').kind, 'unavailable');
+
+    // 2. During sibling x read error while p is still restricted: 0 selections of p!
+    siblingThrows = true;
+    assert.notEqual(runSelect('auto').kind, 'selected');
+    assert.notEqual(runSelect('.codex-primary').kind, 'selected');
+
+    // 3. Even if p appears allowed while sibling x on same engine throws: fail closed (busy, 0 selections)!
+    restricted = false;
+    assert.equal(runSelect('auto').kind, 'busy');
+    assert.equal(runSelect('.codex-primary').kind, 'busy');
+
+    // 4. After error clears AND restriction is lifted: p becomes selectable again!
+    siblingThrows = false;
+    const recovered = runSelect('auto');
+    assert.equal(recovered.kind, 'selected');
+    if (recovered.kind === 'selected') {
+      assert.equal(recovered.target.profileId, '.codex-primary');
+    }
+  } finally {
+    store.close();
+    try {
+      fs.rmSync(root, {recursive: true, force: true});
+    } catch {}
+  }
+});
+
+test('R2-F4 (P1-06): explicit cancelWorker by workerId and batchId covers pendingFinalizations without overwriting terminal rows', async () => {
+  // (a) Cancel by workerId while terminal write is deferred in pendingFinalizations
+  let runsA = 0;
+  const hA = createHarness({
+    execWorker: async () => {
+      runsA++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'done', stderr: '', rawOutput: 'done'};
+    },
+  });
+  try {
+    hA.store.db.exec(`
+      CREATE TRIGGER fail_fin_r2f4_a BEFORE UPDATE ON worker_runs
+      WHEN NEW.finished_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_r2f4_a');
+      END;
+    `);
+    hA.store.update(hA.chat.id, {status: 'running'});
+    const started = await hA.service.startBatch({
+      conversationId: hA.chat.id,
+      request: {key: 'r2-f4-worker', workers: [{label: 'w1', goal: 'Read', workspace: 'read_only'}]},
+    });
+    await waitFor(() => runsA === 1 && hA.service.activeFingerprint() === `wp:||${started.workers[0].id}`);
+    hA.ownerTasks.report(hA.chat.id, {status: 'waiting_children', summary: 'Waiting on w1'});
+    hA.ownerTasks.disposition.final(hA.chat.id, hA.ownerMsgId, 'turn-1');
+    assert.equal(hA.store.get(hA.chat.id).status, 'waiting_children');
+
+    // Cancel by workerId BEFORE DB fault clears
+    const cancelRes = await hA.service.cancelWorker({
+      conversationId: hA.chat.id,
+      workerId: started.workers[0].id,
+      reason: 'Explicit workerId cancel in pendingFinalizations',
+    });
+    assert.deepEqual(cancelRes.cancelledWorkerIds, [started.workers[0].id]);
+
+    // Clear DB fault and tickRecovery -> commits cancelled, 0 re-executions, 0 false wakes, releases waiting_children!
+    hA.store.db.exec('DROP TRIGGER fail_fin_r2f4_a;');
+    hA.service.tickRecovery();
+
+    assert.equal(hA.service.getWorker(started.workers[0].id)?.status, 'cancelled');
+    assert.equal(hA.service.getBatch(started.batch.id, hA.chat.id)?.status, 'cancelled');
+    assert.equal(hA.service.getBatch(started.batch.id, hA.chat.id)?.wakeState, 'skipped');
+    assert.equal(hA.store.get(hA.chat.id).status, 'waiting_owner');
+    assert.equal(hA.getPumped(), 0);
+    assert.equal(runsA, 1);
+
+    // Late repeat cancel returns 0 IDs cleanly
+    const lateRepeat = await hA.service.cancelWorker({
+      conversationId: hA.chat.id,
+      workerId: started.workers[0].id,
+    });
+    assert.deepEqual(lateRepeat.cancelledWorkerIds, []);
+  } finally {
+    hA.cleanup();
+  }
+
+  // (b) Cancel by batchId while terminal write is deferred in pendingFinalizations
+  let runsB = 0;
+  const hB = createHarness({
+    execWorker: async () => {
+      runsB++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'done', stderr: '', rawOutput: 'done'};
+    },
+  });
+  try {
+    hB.store.db.exec(`
+      CREATE TRIGGER fail_fin_r2f4_b BEFORE UPDATE ON worker_runs
+      WHEN NEW.finished_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_r2f4_b');
+      END;
+    `);
+    hB.store.update(hB.chat.id, {status: 'running'});
+    const started = await hB.service.startBatch({
+      conversationId: hB.chat.id,
+      request: {key: 'r2-f4-batch', workers: [{label: 'w1', goal: 'Read', workspace: 'read_only'}]},
+    });
+    await waitFor(() => runsB === 1 && hB.service.activeFingerprint() === `wp:||${started.workers[0].id}`);
+    hB.ownerTasks.report(hB.chat.id, {status: 'waiting_children', summary: 'Waiting on batch'});
+    hB.ownerTasks.disposition.final(hB.chat.id, hB.ownerMsgId, 'turn-1');
+
+    const cancelRes = await hB.service.cancelWorker({
+      conversationId: hB.chat.id,
+      batchId: started.batch.id,
+      reason: 'Explicit batchId cancel in pendingFinalizations',
+    });
+    assert.deepEqual(cancelRes.cancelledWorkerIds, [started.workers[0].id]);
+
+    hB.store.db.exec('DROP TRIGGER fail_fin_r2f4_b;');
+    hB.service.tickRecovery();
+
+    assert.equal(hB.service.getWorker(started.workers[0].id)?.status, 'cancelled');
+    assert.equal(hB.service.getBatch(started.batch.id, hB.chat.id)?.status, 'cancelled');
+    assert.equal(hB.service.getBatch(started.batch.id, hB.chat.id)?.wakeState, 'skipped');
+    assert.equal(hB.store.get(hB.chat.id).status, 'waiting_owner');
+    assert.equal(hB.getPumped(), 0);
+    assert.equal(runsB, 1);
+  } finally {
+    hB.cleanup();
+  }
+});
+
+test('R2-F5 (P1-09): no split read after UPDATE running, atomic wake_state=pending on wakeOn=each, and recovery after >20 failed ticks', async () => {
+  // (a) launchWorker does not depend on getWorker() after UPDATE queued->running
+  let runsA = 0;
+  const hA = createHarness({
+    execWorker: async () => {
+      runsA++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'ok', stderr: '', rawOutput: 'ok'};
+    },
+  });
+  try {
+    const origGetWorker = hA.service.getWorker.bind(hA.service);
+    let injectedThrow = false;
+    (hA.service as any).getWorker = (wid: string, cid?: string) => {
+      if (!injectedThrow) {
+        injectedThrow = true;
+        throw new Error('Injected transient getWorker failure');
+      }
+      return origGetWorker(wid, cid);
+    };
+    const started = await hA.service.startBatch({
+      conversationId: hA.chat.id,
+      request: {key: 'r2-f5-no-split-read', workers: [{label: 'w1', goal: 'Read', workspace: 'read_only'}]},
+    });
+    await waitFor(() => origGetWorker(started.workers[0].id)?.status === 'completed');
+    assert.equal(runsA, 1);
+    assert.equal(hA.service.getBatch(started.batch.id, hA.chat.id)?.wakeState, 'delivered');
+    assert.equal(hA.getPumped(), 1);
+  } finally {
+    hA.cleanup();
+  }
+
+  // (b) Single-worker wakeOn='each': failure writing wake_state='pending' rolls back terminal commit and recovers cleanly
+  let runsB = 0;
+  const hB = createHarness({
+    execWorker: async () => {
+      runsB++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'ok', stderr: '', rawOutput: 'ok'};
+    },
+  });
+  try {
+    hB.store.db.exec(`
+      CREATE TRIGGER fail_wake_pending_r2f5 BEFORE UPDATE ON worker_batches
+      WHEN NEW.wake_state = 'pending'
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_wake_pending_fail');
+      END;
+    `);
+    hB.store.update(hB.chat.id, {status: 'running'});
+    const started = await hB.service.startBatch({
+      conversationId: hB.chat.id,
+      request: {
+        key: 'r2-f5-each-pending',
+        wakeOn: 'each',
+        workers: [{label: 'each-1', goal: 'Read', workspace: 'read_only'}],
+      },
+    });
+    await waitFor(() => runsB === 1 && hB.service.activeFingerprint() === `wp:||${started.workers[0].id}`);
+    hB.ownerTasks.report(hB.chat.id, {status: 'waiting_children', summary: 'Waiting on each-1'});
+    hB.ownerTasks.disposition.final(hB.chat.id, hB.ownerMsgId, 'turn-1');
+    // Must NOT be stranded as completed/none!
+    assert.equal(hB.service.getWorker(started.workers[0].id)?.status, 'running');
+    assert.equal(hB.service.hasActiveWorkers(), true);
+
+    hB.store.db.exec('DROP TRIGGER fail_wake_pending_r2f5;');
+    hB.service.tickRecovery();
+    assert.equal(hB.service.getWorker(started.workers[0].id)?.status, 'completed');
+    assert.equal(hB.service.getBatch(started.batch.id, hB.chat.id)?.wakeState, 'delivered');
+    assert.equal(hB.getPumped(), 1);
+    assert.equal(runsB, 1);
+  } finally {
+    hB.cleanup();
+  }
+
+  // (c) >20 consecutive failed tickRecovery() ticks NEVER drop pendingFinalizations and recover cleanly once DB heals
+  let runsC = 0;
+  const hC = createHarness({
+    execWorker: async () => {
+      runsC++;
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'ok', stderr: '', rawOutput: 'ok'};
+    },
+  });
+  try {
+    hC.store.db.exec(`
+      CREATE TRIGGER fail_fin_25_r2f5 BEFORE UPDATE ON worker_runs
+      WHEN NEW.finished_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_long_outage');
+      END;
+    `);
+    hC.store.update(hC.chat.id, {status: 'running'});
+    const started = await hC.service.startBatch({
+      conversationId: hC.chat.id,
+      request: {key: 'r2-f5-25-ticks', workers: [{label: 'w25', goal: 'Read', workspace: 'read_only'}]},
+    });
+    await waitFor(() => runsC === 1 && hC.service.activeFingerprint() === `wp:||${started.workers[0].id}`);
+    hC.ownerTasks.report(hC.chat.id, {status: 'waiting_children', summary: 'Waiting through outage'});
+    hC.ownerTasks.disposition.final(hC.chat.id, hC.ownerMsgId, 'turn-1');
+
+    for (let i = 0; i < 25; i++) {
+      hC.service.tickRecovery();
+    }
+    // Still tracked after 25 failed attempts, with exactly 1 diagnostic event (no spam)
+    assert.equal(hC.service.hasActiveWorkers(), true);
+    assert.equal(hC.service.hasActiveForConversation(hC.chat.id, hC.chat.activeTaskId!), true);
+    const delayEvents = hC.events.filter((e) => e.title.includes('Delayed persisting worker terminal result'));
+    assert.equal(delayEvents.length, 1);
+
+    hC.store.db.exec('DROP TRIGGER fail_fin_25_r2f5;');
+    hC.service.tickRecovery();
+    assert.equal(hC.service.hasActiveWorkers(), false);
+    assert.equal(hC.service.getWorker(started.workers[0].id)?.status, 'completed');
+    assert.equal(hC.service.getBatch(started.batch.id, hC.chat.id)?.wakeState, 'delivered');
+    assert.equal(hC.getPumped(), 1);
+    assert.equal(runsC, 1);
+  } finally {
+    hC.cleanup();
+  }
+});
+
+test('R2-F6 (P2): late Stop/cancel during worktree removal or pendingFinalizations deletes owned branch, foreign SHA skips with diagnostic', async () => {
+  // (a) Late Stop during removeWorkerWorktree(deleteBranch=false) after commit still deletes owned branch
+  const rmCallsA: Array<{deleteBranch: boolean; branchName: string | null}> = [];
+  let triggeredStopDuringRm = false;
+  const hA = createHarness({
+    execWorker: async (params) => {
+      fs.writeFileSync(path.join(params.cwd, 'src', 'a.txt'), 'late-stop-edit\n', 'utf8');
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'edited', stderr: '', rawOutput: 'edited'};
+    },
+    removeWorktree: async (params) => {
+      rmCallsA.push({deleteBranch: params.deleteBranch, branchName: params.branchName});
+      if (!params.deleteBranch && !triggeredStopDuringRm) {
+        triggeredStopDuringRm = true;
+        // Simulate owner Stop arriving mid-cleanup while worktree is being removed with deleteBranch=false
+        void hA.service.cancelForConversation(hA.chat.id, 'Late Stop during worktree removal');
+      }
+      return removeWorkerWorktree(params);
+    },
+  });
+  try {
+    const started = await hA.service.startBatch({
+      conversationId: hA.chat.id,
+      request: {
+        key: 'r2-f6-stop-during-rm',
+        workers: [{label: 'wt-late-stop', goal: 'Edit a.txt', workspace: 'worktree', allowedPaths: ['src/a.txt']}],
+      },
+    });
+    const branchName = started.workers[0].branchName!;
+    await waitFor(() => hA.service.getWorker(started.workers[0].id)?.status === 'cancelled');
+    assert.equal(rmCallsA.some((c) => c.deleteBranch === false), true);
+    assert.equal(rmCallsA.some((c) => c.deleteBranch === true && c.branchName === branchName), true);
+    const remainingBranch = execFileSync('git', ['branch', '--list', branchName], {cwd: hA.repo, encoding: 'utf8'}).trim();
+    assert.equal(remainingBranch, '');
+    assert.equal(hA.service.getWorker(started.workers[0].id)?.branchName, null);
+    assert.equal(hA.service.getWorker(started.workers[0].id)?.commitSha, null);
+  } finally {
+    hA.cleanup();
+  }
+
+  // (b) Late cancel while in pendingFinalizations preserves ownedBranchToCleanup and deletes owned branch on commit
+  const hB = createHarness({
+    execWorker: async (params) => {
+      fs.writeFileSync(path.join(params.cwd, 'src', 'b.txt'), 'pending-fin-edit\n', 'utf8');
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'edited', stderr: '', rawOutput: 'edited'};
+    },
+  });
+  try {
+    hB.store.db.exec(`
+      CREATE TRIGGER fail_fin_r2f6_b BEFORE UPDATE ON worker_runs
+      WHEN NEW.finished_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_r2f6_b');
+      END;
+    `);
+    const started = await hB.service.startBatch({
+      conversationId: hB.chat.id,
+      request: {
+        key: 'r2-f6-pending-cancel',
+        workers: [{label: 'wt-pending', goal: 'Edit b.txt', workspace: 'worktree', allowedPaths: ['src/b.txt']}],
+      },
+    });
+    const branchName = started.workers[0].branchName!;
+    await waitFor(() => hB.service.activeFingerprint() === `wp:||${started.workers[0].id}`);
+    // Branch exists on disk before cancel commits
+    assert.notEqual(execFileSync('git', ['branch', '--list', branchName], {cwd: hB.repo, encoding: 'utf8'}).trim(), '');
+
+    await hB.service.cancelWorker({
+      conversationId: hB.chat.id,
+      workerId: started.workers[0].id,
+      reason: 'Cancel while deferred',
+    });
+    hB.store.db.exec('DROP TRIGGER fail_fin_r2f6_b;');
+    hB.service.tickRecovery();
+
+    await waitFor(() => {
+      const b = execFileSync('git', ['branch', '--list', branchName], {cwd: hB.repo, encoding: 'utf8'}).trim();
+      return b === '';
+    });
+    assert.equal(hB.service.getWorker(started.workers[0].id)?.status, 'cancelled');
+    assert.equal(hB.service.getWorker(started.workers[0].id)?.branchName, null);
+  } finally {
+    hB.cleanup();
+  }
+
+  // (c) Foreign SHA mismatch skips branch deletion and records diagnostic event
+  const hC = createHarness({
+    execWorker: async (params) => {
+      fs.writeFileSync(path.join(params.cwd, 'src', 'c.txt'), 'mismatch-edit\n', 'utf8');
+      return {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: 'edited', stderr: '', rawOutput: 'edited'};
+    },
+  });
+  try {
+    hC.store.db.exec(`
+      CREATE TRIGGER fail_fin_r2f6_c BEFORE UPDATE ON worker_runs
+      WHEN NEW.finished_at IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_r2f6_c');
+      END;
+    `);
+    const started = await hC.service.startBatch({
+      conversationId: hC.chat.id,
+      request: {
+        key: 'r2-f6-foreign-sha',
+        workers: [{label: 'wt-mismatch', goal: 'Edit c.txt', workspace: 'worktree', allowedPaths: ['src/c.txt']}],
+      },
+    });
+    const branchName = started.workers[0].branchName!;
+    await waitFor(() => hC.service.activeFingerprint() === `wp:||${started.workers[0].id}`);
+
+    // Create a foreign commit directly on refs/heads/<branchName> outside ownedBranchShas
+    const treeSha = execFileSync('git', ['rev-parse', `${branchName}^{tree}`], {cwd: hC.repo, encoding: 'utf8'}).trim();
+    const parentSha = execFileSync('git', ['rev-parse', branchName], {cwd: hC.repo, encoding: 'utf8'}).trim();
+    const foreignSha = execFileSync(
+      'git',
+      ['commit-tree', treeSha, '-p', parentSha, '-m', 'foreign commit'],
+      {cwd: hC.repo, encoding: 'utf8'},
+    ).trim();
+    execFileSync('git', ['update-ref', `refs/heads/${branchName}`, foreignSha], {cwd: hC.repo});
+
+    await hC.service.cancelWorker({
+      conversationId: hC.chat.id,
+      workerId: started.workers[0].id,
+      reason: 'Cancel with foreign tip',
+    });
+    hC.store.db.exec('DROP TRIGGER fail_fin_r2f6_c;');
+    hC.service.tickRecovery();
+
+    await waitFor(() => hC.events.some((e) => e.title.includes('Skipped worker branch deletion due to SHA mismatch')));
+    const tipAfter = execFileSync('git', ['rev-parse', `refs/heads/${branchName}`], {cwd: hC.repo, encoding: 'utf8'}).trim();
+    assert.equal(tipAfter, foreignSha);
+  } finally {
+    hC.cleanup();
   }
 });

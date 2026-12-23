@@ -129,13 +129,21 @@ export async function pruneGitWorktrees(repoRoot: string): Promise<void> {
   } catch {}
 }
 
+export interface RemoveWorkerWorktreeResult {
+  branchDeleted: boolean;
+  branchMismatch?: {
+    branchName: string;
+    currentSha: string;
+  };
+}
+
 export async function removeWorkerWorktree(params: {
   repoRoot: string;
   worktreePath: string | null;
   branchName: string | null;
   deleteBranch: boolean;
   expectedBranchShas?: readonly string[];
-}): Promise<void> {
+}): Promise<RemoveWorkerWorktreeResult> {
   const {repoRoot, worktreePath, branchName, deleteBranch, expectedBranchShas} = params;
   if (worktreePath) {
     try {
@@ -153,17 +161,24 @@ export async function removeWorkerWorktree(params: {
   }
   if (deleteBranch && branchName && /^worker\/[A-Za-z0-9._-]+$/.test(branchName)) {
     try {
-      // Verify branch still matches expected SHA(s) created by this run before deleting (P1-07)
-      if (expectedBranchShas && expectedBranchShas.length > 0) {
+      // Fail closed if expectedBranchShas is explicitly provided as empty (no verified SHA ownership)
+      if (expectedBranchShas !== undefined) {
+        if (expectedBranchShas.length === 0) {
+          return {branchDeleted: false};
+        }
         const refRes = await runGit(repoRoot, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
         const currentSha = refRes.stdout.trim().toLowerCase();
         if (!expectedBranchShas.some((s) => s.toLowerCase() === currentSha)) {
-          return;
+          return {branchDeleted: false, branchMismatch: {branchName, currentSha}};
         }
       }
       await runGit(repoRoot, ['branch', '-D', branchName]);
-    } catch {}
+      return {branchDeleted: true};
+    } catch {
+      return {branchDeleted: false};
+    }
   }
+  return {branchDeleted: false};
 }
 
 function normalizeRelPath(p: string): string {

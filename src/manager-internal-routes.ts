@@ -1059,10 +1059,12 @@ export async function handleManagerInternalRoute(
         activeTask.id !== freshConv.activeTaskId ||
         activeInput.taskId !== activeTask.id ||
         activeTask.messageId !== activeInput.id ||
+        !liveAgent ||
+        (liveAgent as any).closed ||
         (inputBeforeBody &&
           (inputBeforeBody.id !== activeInput.id ||
             (inputBeforeBody.nativeTurnId && inputBeforeBody.nativeTurnId !== activeInput.nativeTurnId))) ||
-        (agentBeforeBody && liveAgent && liveAgent !== agentBeforeBody)
+        (agentBeforeBody && liveAgent !== agentBeforeBody)
       ) {
         throw Object.assign(
           new Error('Worker launch requires an unchanged active owner task turn that can report on the parent task'),
@@ -1105,6 +1107,7 @@ export async function handleManagerInternalRoute(
           taskId: activeTask.id,
           agentRef: liveAgent,
           getCurrentAgent: () => lanes.getAgent(id),
+          isLaneChanging: () => lanes.isChanging(id),
         },
       });
       const view = ctx.workerPool.formatBatchView(batch, workers);
