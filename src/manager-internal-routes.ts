@@ -1040,6 +1040,36 @@ export async function handleManagerInternalRoute(
       if (!ctx.workerPool) {
         throw Object.assign(new Error('Worker pool service is unavailable'), {status: 503});
       }
+      // P1-03: Verify live running caller turn, active input, nativeTurnId, agent, and task binding
+      // AFTER await body(req) so a superseded/changed task turn can never launch a stale wave.
+      const freshConv = store.get(id);
+      if (freshConv.status !== 'running' || lanes.isChanging(id)) {
+        throw Object.assign(new Error('Task is not running or lane is being reconfigured'), {status: 409});
+      }
+      const activeInput = store.activeInput(id);
+      const activeTask = ownerTasks.current(id);
+      const liveAgent = lanes.getAgent(id);
+      if (
+        !activeInput ||
+        activeInput.workId ||
+        activeInput.conversationId !== id ||
+        !['sending', 'accepted'].includes(activeInput.status) ||
+        !activeInput.nativeTurnId ||
+        !activeTask ||
+        activeTask.id !== freshConv.activeTaskId ||
+        activeInput.taskId !== activeTask.id ||
+        activeTask.messageId !== activeInput.id ||
+        (inputBeforeBody &&
+          (inputBeforeBody.id !== activeInput.id ||
+            (inputBeforeBody.nativeTurnId && inputBeforeBody.nativeTurnId !== activeInput.nativeTurnId))) ||
+        (agentBeforeBody && liveAgent && liveAgent !== agentBeforeBody)
+      ) {
+        throw Object.assign(
+          new Error('Worker launch requires an unchanged active owner task turn that can report on the parent task'),
+          {status: 409, code: 'STALE_CALLER_TURN'},
+        );
+      }
+
       const reqPayload =
         parts[3] === 'start_worker'
           ? {
@@ -1069,14 +1099,24 @@ export async function handleManagerInternalRoute(
       const {batch, workers, duplicate} = await ctx.workerPool.startBatch({
         conversationId: id,
         request: reqPayload,
+        callerTurn: {
+          inputId: activeInput.id,
+          nativeTurnId: activeInput.nativeTurnId,
+          taskId: activeTask.id,
+          agentRef: liveAgent,
+          getCurrentAgent: () => lanes.getAgent(id),
+        },
       });
       const view = ctx.workerPool.formatBatchView(batch, workers);
+      const batchFinished = !['running', 'stopping'].includes(batch.status);
       json(res, duplicate ? 200 : 202, {
         ...view,
         ...(parts[3] === 'start_worker' && workers[0] ? {workerId: workers[0].id} : {}),
         duplicate,
         note:
-          'Workers started asynchronously. End the current turn with agent_workspace.report_task(status="waiting_children", summary="..."); the manager will automatically wake this lane with structured results.',
+          duplicate && batchFinished
+            ? 'Duplicate key matched an already finished worker batch. Inspect the returned results directly without calling waiting_children.'
+            : 'Workers started asynchronously. End the current turn with agent_workspace.report_task(status="waiting_children", summary="..."); the manager will automatically wake this lane with structured results.',
       });
       return true;
     }

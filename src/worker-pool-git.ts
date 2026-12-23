@@ -134,8 +134,9 @@ export async function removeWorkerWorktree(params: {
   worktreePath: string | null;
   branchName: string | null;
   deleteBranch: boolean;
+  expectedBranchShas?: readonly string[];
 }): Promise<void> {
-  const {repoRoot, worktreePath, branchName, deleteBranch} = params;
+  const {repoRoot, worktreePath, branchName, deleteBranch, expectedBranchShas} = params;
   if (worktreePath) {
     try {
       await runGit(repoRoot, ['worktree', 'remove', '--force', worktreePath]);
@@ -152,6 +153,14 @@ export async function removeWorkerWorktree(params: {
   }
   if (deleteBranch && branchName && /^worker\/[A-Za-z0-9._-]+$/.test(branchName)) {
     try {
+      // Verify branch still matches expected SHA(s) created by this run before deleting (P1-07)
+      if (expectedBranchShas && expectedBranchShas.length > 0) {
+        const refRes = await runGit(repoRoot, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
+        const currentSha = refRes.stdout.trim().toLowerCase();
+        if (!expectedBranchShas.some((s) => s.toLowerCase() === currentSha)) {
+          return;
+        }
+      }
       await runGit(repoRoot, ['branch', '-D', branchName]);
     } catch {}
   }

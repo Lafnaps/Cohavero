@@ -15,7 +15,10 @@ import {
   withActiveDispatches,
   withPendingScheduled,
 } from './task-disposition.ts';
-import {SYSTEM_SENDER_HANDOVER} from './system-facts.ts';
+import {
+  isApplicationOrEffectUnknownHold,
+  SYSTEM_SENDER_HANDOVER,
+} from './system-facts.ts';
 
 export interface SelfContinueReceipt {
   version: 1;
@@ -275,6 +278,13 @@ export function validateManualSelfContinue(
   if (receipt.kind === 'worker_resume') {
     if (!receipt.taskId || !receipt.batchId) return false;
     if (receipt.taskId !== (chat.activeTaskId || '')) return false;
+    // P1-02: Never override explicit waiting_owner, reconciling, or UNKNOWN holds.
+    if (
+      ['waiting_owner', 'reconciling', 'paused_by_owner'].includes(chat.status) ||
+      isApplicationOrEffectUnknownHold(chat, store.db)
+    ) {
+      return false;
+    }
     if (!workerResumeStillAdmissible(store, m.conversationId, receipt.batchId, mail)) return false;
     try {
       const w = mail.get(receipt.taskId);
@@ -282,7 +292,7 @@ export function validateManualSelfContinue(
         !w ||
         w.origin !== 'chat' ||
         w.conversationId !== m.conversationId ||
-        ['completed', 'cancelled'].includes(w.status)
+        ['completed', 'cancelled', 'waiting_owner', 'uncertain'].includes(w.status)
       ) {
         return false;
       }

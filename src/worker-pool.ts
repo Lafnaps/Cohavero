@@ -17,8 +17,13 @@ import {registerDrainChild, type DrainChild, type DrainMember} from './service-l
 import {isLaneEffectivelyStopped, isProjectStoppedInDb} from './owner-stop-store.ts';
 import {resolveAuditWorkdir} from './sidecar-audit-context.ts';
 import {computeFallbackStopRevision} from './sidecar-audit-stop-guard.ts';
-import {latestOwnerInstructionId, type SelfContinueReceipt} from './manual-self-continue.ts';
-import {SYSTEM_SENDER_WORKERS} from './system-facts.ts';
+import {
+  latestOwnerInstructionId,
+  validateManualSelfContinue,
+  type SelfContinueReceipt,
+} from './manual-self-continue.ts';
+import {isApplicationOrEffectUnknownHold, SYSTEM_SENDER_WORKERS} from './system-facts.ts';
+import {assertNoReparseInChain, isWithinStorageRoot} from './storage-routing.ts';
 import {
   buildWorkerBatchCardSummary,
   DEFAULT_WORKER_TIMEOUT_SECONDS,
@@ -39,7 +44,6 @@ import {
   type WorkerRunRecord,
   type WorkerRunStatus,
   type WorkerVerifyResult,
-  type WorkerWakeMode,
   type WorkerWakeState,
   type WorkerWorkspaceMode,
 } from './worker-pool-schema.ts';
@@ -69,6 +73,14 @@ import {
   type WorkerEngineExecutor,
 } from './worker-pool-exec.ts';
 
+export interface WorkerCallerTurnContext {
+  inputId: string;
+  nativeTurnId: string;
+  taskId: string;
+  agentRef?: unknown;
+  getCurrentAgent?: () => unknown;
+}
+
 export interface WorkerPoolDeps {
   cfg: Config;
   store: Store;
@@ -78,6 +90,7 @@ export interface WorkerPoolDeps {
   allProfiles: () => Profile[];
   isLaneStopped: (c: Conversation) => boolean;
   isProjectStopped: (c: Pick<Conversation, 'id' | 'project'>) => boolean;
+  hasPendingRequests?: (conversationId: string) => boolean;
   stopRevision?: (c: Conversation) => string | null;
   notify: (id: string, list?: boolean, catalog?: boolean) => void;
   event: (id: string, type: string, title: string, value?: any) => void;
@@ -95,6 +108,8 @@ interface ActiveWorkerRuntime {
   repoRoot: string | null;
   worktreePath: string | null;
   branchName: string | null;
+  branchCreatedByRun: boolean;
+  ownedBranchShas: string[];
   baseSha: string | null;
   scratchRoot: string;
   controller: AbortController;
@@ -108,10 +123,37 @@ interface QueuedWorkerItem {
   workerId: string;
   batchId: string;
   conversationId: string;
+  taskId: string;
+  stopRevision: string | null;
   repoRoot: string | null;
   baseSha: string | null;
   normalized: NormalizedWorkerItemRequest;
 }
+
+interface PendingWorkerFinalization {
+  workerId: string;
+  batchId: string;
+  conversationId: string;
+  taskId: string | null;
+  repoRoot: string | null;
+  branchName: string | null;
+  branchCreatedByRun: boolean;
+  ownedBranchShas: string[];
+  status: WorkerRunStatus;
+  effectiveBranch: string | null;
+  commitSha: string | null;
+  changedFiles: string[];
+  scopeViolations: string[];
+  diffStat: string;
+  verifyResult: WorkerVerifyResult | null;
+  summary: string;
+  errorMessage: string | null;
+  transcriptAttachmentId: string | null;
+  finishedAt: string;
+  attempts: number;
+}
+
+const MAX_FINALIZATION_RECOVERY_ATTEMPTS = 20;
 
 function deterministicUuid(seed: string): string {
   const hex = createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 32).split('');
@@ -338,6 +380,7 @@ export class WorkerPoolService {
   private readonly active = new Map<string, ActiveWorkerRuntime>();
   private readonly activeByProfile = new Map<string, number>();
   private readonly queue: QueuedWorkerItem[] = [];
+  private readonly pendingFinalizations = new Map<string, PendingWorkerFinalization>();
   private readonly jitterGate = new ProfileSpawnJitterGate();
   private readonly execWorker: WorkerEngineExecutor;
   private readonly verifyRunner: typeof runWorkerVerifyCommand;
@@ -362,10 +405,57 @@ export class WorkerPoolService {
     return computeFallbackStopRevision(this.deps.store, c);
   }
 
-  hasActiveWorkers(): boolean {
-    return this.active.size > 0 || this.queue.length > 0;
+  private isConversationStopped(chat: Conversation): boolean {
+    const projectStopped =
+      this.deps.isProjectStopped(chat) ||
+      isProjectStoppedInDb(this.deps.store.db, chat.project || `personal:${chat.id}`);
+    const laneStopped =
+      this.deps.isLaneStopped(chat) ||
+      isLaneEffectivelyStopped(this.deps.store.db, chat) ||
+      Boolean(chat.ownerStop?.stopped) ||
+      chat.status === 'paused_by_owner';
+    return laneStopped || projectStopped;
   }
 
+  private verifyCallerTurnMatches(conversationId: string, callerTurn: WorkerCallerTurnContext): void {
+    const activeInput = this.deps.store.activeInput(conversationId);
+    if (
+      !activeInput ||
+      activeInput.workId ||
+      activeInput.id !== callerTurn.inputId ||
+      !['sending', 'accepted'].includes(activeInput.status) ||
+      activeInput.nativeTurnId !== callerTurn.nativeTurnId ||
+      activeInput.taskId !== callerTurn.taskId
+    ) {
+      throw Object.assign(
+        new Error('Caller task turn changed before worker batch was committed'),
+        {status: 409, code: 'STALE_CALLER_TURN'},
+      );
+    }
+    if (callerTurn.agentRef && callerTurn.getCurrentAgent) {
+      const curAgent = callerTurn.getCurrentAgent();
+      if (curAgent && curAgent !== callerTurn.agentRef) {
+        throw Object.assign(
+          new Error('Caller agent instance changed before worker batch was committed'),
+          {status: 409, code: 'STALE_CALLER_TURN'},
+        );
+      }
+    }
+  }
+
+  /**
+   * True whenever live worker processes, queued launches, or uncommitted terminal states exist
+   * (used by `/internal/shutdown` busy check; distinct from `hasActiveForConversation`).
+   */
+  hasActiveWorkers(): boolean {
+    return this.active.size > 0 || this.queue.length > 0 || this.pendingFinalizations.size > 0;
+  }
+
+  /**
+   * True whenever a task still has active workers, pending finalizations, durable undelivered
+   * `wake_state='pending'` obligations, or an unconsumed admissible `worker_resume` message in the
+   * queue (P1-01: prevents fast waves from racing with `report_task(waiting_children)`).
+   */
   hasActiveForConversation(conversationId: string, taskId?: string): boolean {
     for (const run of this.active.values()) {
       if (run.conversationId !== conversationId) continue;
@@ -375,10 +465,39 @@ export class WorkerPoolService {
     }
     for (const q of this.queue) {
       if (q.conversationId !== conversationId) continue;
-      if (!taskId) return true;
-      const b = this.getBatch(q.batchId, conversationId);
-      if (b?.taskId === taskId) return true;
+      if (!taskId || q.taskId === taskId) return true;
     }
+    for (const pf of this.pendingFinalizations.values()) {
+      if (pf.conversationId !== conversationId) continue;
+      if (!taskId || pf.taskId === taskId) return true;
+    }
+    // Count durable undelivered wake obligations (wake_state = 'pending')
+    try {
+      const pendingWakeRow = taskId
+        ? this.deps.store.db
+            .prepare(
+              "SELECT 1 FROM worker_batches WHERE conversation_id = ? AND task_id = ? AND wake_state = 'pending' LIMIT 1",
+            )
+            .get(conversationId, taskId)
+        : this.deps.store.db
+            .prepare(
+              "SELECT 1 FROM worker_batches WHERE conversation_id = ? AND task_id IS NOT NULL AND wake_state = 'pending' LIMIT 1",
+            )
+            .get(conversationId);
+      if (pendingWakeRow) return true;
+    } catch {}
+    // Count already-queued, unconsumed, admissible worker_resume wakes for this task (P1-01)
+    try {
+      const queued = this.deps.store.queuedMessages(conversationId);
+      for (const m of queued) {
+        if (m.selfContinue?.kind !== 'worker_resume') continue;
+        if (!m.selfContinue.taskId) continue;
+        if (taskId && m.selfContinue.taskId !== taskId) continue;
+        if (validateManualSelfContinue(this.deps.store, this.deps.workspaceMail, m, this.deps.isProjectStopped)) {
+          return true;
+        }
+      }
+    } catch {}
     return false;
   }
 
@@ -416,12 +535,13 @@ export class WorkerPoolService {
   }
 
   activeFingerprint(): string {
-    if (this.active.size === 0 && this.queue.length === 0) return 'wp0';
+    if (this.active.size === 0 && this.queue.length === 0 && this.pendingFinalizations.size === 0) return 'wp0';
     const runningParts = Array.from(this.active.values())
       .map((r) => `${r.batchId}:${r.workerId}:${r.cancelReason ? 's' : 'r'}`)
       .sort();
     const queuedParts = this.queue.map((q) => `${q.batchId}:${q.workerId}:q`).sort();
-    return `wp:${runningParts.join(',')}|${queuedParts.join(',')}`;
+    const finParts = Array.from(this.pendingFinalizations.keys()).sort();
+    return `wp:${runningParts.join(',')}|${queuedParts.join(',')}|${finParts.join(',')}`;
   }
 
   drainMembers(): DrainMember[] {
@@ -467,7 +587,10 @@ export class WorkerPoolService {
     return rows.map(rowToWorker);
   }
 
-  listBatchesForConversation(conversationId: string, limit = 20): Array<{batch: WorkerBatchRecord; workers: WorkerRunRecord[]}> {
+  listBatchesForConversation(
+    conversationId: string,
+    limit = 20,
+  ): Array<{batch: WorkerBatchRecord; workers: WorkerRunRecord[]}> {
     const rows = this.deps.store.db
       .prepare('SELECT * FROM worker_batches WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?')
       .all(conversationId, Math.max(1, Math.min(100, limit)));
@@ -477,9 +600,33 @@ export class WorkerPoolService {
     });
   }
 
+  private assertDuplicateBatchMatches(
+    existing: WorkerBatchRecord,
+    expectedTaskId: string,
+    expectedHash: string,
+    intentKey: string,
+  ): void {
+    // P1-05: A key from an earlier task must NEVER return a duplicate for a newer task in the same chat.
+    if (existing.taskId !== expectedTaskId) {
+      throw Object.assign(
+        new Error(
+          `Worker batch key "${intentKey}" already belongs to a different task (${existing.taskId || 'none'}). Use a new key for this task.`,
+        ),
+        {status: 409, code: 'WORKER_BATCH_KEY_TASK_MISMATCH'},
+      );
+    }
+    if (existing.requestHash !== expectedHash) {
+      throw Object.assign(
+        new Error(`Worker batch key "${intentKey}" already exists with a different payload.`),
+        {status: 409, code: 'WORKER_BATCH_CONFLICT'},
+      );
+    }
+  }
+
   async startBatch(params: {
     conversationId: string;
     request: StartWorkersBatchRequest;
+    callerTurn?: WorkerCallerTurnContext;
   }): Promise<{batch: WorkerBatchRecord; workers: WorkerRunRecord[]; duplicate: boolean}> {
     if (this.shuttingDown) {
       throw Object.assign(new Error('Manager is shutting down; cannot start workers.'), {
@@ -505,16 +652,7 @@ export class WorkerPoolService {
     );
 
     const chat = this.deps.store.get(params.conversationId);
-    const projectStopped =
-      this.deps.isProjectStopped(chat) ||
-      isProjectStoppedInDb(this.deps.store.db, chat.project || `personal:${chat.id}`);
-    const laneStopped =
-      this.deps.isLaneStopped(chat) ||
-      isLaneEffectivelyStopped(this.deps.store.db, chat) ||
-      Boolean(chat.ownerStop?.stopped) ||
-      chat.status === 'paused_by_owner';
-
-    if (laneStopped || projectStopped) {
+    if (this.isConversationStopped(chat)) {
       throw Object.assign(new Error('Cannot start workers while the chat or project is stopped by owner.'), {
         status: 409,
         code: 'STOPPED',
@@ -523,27 +661,31 @@ export class WorkerPoolService {
 
     const activeTask = this.deps.ownerTasks.current(chat.id);
     if (!activeTask || ['completed', 'cancelled'].includes(activeTask.status) || activeTask.id !== chat.activeTaskId) {
-      throw Object.assign(
-        new Error('start_workers requires an active owner task in this chat.'),
-        {status: 409, code: 'NO_ACTIVE_TASK'},
-      );
+      throw Object.assign(new Error('start_workers requires an active owner task in this chat.'), {
+        status: 409,
+        code: 'NO_ACTIVE_TASK',
+      });
+    }
+    if (params.callerTurn) {
+      if (params.callerTurn.taskId !== activeTask.id) {
+        throw Object.assign(new Error('Caller task changed before worker batch started'), {
+          status: 409,
+          code: 'STALE_CALLER_TURN',
+        });
+      }
+      this.verifyCallerTurnMatches(chat.id, params.callerTurn);
     }
 
-    // Check explicit idempotency key BEFORE validating workdirs or allocating resources
-    if (normalized.intentKey) {
-      const existingRow = this.deps.store.db
-        .prepare('SELECT * FROM worker_batches WHERE conversation_id = ? AND intent_key = ?')
-        .get(chat.id, normalized.intentKey);
-      if (existingRow) {
-        const existing = rowToBatch(existingRow);
-        if (existing.requestHash !== normalized.requestHash) {
-          throw Object.assign(
-            new Error(`Worker batch key "${normalized.intentKey}" already exists with a different payload.`),
-            {status: 409, code: 'WORKER_BATCH_CONFLICT'},
-          );
-        }
-        return {batch: existing, workers: this.listWorkersForBatch(existing.id), duplicate: true};
-      }
+    const initialTaskId = activeTask.id;
+
+    // P1-05: Check explicit idempotency key with taskId + payload verification BEFORE workdir/git prep
+    const existingRow = this.deps.store.db
+      .prepare('SELECT * FROM worker_batches WHERE conversation_id = ? AND intent_key = ?')
+      .get(chat.id, normalized.intentKey);
+    if (existingRow) {
+      const existing = rowToBatch(existingRow);
+      this.assertDuplicateBatchMatches(existing, initialTaskId, normalized.requestHash, normalized.intentKey);
+      return {batch: existing, workers: this.listWorkersForBatch(existing.id), duplicate: true};
     }
 
     const stopRevisionBeforeAsync = this.getStopRevision(chat);
@@ -593,106 +735,144 @@ export class WorkerPoolService {
       preparedWorkers.push({normalized: item, effectiveWorkdir, repoRoot, baseSha});
     }
 
-    // Re-check Stop and stopRevision after async git resolution (prevents Stop->Resume ABA race)
-    const freshChat = this.deps.store.get(chat.id);
-    const stopRevision = this.getStopRevision(freshChat);
-    if (
-      this.shuttingDown ||
-      this.deps.isLaneStopped(freshChat) ||
-      this.deps.isProjectStopped(freshChat) ||
-      freshChat.status === 'paused_by_owner' ||
-      (stopRevisionBeforeAsync !== null && stopRevision !== stopRevisionBeforeAsync)
-    ) {
-      throw Object.assign(new Error('Chat or project was stopped before worker batch could start.'), {
-        status: 409,
-        code: 'STOPPED',
-      });
-    }
-
     const batchId = randomUUID();
-    const intentKey = normalized.intentKey || `auto-${batchId}`;
-    const ownerInputId = latestOwnerInstructionId(this.deps.store, freshChat.id, activeTask.id);
+    const intentKey = normalized.intentKey;
     const createdAt = new Date().toISOString();
-    const projectId = freshChat.project || `personal:${freshChat.id}`;
     const cardMessageId = randomUUID();
 
-    const workerRecords: WorkerRunRecord[] = preparedWorkers.map((pw) => {
-      const workerId = randomUUID();
-      const shortId = workerId.slice(0, 8);
-      return {
-        id: workerId,
-        batchId,
+    // P1-03 & P1-05: Atomically re-verify Stop, stopRevision, activeTask, and callerTurn inside the
+    // SQLite transaction immediately before inserting the batch and worker rows.
+    let committedBatch: WorkerBatchRecord | null = null;
+    let committedWorkers: WorkerRunRecord[] = [];
+    let duplicateBatch: WorkerBatchRecord | null = null;
+
+    const verifyFreshAndBuild = (): {
+      freshChat: Conversation;
+      stopRevision: string | null;
+      batchRecord: WorkerBatchRecord;
+      workerRecords: WorkerRunRecord[];
+      card: WorkerBatchCardSummary;
+    } => {
+      const freshChat = this.deps.store.get(chat.id);
+      const stopRevision = this.getStopRevision(freshChat);
+      if (
+        this.shuttingDown ||
+        this.isConversationStopped(freshChat) ||
+        (stopRevisionBeforeAsync !== null && stopRevision !== stopRevisionBeforeAsync)
+      ) {
+        throw Object.assign(new Error('Chat or project was stopped before worker batch could start.'), {
+          status: 409,
+          code: 'STOPPED',
+        });
+      }
+      const freshTask = this.deps.ownerTasks.current(freshChat.id);
+      if (
+        !freshTask ||
+        freshTask.id !== initialTaskId ||
+        freshChat.activeTaskId !== initialTaskId ||
+        ['completed', 'cancelled'].includes(freshTask.status)
+      ) {
+        throw Object.assign(
+          new Error('Active task changed before worker batch could be committed.'),
+          {status: 409, code: 'STALE_CALLER_TURN'},
+        );
+      }
+      if (params.callerTurn) {
+        this.verifyCallerTurnMatches(freshChat.id, params.callerTurn);
+      }
+
+      const ownerInputId = latestOwnerInstructionId(this.deps.store, freshChat.id, initialTaskId);
+      const projectId = freshChat.project || `personal:${freshChat.id}`;
+      const workerRecords: WorkerRunRecord[] = preparedWorkers.map((pw) => {
+        const workerId = randomUUID();
+        // P1-07: Longer 16-hex-char identifier reduces branch collision risk to negligible levels.
+        const branchSlug = workerId.replace(/-/g, '').slice(0, 16);
+        return {
+          id: workerId,
+          batchId,
+          conversationId: freshChat.id,
+          projectId,
+          taskId: initialTaskId,
+          label: pw.normalized.label,
+          workspaceMode: pw.normalized.workspace,
+          baseWorkdir: pw.effectiveWorkdir,
+          worktreePath: null,
+          branchName: pw.normalized.workspace === 'worktree' ? `worker/${branchSlug}` : null,
+          baseRef: pw.baseSha || pw.normalized.baseRef,
+          commitSha: null,
+          engine: null,
+          profile: null,
+          model: null,
+          effort: pw.normalized.effort,
+          status: 'queued',
+          allowedPaths: pw.normalized.allowedPaths,
+          changedFiles: [],
+          scopeViolations: [],
+          diffStat: '',
+          verifyCommand: pw.normalized.verifyCommand,
+          verifyResult: null,
+          summary: '',
+          errorMessage: null,
+          transcriptAttachmentId: null,
+          request: {
+            label: pw.normalized.label,
+            goal: pw.normalized.goal,
+            ...(pw.normalized.prompt ? {prompt: pw.normalized.prompt} : {}),
+            engine: pw.normalized.engine,
+            profile: pw.normalized.profile,
+            ...(pw.normalized.model ? {model: pw.normalized.model} : {}),
+            ...(pw.normalized.effort ? {effort: pw.normalized.effort} : {}),
+            workspace: pw.normalized.workspace,
+            ...(pw.normalized.workdir ? {workdir: pw.normalized.workdir} : {}),
+            baseRef: pw.normalized.baseRef,
+            ...(pw.normalized.allowedPaths.length ? {allowedPaths: pw.normalized.allowedPaths} : {}),
+            ...(pw.normalized.verifyCommand ? {verifyCommand: pw.normalized.verifyCommand} : {}),
+            timeoutSeconds: pw.normalized.timeoutSeconds,
+          },
+          createdAt,
+          startedAt: null,
+          finishedAt: null,
+        };
+      });
+
+      const batchRecord: WorkerBatchRecord = {
+        id: batchId,
         conversationId: freshChat.id,
         projectId,
-        taskId: activeTask.id,
-        label: pw.normalized.label,
-        workspaceMode: pw.normalized.workspace,
-        baseWorkdir: pw.effectiveWorkdir,
-        worktreePath: null,
-        branchName: pw.normalized.workspace === 'worktree' ? `worker/${shortId}` : null,
-        baseRef: pw.baseSha || pw.normalized.baseRef,
-        commitSha: null,
-        engine: null,
-        profile: null,
-        model: null,
-        effort: pw.normalized.effort,
-        status: 'queued',
-        allowedPaths: pw.normalized.allowedPaths,
-        changedFiles: [],
-        scopeViolations: [],
-        diffStat: '',
-        verifyCommand: pw.normalized.verifyCommand,
-        verifyResult: null,
-        summary: '',
-        errorMessage: null,
-        transcriptAttachmentId: null,
-        request: {
-          label: pw.normalized.label,
-          goal: pw.normalized.goal,
-          ...(pw.normalized.prompt ? {prompt: pw.normalized.prompt} : {}),
-          engine: pw.normalized.engine,
-          profile: pw.normalized.profile,
-          ...(pw.normalized.model ? {model: pw.normalized.model} : {}),
-          ...(pw.normalized.effort ? {effort: pw.normalized.effort} : {}),
-          workspace: pw.normalized.workspace,
-          ...(pw.normalized.workdir ? {workdir: pw.normalized.workdir} : {}),
-          baseRef: pw.normalized.baseRef,
-          ...(pw.normalized.allowedPaths.length ? {allowedPaths: pw.normalized.allowedPaths} : {}),
-          ...(pw.normalized.verifyCommand ? {verifyCommand: pw.normalized.verifyCommand} : {}),
-          timeoutSeconds: pw.normalized.timeoutSeconds,
-        },
+        taskId: initialTaskId,
+        ownerInputId,
+        intentKey,
+        requestHash: normalized.requestHash,
+        wakeOn: normalized.wakeOn,
+        status: 'running',
+        stopRevision,
+        cardMessageId,
+        wakeState: 'none',
+        notifiedWorkerIds: [],
+        totalCount: workerRecords.length,
+        completedCount: 0,
+        failedCount: 0,
         createdAt,
-        startedAt: null,
         finishedAt: null,
       };
-    });
-
-    const batchRecord: WorkerBatchRecord = {
-      id: batchId,
-      conversationId: freshChat.id,
-      projectId,
-      taskId: activeTask.id,
-      ownerInputId,
-      intentKey,
-      requestHash: normalized.requestHash,
-      wakeOn: normalized.wakeOn,
-      status: 'running',
-      stopRevision,
-      cardMessageId,
-      wakeState: 'none',
-      notifiedWorkerIds: [],
-      totalCount: workerRecords.length,
-      completedCount: 0,
-      failedCount: 0,
-      createdAt,
-      finishedAt: null,
+      const card = buildWorkerBatchCardSummary(batchRecord, workerRecords);
+      return {freshChat, stopRevision, batchRecord, workerRecords, card};
     };
 
-    const card = buildWorkerBatchCardSummary(batchRecord, workerRecords);
-
-    // Atomic SQLite persistence (with unique-key duplicate race guard)
     try {
       this.deps.store.transaction(() => {
+        const dupInTx = this.deps.store.db
+          .prepare('SELECT * FROM worker_batches WHERE conversation_id = ? AND intent_key = ?')
+          .get(chat.id, intentKey);
+        if (dupInTx) {
+          const existing = rowToBatch(dupInTx);
+          this.assertDuplicateBatchMatches(existing, initialTaskId, normalized.requestHash, intentKey);
+          duplicateBatch = existing;
+          return;
+        }
+
+        const {freshChat, batchRecord, workerRecords, card} = verifyFreshAndBuild();
+
         this.deps.store.db
           .prepare(
             `INSERT INTO worker_batches(
@@ -771,51 +951,57 @@ export class WorkerPoolService {
         this.deps.store.reply(freshChat.id, cardMessageId, cardFallbackText(card), 'completed', {
           role: 'system',
           sender: SYSTEM_SENDER_WORKERS,
-          taskId: activeTask.id,
+          taskId: initialTaskId,
           workerBatch: card,
         });
+
+        committedBatch = batchRecord;
+        committedWorkers = workerRecords;
       });
     } catch (err: any) {
-      if (normalized.intentKey && /UNIQUE constraint failed/i.test(String(err?.message || err))) {
+      if (/UNIQUE constraint failed/i.test(String(err?.message || err))) {
         const dup = this.deps.store.db
           .prepare('SELECT * FROM worker_batches WHERE conversation_id = ? AND intent_key = ?')
-          .get(freshChat.id, normalized.intentKey);
+          .get(chat.id, intentKey);
         if (dup) {
           const existing = rowToBatch(dup);
-          if (existing.requestHash !== normalized.requestHash) {
-            throw Object.assign(
-              new Error(`Worker batch key "${normalized.intentKey}" already exists with a different payload.`),
-              {status: 409, code: 'WORKER_BATCH_CONFLICT'},
-            );
-          }
+          this.assertDuplicateBatchMatches(existing, initialTaskId, normalized.requestHash, intentKey);
           return {batch: existing, workers: this.listWorkersForBatch(existing.id), duplicate: true};
         }
       }
       throw err;
     }
 
-    for (let i = 0; i < workerRecords.length; i++) {
+    if (duplicateBatch) {
+      const existing = duplicateBatch as WorkerBatchRecord;
+      return {batch: existing, workers: this.listWorkersForBatch(existing.id), duplicate: true};
+    }
+
+    const batchRecord = committedBatch!;
+    for (let i = 0; i < committedWorkers.length; i++) {
       this.queue.push({
-        workerId: workerRecords[i].id,
-        batchId,
-        conversationId: freshChat.id,
+        workerId: committedWorkers[i].id,
+        batchId: batchRecord.id,
+        conversationId: chat.id,
+        taskId: initialTaskId,
+        stopRevision: batchRecord.stopRevision,
         repoRoot: preparedWorkers[i].repoRoot,
         baseSha: preparedWorkers[i].baseSha,
         normalized: preparedWorkers[i].normalized,
       });
     }
 
-    this.deps.event(freshChat.id, 'workers', `Started worker batch (${workerRecords.length} workers)`, {
-      batchId,
+    this.deps.event(chat.id, 'workers', `Started worker batch (${committedWorkers.length} workers)`, {
+      batchId: batchRecord.id,
       wakeOn: normalized.wakeOn,
-      count: workerRecords.length,
+      count: committedWorkers.length,
     });
     this.drainQueue();
-    this.deps.notify(freshChat.id, true);
+    this.deps.notify(chat.id, true);
 
     return {
-      batch: this.getBatch(batchId, freshChat.id) ?? batchRecord,
-      workers: this.listWorkersForBatch(batchId),
+      batch: this.getBatch(batchRecord.id, chat.id) ?? batchRecord,
+      workers: this.listWorkersForBatch(batchRecord.id),
       duplicate: false,
     };
   }
@@ -828,10 +1014,35 @@ export class WorkerPoolService {
     while (idx < this.queue.length) {
       if (this.shuttingDown) break;
       const item = this.queue[idx];
+
+      // P1-03: Before dispatching a queued worker, verify the parent task is still active and not stopped.
+      try {
+        const chat = this.deps.store.get(item.conversationId);
+        const curStopRev = this.getStopRevision(chat);
+        const activeTask = this.deps.ownerTasks.current(item.conversationId);
+        const staleOrStopped =
+          this.isConversationStopped(chat) ||
+          (item.stopRevision !== null && (!curStopRev || curStopRev !== item.stopRevision)) ||
+          chat.activeTaskId !== item.taskId ||
+          !activeTask ||
+          activeTask.id !== item.taskId ||
+          ['completed', 'cancelled'].includes(activeTask.status);
+        if (staleOrStopped) {
+          this.queue.splice(idx, 1);
+          this.cancelQueuedItemStale(item, 'Cancelled before launch: parent task changed or lane stopped');
+          continue;
+        }
+      } catch {
+        // Transient DB read failure: keep item in queue and retry on next tickRecovery (P1-09)
+        idx++;
+        continue;
+      }
+
       const outcome = selectWorkerTarget({
         cfg: this.deps.cfg,
         allProfiles,
         capacity: this.deps.capacity,
+        store: this.deps.store,
         activeByProfile: this.activeByProfile,
         activeGlobalCount: this.active.size,
         requestedEngine: item.normalized.engine,
@@ -845,50 +1056,98 @@ export class WorkerPoolService {
         continue;
       }
 
-      // Remove item from queue either for launch or failure
-      this.queue.splice(idx, 1);
-
       if (outcome.kind === 'unavailable') {
-        this.finalizeQueuedFailure(item, outcome.reason);
+        const recorded = this.finalizeQueuedFailure(item, outcome.reason);
+        if (recorded) {
+          this.queue.splice(idx, 1);
+        } else {
+          // Transient DB write failure: keep item in queue for next tickRecovery (P1-09)
+          idx++;
+        }
         continue;
       }
 
-      this.launchWorker(item, outcome.target);
+      // P1-09: Persist queued->running transition FIRST before popping queue or reserving profile slot.
+      const launched = this.launchWorker(item, outcome.target);
+      if (launched) {
+        this.queue.splice(idx, 1);
+      } else {
+        idx++;
+      }
     }
   }
 
-  private finalizeQueuedFailure(item: QueuedWorkerItem, reason: string): void {
+  private cancelQueuedItemStale(item: QueuedWorkerItem, reason: string): void {
     const now = new Date().toISOString();
-    const safeErr = redactWorkerSecrets(reason).slice(0, 600);
-    this.deps.store.db
-      .prepare('UPDATE worker_runs SET status = ?, error_message = ?, finished_at = ? WHERE id = ? AND status = ?')
-      .run('failed', safeErr, now, item.workerId, 'queued');
-    this.syncBatchAndCard(item.batchId);
-    const updated = this.getWorker(item.workerId);
-    if (updated) this.maybeWakeParent(item.batchId, updated);
-    this.deps.notify(item.conversationId, true);
+    try {
+      this.deps.store.db
+        .prepare("UPDATE worker_runs SET status = 'cancelled', error_message = ?, finished_at = ? WHERE id = ? AND status = 'queued'")
+        .run(reason, now, item.workerId);
+      this.deps.store.db
+        .prepare("UPDATE worker_batches SET wake_state = 'skipped' WHERE id = ?")
+        .run(item.batchId);
+      this.syncBatchAndCard(item.batchId);
+      this.deps.notify(item.conversationId, true);
+    } catch {}
   }
 
-  private launchWorker(item: QueuedWorkerItem, target: ResolvedWorkerTarget): void {
-    const scratchBase = resolveWorkerPoolScratchBase(this.deps.cfg);
+  private finalizeQueuedFailure(item: QueuedWorkerItem, reason: string): boolean {
+    const now = new Date().toISOString();
+    const safeErr = redactWorkerSecrets(reason).slice(0, 600);
+    try {
+      this.deps.store.db
+        .prepare('UPDATE worker_runs SET status = ?, error_message = ?, finished_at = ? WHERE id = ? AND status = ?')
+        .run('failed', safeErr, now, item.workerId, 'queued');
+      this.syncBatchAndCard(item.batchId);
+      const updated = this.getWorker(item.workerId);
+      if (updated) this.maybeWakeParent(item.batchId, updated);
+      this.deps.notify(item.conversationId, true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private launchWorker(item: QueuedWorkerItem, target: ResolvedWorkerTarget): boolean {
+    let scratchBase: string;
+    try {
+      scratchBase = resolveWorkerPoolScratchBase(this.deps.cfg);
+    } catch (err: any) {
+      this.finalizeQueuedFailure(item, String(err?.message || err || 'Strict storage policy failed'));
+      return true;
+    }
+
     const scratchRoot = path.join(scratchBase, item.batchId.slice(0, 12), item.workerId.slice(0, 12));
     const startedAt = new Date().toISOString();
+
+    // P1-09: Perform SQLite queued->running transition BEFORE reserving concurrency slot.
+    let rec: WorkerRunRecord | null = null;
+    try {
+      const info = this.deps.store.db
+        .prepare(
+          `UPDATE worker_runs
+           SET status = 'running', engine = ?, profile = ?, model = ?, effort = ?, started_at = ?
+           WHERE id = ? AND status = 'queued'`,
+        )
+        .run(target.engine, target.profileId, target.model, target.effort, startedAt, item.workerId);
+      if (Number(info?.changes ?? 0) === 0) {
+        return true; // Already cancelled or transitioned elsewhere; drop from queue without slot leak
+      }
+      rec = this.getWorker(item.workerId);
+    } catch {
+      // Transient SQLite write failure: keep item in queue and reserve 0 slots!
+      return false;
+    }
 
     const prevCount = this.activeByProfile.get(target.profileId) || 0;
     this.activeByProfile.set(target.profileId, prevCount + 1);
 
-    this.deps.store.db
-      .prepare(
-        `UPDATE worker_runs
-         SET status = 'running', engine = ?, profile = ?, model = ?, effort = ?, started_at = ?
-         WHERE id = ?`,
-      )
-      .run(target.engine, target.profileId, target.model, target.effort, startedAt, item.workerId);
-    this.syncBatchAndCard(item.batchId);
-    this.deps.notify(item.conversationId, true);
+    try {
+      this.syncBatchAndCard(item.batchId);
+      this.deps.notify(item.conversationId, true);
+    } catch {}
 
     const controller = new AbortController();
-    const rec = this.getWorker(item.workerId);
     const runtime: ActiveWorkerRuntime = {
       workerId: item.workerId,
       batchId: item.batchId,
@@ -897,6 +1156,8 @@ export class WorkerPoolService {
       repoRoot: item.repoRoot,
       worktreePath: null,
       branchName: rec?.branchName ?? null,
+      branchCreatedByRun: false,
+      ownedBranchShas: [],
       baseSha: item.baseSha,
       scratchRoot,
       controller,
@@ -908,6 +1169,7 @@ export class WorkerPoolService {
 
     this.active.set(item.workerId, runtime);
     runtime.promise = this.executeWorker(runtime, item, target).catch(() => {});
+    return true;
   }
 
   private async executeWorker(
@@ -933,24 +1195,30 @@ export class WorkerPoolService {
     let exitCode: number | null = null;
     let exitSignal: string | null = null;
 
+    const isCancelled = (): boolean =>
+      runtime.controller.signal.aborted || Boolean(runtime.cancelReason) || this.shuttingDown;
+
+    const markCancelled = (fallback = 'Cancelled'): void => {
+      finalStatus = 'cancelled';
+      errorMessage = runtime.cancelReason || fallback;
+      keepBranch = false;
+      commitSha = null;
+    };
+
     const bindChild = (child: ChildProcess | null) => {
       runtime.child = child;
-      runtime.drainChild = child
-        ? registerDrainChild(child, this.deps.cfg.python)
-        : null;
+      runtime.drainChild = child ? registerDrainChild(child, this.deps.cfg.python) : null;
     };
 
     try {
-      await this.jitterGate.waitIfNeeded(target.profileId, minMs, maxMs, runtime.controller.signal);
-
-      if (runtime.controller.signal.aborted || runtime.cancelReason || this.shuttingDown) {
-        finalStatus = 'cancelled';
-        errorMessage = runtime.cancelReason || 'Cancelled';
+      if (isCancelled()) {
+        markCancelled();
         return;
       }
 
       fs.mkdirSync(runtime.scratchRoot, {recursive: true});
 
+      // Prepare git worktree BEFORE spawn jitter so jitter regulates actual provider CLI launches (P2-01).
       let execCwd = item.normalized.workdir || this.getWorker(item.workerId)?.baseWorkdir || '';
       if (item.normalized.workspace === 'worktree') {
         if (!runtime.repoRoot || !runtime.baseSha || !runtime.branchName) {
@@ -965,16 +1233,28 @@ export class WorkerPoolService {
           branchName: runtime.branchName,
           baseSha: runtime.baseSha,
         });
+        // P1-07: Only mark branch ownership AFTER createWorkerWorktree succeeds!
+        runtime.branchCreatedByRun = true;
+        runtime.ownedBranchShas.push(created.baseSha);
         runtime.worktreePath = created.worktreePath;
         execCwd = created.worktreePath;
-        this.deps.store.db
-          .prepare('UPDATE worker_runs SET worktree_path = ? WHERE id = ?')
-          .run(created.worktreePath, runtime.workerId);
+        try {
+          this.deps.store.db
+            .prepare('UPDATE worker_runs SET worktree_path = ? WHERE id = ?')
+            .run(created.worktreePath, runtime.workerId);
+        } catch {}
       }
 
-      if (runtime.controller.signal.aborted || runtime.cancelReason || this.shuttingDown) {
-        finalStatus = 'cancelled';
-        errorMessage = runtime.cancelReason || 'Cancelled';
+      if (isCancelled()) {
+        markCancelled();
+        return;
+      }
+
+      // P2-01: Per-profile start jitter runs immediately before launching the provider CLI process.
+      await this.jitterGate.waitIfNeeded(target.profileId, minMs, maxMs, runtime.controller.signal);
+
+      if (isCancelled()) {
+        markCancelled();
         return;
       }
 
@@ -1004,9 +1284,8 @@ export class WorkerPoolService {
       exitSignal = execRes.exitSignal;
       summary = redactWorkerSecrets(rawOutput.trim()).slice(0, MAX_WORKER_SUMMARY_CHARS);
 
-      if (execRes.aborted || runtime.controller.signal.aborted || runtime.cancelReason || this.shuttingDown) {
-        finalStatus = 'cancelled';
-        errorMessage = runtime.cancelReason || 'Cancelled';
+      if (execRes.aborted || isCancelled()) {
+        markCancelled();
         return;
       }
       if (execRes.timedOut) {
@@ -1028,9 +1307,19 @@ export class WorkerPoolService {
           baseSha: runtime.baseSha,
           allowedPaths: item.normalized.allowedPaths,
         });
+
+        // P1-06: Re-check cancellation immediately after async inspection before verify/commit!
+        if (isCancelled()) {
+          markCancelled();
+          return;
+        }
+
         changedFiles = inspection.changedFiles;
         scopeViolations = inspection.scopeViolations;
         diffStat = inspection.diffStat;
+        if (inspection.headSha && inspection.headSha !== runtime.baseSha) {
+          runtime.ownedBranchShas.push(inspection.headSha);
+        }
 
         if (scopeViolations.length > 0) {
           finalStatus = 'scope_violation';
@@ -1057,10 +1346,8 @@ export class WorkerPoolService {
             onChild: bindChild,
           });
 
-          if (verifyResult.aborted || runtime.controller.signal.aborted || runtime.cancelReason || this.shuttingDown) {
-            finalStatus = 'cancelled';
-            errorMessage = runtime.cancelReason || 'Cancelled during verification';
-            keepBranch = false;
+          if (verifyResult.aborted || isCancelled()) {
+            markCancelled('Cancelled during verification');
             return;
           }
 
@@ -1070,8 +1357,18 @@ export class WorkerPoolService {
             baseSha: runtime.baseSha,
             allowedPaths: item.normalized.allowedPaths,
           });
+
+          // P1-06: Re-check cancellation immediately after post-verify inspection BEFORE commit!
+          if (isCancelled()) {
+            markCancelled('Cancelled after verification');
+            return;
+          }
+
           changedFiles = postVerify.changedFiles;
           diffStat = postVerify.diffStat;
+          if (postVerify.headSha && postVerify.headSha !== runtime.baseSha) {
+            runtime.ownedBranchShas.push(postVerify.headSha);
+          }
           if (postVerify.scopeViolations.length > 0) {
             scopeViolations = postVerify.scopeViolations;
             finalStatus = 'scope_violation';
@@ -1079,6 +1376,12 @@ export class WorkerPoolService {
             keepBranch = false;
             return;
           }
+        }
+
+        // P1-06: Final cancellation check immediately before creating the git commit
+        if (isCancelled()) {
+          markCancelled();
+          return;
         }
 
         // Commit verified in-scope changes onto the worker branch when there are changes
@@ -1089,6 +1392,12 @@ export class WorkerPoolService {
             goal: item.normalized.goal,
             baseSha: runtime.baseSha,
           });
+          runtime.ownedBranchShas.push(committed.commitSha);
+          // P1-06: If cancel arrived while git commit was executing, discard branch & mark cancelled!
+          if (isCancelled()) {
+            markCancelled();
+            return;
+          }
           commitSha = committed.commitSha;
           if (committed.diffStat) diffStat = committed.diffStat;
           keepBranch = true;
@@ -1106,26 +1415,36 @@ export class WorkerPoolService {
         }
       }
 
+      if (isCancelled()) {
+        markCancelled();
+        return;
+      }
+
       finalStatus = 'completed';
     } catch (err: any) {
-      if (runtime.controller.signal.aborted || runtime.cancelReason || this.shuttingDown) {
-        finalStatus = 'cancelled';
-        errorMessage = runtime.cancelReason || 'Cancelled';
+      if (isCancelled()) {
+        markCancelled();
       } else {
         finalStatus = 'failed';
         errorMessage = redactWorkerSecrets(String(err?.message || err || 'Worker execution failed')).slice(0, 600);
+        keepBranch = false;
       }
-      keepBranch = false;
     } finally {
       bindChild(null);
 
-      // Remove temporary worktree directory (and delete rejected/empty branches)
-      if (runtime.repoRoot && (runtime.worktreePath || (!keepBranch && runtime.branchName))) {
+      // P1-06: Cancellation ALWAYS takes priority before publishing/committing terminal status
+      if (isCancelled()) {
+        markCancelled();
+      }
+
+      // P1-07: Only pass deleteBranch=true when THIS run confirmed creating the branch!
+      if (runtime.repoRoot && (runtime.worktreePath || (!keepBranch && runtime.branchCreatedByRun && runtime.branchName))) {
         await removeWorkerWorktree({
           repoRoot: runtime.repoRoot,
           worktreePath: runtime.worktreePath,
-          branchName: runtime.branchName,
-          deleteBranch: !keepBranch,
+          branchName: runtime.branchCreatedByRun ? runtime.branchName : null,
+          deleteBranch: !keepBranch && runtime.branchCreatedByRun,
+          expectedBranchShas: runtime.ownedBranchShas,
         });
       }
 
@@ -1198,10 +1517,65 @@ export class WorkerPoolService {
         transcriptAttachmentId = att.id;
       } catch {}
 
-      const finishedAt = new Date().toISOString();
-      const effectiveBranch = keepBranch ? runtime.branchName : null;
+      const pendingFin: PendingWorkerFinalization = {
+        workerId: runtime.workerId,
+        batchId: runtime.batchId,
+        conversationId: runtime.conversationId,
+        taskId: item.taskId,
+        repoRoot: runtime.repoRoot,
+        branchName: runtime.branchName,
+        branchCreatedByRun: runtime.branchCreatedByRun,
+        ownedBranchShas: [...runtime.ownedBranchShas],
+        status: isCancelled() ? 'cancelled' : finalStatus,
+        effectiveBranch: !isCancelled() && keepBranch ? runtime.branchName : null,
+        commitSha: isCancelled() ? null : commitSha,
+        changedFiles,
+        scopeViolations,
+        diffStat,
+        verifyResult,
+        summary,
+        errorMessage: isCancelled() ? runtime.cancelReason || 'Cancelled' : errorMessage,
+        transcriptAttachmentId,
+        finishedAt: new Date().toISOString(),
+        attempts: 0,
+      };
 
+      // Release profile & global concurrency slots BEFORE persisting/draining
+      this.active.delete(runtime.workerId);
+      const curCount = this.activeByProfile.get(runtime.profileId) || 0;
+      if (curCount <= 1) this.activeByProfile.delete(runtime.profileId);
+      else this.activeByProfile.set(runtime.profileId, curCount - 1);
+
+      // P1-09: Persist computed terminal result, or queue in pendingFinalizations for tickRecovery retry!
+      const persisted = this.commitWorkerFinalization(pendingFin);
+      if (!persisted) {
+        this.pendingFinalizations.set(pendingFin.workerId, pendingFin);
+      }
+
+      this.drainQueue();
       try {
+        this.deps.notify(runtime.conversationId, true);
+      } catch {}
+    }
+  }
+
+  /**
+   * Atomically persists a worker's terminal outcome (P1-06: cancellation priority over success if
+   * DB row was already marked stopping/cancelled; P1-09: idempotent retry via pendingFinalizations).
+   */
+  private commitWorkerFinalization(pf: PendingWorkerFinalization): boolean {
+    try {
+      let committedAsCancelled = false;
+      this.deps.store.transaction(() => {
+        const curRow = this.deps.store.db
+          .prepare('SELECT status FROM worker_runs WHERE id = ?')
+          .get(pf.workerId) as {status?: string} | undefined;
+        if (!curRow) return;
+        const dbCancelled = curRow.status === 'stopping' || curRow.status === 'cancelled';
+        const effectiveStatus: WorkerRunStatus =
+          pf.status === 'cancelled' || dbCancelled || this.shuttingDown ? 'cancelled' : pf.status;
+        committedAsCancelled = effectiveStatus === 'cancelled';
+
         this.deps.store.db
           .prepare(
             `UPDATE worker_runs
@@ -1212,36 +1586,41 @@ export class WorkerPoolService {
              WHERE id = ?`,
           )
           .run(
-            finalStatus,
-            effectiveBranch,
-            commitSha,
-            JSON.stringify(changedFiles),
-            JSON.stringify(scopeViolations),
-            diffStat,
-            verifyResult ? JSON.stringify(verifyResult) : null,
-            summary,
-            errorMessage,
-            transcriptAttachmentId,
-            finishedAt,
-            runtime.workerId,
+            effectiveStatus,
+            committedAsCancelled ? null : pf.effectiveBranch,
+            committedAsCancelled ? null : pf.commitSha,
+            JSON.stringify(pf.changedFiles),
+            JSON.stringify(pf.scopeViolations),
+            pf.diffStat,
+            pf.verifyResult ? JSON.stringify(pf.verifyResult) : null,
+            pf.summary,
+            committedAsCancelled ? pf.errorMessage || 'Cancelled' : pf.errorMessage,
+            pf.transcriptAttachmentId,
+            pf.finishedAt,
+            pf.workerId,
           );
-      } catch {}
+      });
 
-      // Release profile & global concurrency slots BEFORE draining queue
-      this.active.delete(runtime.workerId);
-      const curCount = this.activeByProfile.get(runtime.profileId) || 0;
-      if (curCount <= 1) this.activeByProfile.delete(runtime.profileId);
-      else this.activeByProfile.set(runtime.profileId, curCount - 1);
-
-      this.syncBatchAndCard(runtime.batchId);
-
-      const finalRecord = this.getWorker(runtime.workerId);
-      if (finalRecord && !this.shuttingDown) {
-        this.maybeWakeParent(runtime.batchId, finalRecord);
+      // If late cancel overrode a branch we had kept, delete our owned branch asynchronously (P1-06 & P1-07)
+      if (committedAsCancelled && pf.effectiveBranch && pf.branchCreatedByRun && pf.repoRoot) {
+        void removeWorkerWorktree({
+          repoRoot: pf.repoRoot,
+          worktreePath: null,
+          branchName: pf.effectiveBranch,
+          deleteBranch: true,
+          expectedBranchShas: pf.ownedBranchShas,
+        }).catch(() => {});
       }
 
-      this.drainQueue();
-      this.deps.notify(runtime.conversationId, true);
+      this.syncBatchAndCard(pf.batchId);
+
+      const finalRecord = this.getWorker(pf.workerId);
+      if (finalRecord && !this.shuttingDown) {
+        this.maybeWakeParent(pf.batchId, finalRecord);
+      }
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -1294,7 +1673,16 @@ export class WorkerPoolService {
     if (batch.wakeOn === 'each' && justFinishedWorker && isTerminalWorkerStatus(justFinishedWorker.status)) {
       if (justFinishedWorker.status === 'cancelled' && batch.status === 'cancelled') return;
       if (batch.notifiedWorkerIds.includes(justFinishedWorker.id)) return;
-      this.deliverWake(batch, workers, justFinishedWorker);
+      // P1-09: Mark wake_state='pending' durably BEFORE enqueueing so transient enqueue failure retries cleanly!
+      try {
+        this.deps.store.db
+          .prepare("UPDATE worker_batches SET wake_state = 'pending' WHERE id = ? AND wake_state IN ('none', 'delivered')")
+          .run(batch.id);
+      } catch {}
+      const freshBatch = this.getBatch(batchId);
+      if (freshBatch && freshBatch.wakeState === 'pending') {
+        this.deliverWake(freshBatch, workers, justFinishedWorker);
+      }
       return;
     }
 
@@ -1324,26 +1712,25 @@ export class WorkerPoolService {
       if (!batch.taskId) return false;
       const chat = this.deps.store.get(batch.conversationId);
       const currentStopRev = this.getStopRevision(chat);
-      const projectStopped =
-        this.deps.isProjectStopped(chat) ||
-        isProjectStoppedInDb(this.deps.store.db, chat.project || `personal:${chat.id}`);
-      const laneStopped =
-        this.deps.isLaneStopped(chat) ||
-        isLaneEffectivelyStopped(this.deps.store.db, chat) ||
-        Boolean(chat.ownerStop?.stopped) ||
-        chat.status === 'paused_by_owner';
 
-      const skipWake = (): false => {
+      const skipWake = (eventTitle?: string): false => {
         this.deps.store.transaction(() => {
           this.deps.store.db
             .prepare("UPDATE worker_batches SET wake_state = 'skipped' WHERE id = ?")
             .run(batch.id);
           this.revokeQueuedWorkerResumeMessages(batch.conversationId, batch.id);
         });
+        if (eventTitle) {
+          this.deps.event(batch.conversationId, 'workers', eventTitle, {
+            batchId: batch.id,
+            taskId: batch.taskId,
+          });
+          this.deps.notify(batch.conversationId, true);
+        }
         return false;
       };
 
-      if (laneStopped || projectStopped) return skipWake();
+      if (this.isConversationStopped(chat)) return skipWake();
       if (batch.stopRevision !== null && (!currentStopRev || currentStopRev !== batch.stopRevision)) {
         return skipWake();
       }
@@ -1364,7 +1751,20 @@ export class WorkerPoolService {
       const taskStillOpen =
         batch.taskId === (chat.activeTaskId || '') &&
         Boolean(activeTask && activeTask.id === batch.taskId && !['completed', 'cancelled'].includes(activeTask.status));
-      if (!taskStillOpen) return skipWake();
+      if (!taskStillOpen || !activeTask) return skipWake();
+
+      // P1-02: NEVER override explicit waiting_owner, open owner requests, reconciling, or UNKNOWN holds!
+      // Preserve the owner wait and keep the finished results visible on the batch card.
+      if (
+        ['waiting_owner', 'reconciling', 'paused_by_owner'].includes(chat.status) ||
+        ['waiting_owner', 'uncertain'].includes(activeTask.status) ||
+        isApplicationOrEffectUnknownHold(chat, this.deps.store.db) ||
+        Boolean(this.deps.hasPendingRequests?.(chat.id))
+      ) {
+        return skipWake(
+          'Worker batch finished while lane requires owner input or reconciliation; result preserved on card',
+        );
+      }
 
       const seed = singleWorker
         ? `worker-resume:${batch.id}:${singleWorker.id}`
@@ -1403,20 +1803,25 @@ export class WorkerPoolService {
         }
         if (shouldPump) {
           const cur = this.deps.store.get(batch.conversationId);
-          if (['waiting_children', 'waiting_owner', 'completed'].includes(cur.status)) {
+          // P1-02: Only wake from waiting_children or completed; NEVER clear waiting_owner/reconciling/UNKNOWN!
+          if (
+            ['waiting_children', 'completed'].includes(cur.status) &&
+            !isApplicationOrEffectUnknownHold(cur, this.deps.store.db)
+          ) {
             this.deps.store.update(batch.conversationId, {status: 'idle', error: null});
           }
         }
         if (singleWorker) {
           const nextNotified = Array.from(new Set([...batch.notifiedWorkerIds, singleWorker.id]));
           const allDone = workers.every((w) => isTerminalWorkerStatus(w.status));
+          const allNotified = workers.every((w) => !isTerminalWorkerStatus(w.status) || nextNotified.includes(w.id));
           this.deps.store.db
             .prepare(
               `UPDATE worker_batches
                SET notified_worker_ids_json = ?, wake_state = ?
                WHERE id = ?`,
             )
-            .run(JSON.stringify(nextNotified), allDone ? 'delivered' : 'pending', batch.id);
+            .run(JSON.stringify(nextNotified), allDone && allNotified ? 'delivered' : 'pending', batch.id);
         } else {
           this.deps.store.db
             .prepare("UPDATE worker_batches SET wake_state = 'delivered' WHERE id = ?")
@@ -1430,8 +1835,46 @@ export class WorkerPoolService {
       }
       return shouldPump;
     } catch {
+      // Leave wake_state = 'pending' so tickRecovery retries delivery with the exact same deterministic resumeId (P1-09)
       return false;
     }
+  }
+
+  /**
+   * P1-01: When an explicit cancel (NOT owner Stop / project pause) cancels the last remaining
+   * worker so the entire batch is `cancelled`, release a stranded `waiting_children` parent
+   * into explicit manual `waiting_owner` (never auto-launching a turn, never stranding the lane).
+   */
+  private releaseStrandedWaitingChildrenIfNeeded(conversationId: string, taskId: string | null, reason: string): void {
+    if (!taskId || this.shuttingDown) return;
+    try {
+      const chat = this.deps.store.get(conversationId);
+      if (this.isConversationStopped(chat)) return;
+      if (chat.status !== 'waiting_children' || chat.activeTaskId !== taskId) return;
+
+      const activeTask = this.deps.ownerTasks.current(conversationId);
+      if (!activeTask || activeTask.id !== taskId || activeTask.status !== 'waiting_children') return;
+
+      const openMailChildren = this.deps.workspaceMail
+        .children(taskId)
+        .some((c) => !['completed', 'cancelled'].includes(c.status));
+      if (openMailChildren || this.hasActiveForConversation(conversationId, taskId)) return;
+
+      const notice = `All workers in the batch were cancelled (${reason}). Send a message or click Continue to proceed.`;
+      this.deps.store.transaction(() => {
+        const w = structuredClone(activeTask);
+        w.status = 'waiting_owner';
+        w.reason = notice;
+        w.updatedAt = Date.now();
+        this.deps.workspaceMail.save(w);
+        this.deps.store.update(conversationId, {status: 'waiting_owner', error: notice});
+      });
+      this.deps.event(conversationId, 'workers', 'Released waiting_children after full worker cancellation', {
+        taskId,
+        reason,
+      });
+      this.deps.notify(conversationId, true);
+    } catch {}
   }
 
   private revokeQueuedWorkerResumeMessages(conversationId: string, batchId?: string): void {
@@ -1470,6 +1913,13 @@ export class WorkerPoolService {
     if (params.workerId) {
       const w = this.getWorker(params.workerId, params.conversationId);
       if (!w) throw Object.assign(new Error('Worker not found in this chat'), {status: 404, code: 'WORKER_NOT_FOUND'});
+      // P2-03: When both batchId and workerId are provided, require exact batch ownership!
+      if (params.batchId && w.batchId !== params.batchId) {
+        throw Object.assign(
+          new Error(`Worker "${params.workerId}" does not belong to batch "${params.batchId}"`),
+          {status: 404, code: 'WORKER_BATCH_MISMATCH'},
+        );
+      }
       targetWorkerIds.add(w.id);
       targetBatchId = w.batchId;
     } else if (params.batchId) {
@@ -1533,8 +1983,15 @@ export class WorkerPoolService {
     }
 
     if (targetBatchId) {
-      this.syncBatchAndCard(targetBatchId);
-      if (params.workerId) {
+      const updatedBatch = this.syncBatchAndCard(targetBatchId);
+      if (updatedBatch?.status === 'cancelled') {
+        // P1-01: Full batch cancellation releases stranded waiting_children -> manual waiting_owner
+        this.deps.store.db
+          .prepare("UPDATE worker_batches SET wake_state = 'skipped' WHERE id = ?")
+          .run(targetBatchId);
+        this.revokeQueuedWorkerResumeMessages(params.conversationId, targetBatchId);
+        this.releaseStrandedWaitingChildrenIfNeeded(params.conversationId, updatedBatch.taskId, reason);
+      } else if (params.workerId) {
         const wAfter = this.getWorker(params.workerId, params.conversationId);
         if (wAfter) this.maybeWakeParent(targetBatchId, wAfter);
       }
@@ -1579,6 +2036,15 @@ export class WorkerPoolService {
       waitPromises.push(run.promise);
     }
 
+    for (const pf of this.pendingFinalizations.values()) {
+      if (pf.conversationId !== conversationId) continue;
+      affectedBatches.add(pf.batchId);
+      pf.status = 'cancelled';
+      pf.effectiveBranch = null;
+      pf.commitSha = null;
+      pf.errorMessage = reason;
+    }
+
     for (const batchId of affectedBatches) {
       this.deps.store.db
         .prepare("UPDATE worker_batches SET wake_state = 'skipped' WHERE id = ?")
@@ -1607,8 +2073,10 @@ export class WorkerPoolService {
   }
 
   /**
-   * Startup reconciliation: marks any non-terminal persisted workers from a previous crashed
-   * manager process as `cancelled` without auto-replay, cleans up leftover worktrees, and updates cards.
+   * Startup reconciliation (P1-08): marks any non-terminal persisted workers from a previous crashed
+   * manager process as `cancelled` without auto-replay. Only removes stale worktree directories
+   * verified to reside inside THIS instance's current scratch root with a real `.git` worktree link
+   * (never touching an original host's worktree when booting a restored staging copy!).
    */
   reconcileStaleOnStartup(): void {
     const staleRuns = this.deps.store.db
@@ -1616,18 +2084,60 @@ export class WorkerPoolService {
       .all()
       .map(rowToWorker);
 
+    let resolvedScratchBase: string | null = null;
+    try {
+      const base = resolveWorkerPoolScratchBase(this.deps.cfg);
+      if (fs.existsSync(base)) {
+        assertNoReparseInChain(base);
+        resolvedScratchBase = fs.realpathSync(base);
+      }
+    } catch {
+      resolvedScratchBase = null;
+    }
+
     const affectedBatches = new Set<string>();
     const pruneDirs = new Set<string>();
     const now = new Date().toISOString();
 
     for (const run of staleRuns) {
       affectedBatches.add(run.batchId);
-      if (run.worktreePath && fs.existsSync(run.worktreePath)) {
-        try {
-          fs.rmSync(run.worktreePath, {recursive: true, force: true});
-          if (run.baseWorkdir) pruneDirs.add(run.baseWorkdir);
-        } catch {}
+      let cleanedPath = false;
+      if (run.worktreePath) {
+        const canClean = (() => {
+          if (!resolvedScratchBase) return false;
+          try {
+            if (!fs.existsSync(run.worktreePath!)) return false;
+            assertNoReparseInChain(run.worktreePath!);
+            const realTarget = fs.realpathSync(run.worktreePath!);
+            if (!isWithinStorageRoot(resolvedScratchBase, realTarget) || realTarget === resolvedScratchBase) {
+              return false;
+            }
+            // Confirm it is an actual git worktree (regular `.git` pointer file) owned by this scratch root
+            const gitMarker = path.join(realTarget, '.git');
+            return fs.existsSync(gitMarker) && fs.lstatSync(gitMarker).isFile();
+          } catch {
+            return false;
+          }
+        })();
+
+        if (canClean) {
+          try {
+            fs.rmSync(run.worktreePath, {recursive: true, force: true});
+            cleanedPath = true;
+            if (run.baseWorkdir) pruneDirs.add(run.baseWorkdir);
+          } catch {}
+        } else if (fs.existsSync(run.worktreePath)) {
+          try {
+            this.deps.event(
+              run.conversationId,
+              'workers',
+              'Skipped stale worker worktree cleanup outside current instance scratch root',
+              {workerId: run.id, batchId: run.batchId},
+            );
+          } catch {}
+        }
       }
+
       this.deps.store.db
         .prepare(
           `UPDATE worker_runs
@@ -1637,7 +2147,12 @@ export class WorkerPoolService {
            WHERE id = ?`,
         )
         .run(now, run.id);
+
+      if (cleanedPath && run.baseWorkdir) {
+        pruneDirs.add(run.baseWorkdir);
+      }
     }
+
     for (const dir of pruneDirs) {
       void pruneGitWorktrees(dir).catch(() => {});
     }
@@ -1658,8 +2173,69 @@ export class WorkerPoolService {
     }
   }
 
+  /**
+   * Periodic recovery tick (P1-09):
+   * 1. Retries failed terminal DB finalizations without re-executing workers.
+   * 2. Retries durable `wake_state='pending'` wake deliveries with deterministic `resumeId`.
+   * 3. Drains any queued workers whose slots or transient DB locks cleared.
+   */
   tickRecovery(): void {
     if (this.shuttingDown) return;
+
+    // 1. Flush pending terminal finalizations
+    for (const [wid, pf] of Array.from(this.pendingFinalizations.entries())) {
+      pf.attempts++;
+      const ok = this.commitWorkerFinalization(pf);
+      if (ok) {
+        this.pendingFinalizations.delete(wid);
+        try {
+          this.deps.notify(pf.conversationId, true);
+        } catch {}
+      } else if (pf.attempts >= MAX_FINALIZATION_RECOVERY_ATTEMPTS) {
+        this.pendingFinalizations.delete(wid);
+        try {
+          this.deps.event(
+            pf.conversationId,
+            'workers',
+            'Exhausted retries persisting worker terminal result',
+            {workerId: pf.workerId, batchId: pf.batchId, status: pf.status},
+          );
+        } catch {}
+      }
+    }
+
+    // 2. Retry durable pending wakes (both wakeOn='all' and wakeOn='each')
+    try {
+      const pendingBatches = this.deps.store.db
+        .prepare("SELECT * FROM worker_batches WHERE wake_state = 'pending'")
+        .all()
+        .map(rowToBatch);
+      for (const batch of pendingBatches) {
+        const workers = this.listWorkersForBatch(batch.id);
+        if (batch.wakeOn === 'each') {
+          const unnotified = workers.filter(
+            (w) => isTerminalWorkerStatus(w.status) && !batch.notifiedWorkerIds.includes(w.id),
+          );
+          if (unnotified.length === 0) {
+            if (workers.every((w) => isTerminalWorkerStatus(w.status))) {
+              this.deps.store.db
+                .prepare("UPDATE worker_batches SET wake_state = 'delivered' WHERE id = ? AND wake_state = 'pending'")
+                .run(batch.id);
+            }
+          } else {
+            for (const w of unnotified) {
+              const refreshed = this.getBatch(batch.id);
+              if (!refreshed || refreshed.wakeState !== 'pending') break;
+              this.deliverWake(refreshed, workers, w);
+            }
+          }
+        } else if (workers.every((w) => isTerminalWorkerStatus(w.status))) {
+          this.deliverWake(batch, workers);
+        }
+      }
+    } catch {}
+
+    // 3. Drain queued workers
     if (this.queue.length > 0) {
       this.drainQueue();
     }

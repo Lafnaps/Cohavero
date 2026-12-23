@@ -622,6 +622,7 @@ const workerPool = new WorkerPoolService({
   allProfiles: () => profiles(cfg),
   isLaneStopped: (c) => !!laneStopDecision(c, true),
   isProjectStopped,
+  hasPendingRequests: (cid) => lanes.hasPendingRequests(cid),
   stopRevision: (c) => continuationStopRevision(c),
   notify, event,
   triggerPump: (cid) => { setImmediate(() => void ctx.turnEngine?.pump(cid)); },

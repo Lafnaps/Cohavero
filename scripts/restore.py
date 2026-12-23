@@ -1,6 +1,7 @@
 """Restore a backup into a NEW staging directory; never touch live profiles or services."""
 import argparse,json,sqlite3,zipfile,shutil,re
 from pathlib import Path, PureWindowsPath
+from datetime import datetime, timezone
 from contextlib import closing
 from backup import verify,engine_archive
 from backup_storage import ScratchPath,extract_checked
@@ -87,6 +88,25 @@ def restore_archive(archive,dest):
                     if r['id']==state.get('baseline'):defaults[ident]=r['executable']
                 for p in state['profiles'].values():p.pop('checkpoint',None);p['reason']='Restored separately'
                 db.execute('update engine_updates set data=? where id=?',(json.dumps(state),ident))
+            db.commit()
+        if db.execute("select 1 from sqlite_master where name='worker_runs'").fetchone():
+            restored_at=datetime.now(timezone.utc).isoformat().replace('+00:00','Z')
+            db.execute(
+                "update worker_runs set status='cancelled', worktree_path=NULL, "
+                "error_message=coalesce(error_message,'Restored into an isolated staging directory; worker cancelled without automatic replay'), "
+                "finished_at=coalesce(finished_at,?) "
+                "where status in ('queued','running','stopping')",
+                (restored_at,),
+            )
+            # Detach all persisted host worktree paths so staging startup never touches original host trees (P1-08).
+            db.execute("update worker_runs set worktree_path=NULL where worktree_path is not null")
+            if db.execute("select 1 from sqlite_master where name='worker_batches'").fetchone():
+                db.execute(
+                    "update worker_batches set status='cancelled', wake_state='skipped', finished_at=coalesce(finished_at,?) "
+                    "where status in ('running','stopping')",
+                    (restored_at,),
+                )
+                db.execute("update worker_batches set wake_state='skipped' where wake_state in ('none','pending')")
             db.commit()
     # Allowlist safe portable fields instead of copying arbitrary live paths or private policies.
     allowed_restore_keys=(

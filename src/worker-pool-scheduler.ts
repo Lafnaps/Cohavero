@@ -1,5 +1,13 @@
 import type {Config, WorkerPoolConfig, WorkerPoolProfileConfig} from './config.ts';
-import type {Capacity} from './capacity.ts';
+import {
+  evaluateWindows,
+  groupKey,
+  mergeWindows,
+  sharedPermission,
+  type Capacity,
+  type QuotaWindow,
+} from './capacity.ts';
+import type {Store} from './store.ts';
 import type {Engine, Profile} from './types.ts';
 import {profileCanAttempt} from './gemini-profiles.ts';
 import {
@@ -23,6 +31,7 @@ export interface WorkerPoolQuotaView {
   remaining: number | null;
   blockedUntil: number;
   ordinaryUsageAllowed: boolean | null;
+  modelUnavailable: boolean;
 }
 
 export type WorkerScheduleOutcome =
@@ -65,35 +74,124 @@ export function getSpawnJitterRange(poolCfg: WorkerPoolConfig): {minMs: number; 
   return {minMs, maxMs};
 }
 
-function readQuotaView(
-  profile: Profile,
-  capacity: Capacity | undefined,
-  now: number,
-): WorkerPoolQuotaView {
-  if (!capacity) {
-    return {state: 'unknown', remaining: null, blockedUntil: 0, ordinaryUsageAllowed: null};
-  }
-  try {
-    const acc = capacity.account(profile);
-    const blockedUntil = Number(acc?.blockedUntil || 0);
-    const remaining = typeof acc?.remaining === 'number' && Number.isFinite(acc.remaining) ? acc.remaining : null;
-    const state = (acc?.state || 'unknown') as WorkerPoolQuotaView['state'];
-    const ordinaryUsageAllowed =
-      typeof acc?.ordinaryUsageAllowed === 'boolean' ? acc.ordinaryUsageAllowed : null;
-    if (blockedUntil > now) {
-      return {state: 'exhausted', remaining, blockedUntil, ordinaryUsageAllowed};
-    }
-    return {state, remaining, blockedUntil, ordinaryUsageAllowed};
-  } catch {
-    return {state: 'unknown', remaining: null, blockedUntil: 0, ordinaryUsageAllowed: null};
-  }
-}
-
 function profileIsUsable(profile: Profile): boolean {
   if (profile.engine === 'gemini') {
     return profileCanAttempt(profile);
   }
   return Boolean(profile.hasLogin);
+}
+
+/**
+ * Evaluates a candidate profile against BOTH runtime profile state (`blockedUntil`, `modelUnavailable`)
+ * and `Capacity` quota windows for the ACTUAL target model (including aliased account groups),
+ * matching the standard freshness recovery rules of `manager-dispatch-loop.ts` and `capacity.ts`.
+ */
+function evaluateProfileQuotaForModel(params: {
+  profile: Profile;
+  targetModel: string;
+  accounts: readonly any[];
+  store?: Pick<Store, 'profileState'>;
+  now: number;
+}): WorkerPoolQuotaView {
+  const {profile, targetModel, accounts, store, now} = params;
+  const rawState = store ? store.profileState(profile.id) || {} : {};
+  const modelUnavailable =
+    rawState.modelUnavailable === true || rawState.modelUnavailable === targetModel;
+  if (modelUnavailable) {
+    return {
+      state: 'restricted',
+      remaining: null,
+      blockedUntil: 0,
+      ordinaryUsageAllowed: null,
+      modelUnavailable: true,
+    };
+  }
+
+  const acc = accounts.find((a) => a.id === profile.id);
+  if (!acc) {
+    const stateDue = Number(rawState.blockedUntil || 0);
+    return {
+      state: stateDue > now ? 'exhausted' : 'unknown',
+      remaining: null,
+      blockedUntil: stateDue > now ? stateDue : 0,
+      ordinaryUsageAllowed: null,
+      modelUnavailable: false,
+    };
+  }
+
+  if (acc.authError) {
+    return {
+      state: 'auth',
+      remaining: null,
+      blockedUntil: 0,
+      ordinaryUsageAllowed: null,
+      modelUnavailable: false,
+    };
+  }
+
+  const aliases = accounts.filter((x) => groupKey(x) === groupKey(acc));
+  const permission = sharedPermission(aliases);
+  if (permission?.ordinaryUsageAllowed === false) {
+    return {
+      state: 'restricted',
+      remaining: null,
+      blockedUntil: 0,
+      ordinaryUsageAllowed: false,
+      modelUnavailable: false,
+    };
+  }
+
+  const groupWindows = aliases.reduce(
+    (ws, x) => mergeWindows(ws, Array.isArray(x.windows) ? x.windows : []),
+    [] as QuotaWindow[],
+  );
+  const q = evaluateWindows(groupWindows, profile.engine, targetModel, now);
+
+  // Mirror manager-dispatch-loop.ts: clear a runtime quota block ONLY when fresh quota observation
+  // collected AFTER quotaFailedAt proves the window is no longer exhausted.
+  const effectiveStateBlockedUntil = (a: any): number => {
+    const st = store ? store.profileState(a.id) || {} : {};
+    const stateDue = Number(st.blockedUntil || 0);
+    if (stateDue <= now) return 0;
+    const aq = evaluateWindows(Array.isArray(a.windows) ? a.windows : [], a.engine, targetModel, now);
+    if (
+      aq.known &&
+      !aq.blockedUntil &&
+      Number(a.observedAt || 0) > Number(st.quotaFailedAt || Infinity) &&
+      st.reason === 'quota'
+    ) {
+      return 0;
+    }
+    return stateDue;
+  };
+
+  const due = Math.max(q.blockedUntil || 0, ...aliases.map(effectiveStateBlockedUntil));
+  if (due > now) {
+    return {
+      state: 'exhausted',
+      remaining: q.remaining,
+      blockedUntil: due,
+      ordinaryUsageAllowed: permission?.ordinaryUsageAllowed ?? null,
+      modelUnavailable: false,
+    };
+  }
+
+  const warnPercent = Number(acc.policy?.warnPercent ?? 20);
+  const state: WorkerPoolQuotaView['state'] = acc.local
+    ? 'local'
+    : !q.known
+      ? 'unknown'
+      : (q.remaining ?? 100) <= warnPercent
+        ? 'low'
+        : 'available';
+
+  return {
+    state,
+    remaining: q.remaining,
+    blockedUntil: 0,
+    ordinaryUsageAllowed: permission?.ordinaryUsageAllowed ?? null,
+    modelUnavailable: false,
+  };
 }
 
 /**
@@ -194,12 +292,14 @@ export function validateWorkerPoolRequestEligibility(params: {
 /**
  * Weighted least-loaded profile selector (`weight / (activeCount + 1)`) strictly constrained
  * to `workerPool.profiles` (excluding `disallowedProfiles`), per-profile `maxConcurrent`,
- * `maxConcurrentGlobal`, and live `Capacity` quota windows.
+ * `maxConcurrentGlobal`, runtime `profileState` (`blockedUntil` / `modelUnavailable`), and
+ * live `Capacity` quota windows for the resolved target model.
  */
 export function selectWorkerTarget(params: {
   cfg: Pick<Config, 'workerPool'>;
   allProfiles: readonly Profile[];
   capacity?: Capacity;
+  store?: Pick<Store, 'profileState'>;
   activeByProfile: ReadonlyMap<string, number>;
   activeGlobalCount: number;
   requestedEngine: Engine | 'auto';
@@ -227,6 +327,16 @@ export function selectWorkerTarget(params: {
   const disallowed = new Set((poolCfg.disallowedProfiles || []).map((p) => p.trim()));
   const configured = poolCfg.profiles || {};
   const profileMap = new Map(params.allProfiles.map((p) => [p.id, p]));
+
+  let accounts: any[] = [];
+  if (params.capacity) {
+    try {
+      params.capacity.refresh?.();
+      accounts = params.allProfiles.map((p) => params.capacity!.account(p));
+    } catch {
+      accounts = [];
+    }
+  }
 
   const entries =
     params.requestedProfile && params.requestedProfile !== 'auto'
@@ -265,7 +375,21 @@ export function selectWorkerTarget(params: {
       continue;
     }
 
-    const quota = readQuotaView(runtimeProf, params.capacity, now);
+    // Resolve target model FIRST so modelUnavailable and model-scoped quota windows are checked accurately.
+    const targetModel = defaultModelFor(entry, runtimeProf, params.requestedModel);
+    const targetEffort = defaultEffortFor(entry, runtimeProf, params.requestedEffort);
+
+    const quota = evaluateProfileQuotaForModel({
+      profile: runtimeProf,
+      targetModel,
+      accounts,
+      store: params.store,
+      now,
+    });
+    if (quota.modelUnavailable) {
+      blockedReasons.push(`${pid}: model "${targetModel}" unavailable`);
+      continue;
+    }
     if (quota.state === 'auth' || quota.state === 'restricted' || quota.ordinaryUsageAllowed === false) {
       blockedReasons.push(`${pid}: ${quota.state}`);
       continue;
@@ -294,8 +418,8 @@ export function selectWorkerTarget(params: {
         engine: entry.engine,
         profile: runtimeProf,
         profileId: pid,
-        model: defaultModelFor(entry, runtimeProf, params.requestedModel),
-        effort: defaultEffortFor(entry, runtimeProf, params.requestedEffort),
+        model: targetModel,
+        effort: targetEffort,
         maxConcurrent: entry.maxConcurrent,
         weight: entry.weight,
       },
@@ -330,7 +454,7 @@ export function selectWorkerTarget(params: {
 
 /**
  * Enforces a randomized start jitter (`spawnJitterMinMs..spawnJitterMaxMs`) between consecutive
- * launches sharing the same account profile to smooth provider RPM spikes.
+ * provider process launches sharing the same account profile to smooth RPM spikes.
  * Interrupts immediately if the AbortSignal fires (e.g. owner Stop or worker cancel).
  */
 export class ProfileSpawnJitterGate {
@@ -351,7 +475,6 @@ export class ProfileSpawnJitterGate {
     const span = Math.max(0, maxMs - minMs);
     const targetGap = minMs + (span > 0 ? Math.floor(Math.random() * (span + 1)) : 0);
     const waitMs = prev > 0 ? Math.max(0, prev + targetGap - now) : 0;
-    // Reserve the next slot timestamp before awaiting so concurrent spawns stagger cleanly
     this.lastStartAt.set(profileId, now + waitMs);
     if (waitMs <= 0) return;
     if (signal?.aborted) return;

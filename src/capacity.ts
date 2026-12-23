@@ -222,7 +222,7 @@ export function nativeObservation(
         : {}),
   };
 }
-function mergeWindows(base: QuotaWindow[], extra: QuotaWindow[]) {
+export function mergeWindows(base: QuotaWindow[], extra: QuotaWindow[]) {
   // Duration makes primary/seven_day naming differences the same physical window.
   const key = (w: QuotaWindow) =>
     JSON.stringify([w.bucket, w.duration || w.window, w.scopeType, w.scope]);
@@ -243,7 +243,7 @@ function mergeWindows(base: QuotaWindow[], extra: QuotaWindow[]) {
   }
   return [...out.values()];
 }
-function sharedPermission(aliases: any[]) {
+export function sharedPermission(aliases: any[]) {
   return aliases
     .filter((x) => typeof x.ordinaryUsageAllowed === "boolean")
     .sort(

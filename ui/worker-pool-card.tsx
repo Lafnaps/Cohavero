@@ -160,6 +160,7 @@ export function WorkerBatchCard({
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             setOpen((v) => !v);
@@ -177,7 +178,11 @@ export function WorkerBatchCard({
             <span className={'sidecar-audit-timer' + (isLive ? ' live' : '')}>{elapsed}</span>
           )}
         </div>
-        <div className="worker-pool-head-right" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="worker-pool-head-right"
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+        >
           {isLive && post && (
             <button
               type="button"

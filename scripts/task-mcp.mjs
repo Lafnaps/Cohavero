@@ -212,11 +212,11 @@ const tools = [
   {
     name: "start_workers",
     description:
-      "Launch a batch of 1 to 12 ephemeral development workers in one call (isolated git worktrees with server-enforced allowedPaths, optional verifyCommand, and weighted multi-account scheduling from config.json workerPool.profiles). Immediately returns batchId and workerIds; end the current turn with report_task(status='waiting_children') and the manager will automatically wake this lane when the wave finishes.",
+      "Launch a batch of 1 to 12 ephemeral development workers in one call (isolated git worktrees with server-enforced allowedPaths, optional verifyCommand, and weighted multi-account scheduling from config.json workerPool.profiles). Requires a stable idempotency key per batch; immediately returns batchId and workerIds. End the current turn with report_task(status='waiting_children') and the manager will automatically wake this lane when the wave finishes.",
     inputSchema: {
       type: "object",
       properties: {
-        key: { type: "string", description: "Optional stable idempotency key (3-128 chars, e.g. 'wave-1')." },
+        key: { type: "string", minLength: 3, maxLength: 128, description: "Required stable idempotency key (3-128 chars, e.g. 'wave-1'); reuse the same key on retry within the same task." },
         wakeOn: { type: "string", enum: ["all", "each"], description: "Wake policy: 'all' (default, one consolidated wake after all workers finish) or 'each' (incremental wake per worker)." },
         workdir: { type: "string", description: "Optional default absolute path to the repository directory for all workers in the batch." },
         baseRef: { type: "string", description: "Optional default git base ref (default 'HEAD') for worktree workers." },
@@ -237,8 +237,8 @@ const tools = [
               workspace: { type: "string", enum: ["worktree", "read_only"], description: "Isolation mode: 'worktree' (default, isolated git worktree branch) or 'read_only'." },
               workdir: { type: "string", description: "Optional per-worker repository directory override." },
               baseRef: { type: "string", description: "Optional per-worker git base ref override." },
-              allowedPaths: { type: "array", items: { type: "string" }, maxItems: 64, description: "Optional repository-relative path/glob allowlist enforced fail-closed after completion." },
-              verifyCommand: { type: "string", description: "Optional verification command executed automatically inside the worktree after scope verification." },
+              allowedPaths: { type: "array", items: { type: "string" }, maxItems: 64, description: "Optional repository-relative path/glob allowlist enforced fail-closed after completion. For workspace='worktree', an explicit empty array [] is rejected; pass concrete patterns or ['**'] for full-repo access." },
+              verifyCommand: { type: "string", description: "Optional verification command executed automatically inside the worktree after scope verification (worktree mode only)." },
               timeoutSeconds: { type: "integer", minimum: 60, maximum: 3600, description: "Optional per-worker timeout in seconds (60..3600)." },
             },
             required: ["goal"],
@@ -246,18 +246,18 @@ const tools = [
           },
         },
       },
-      required: ["workers"],
+      required: ["key", "workers"],
       additionalProperties: false,
     },
   },
   {
     name: "start_worker",
     description:
-      "Convenience wrapper around start_workers to launch a single ephemeral development worker in an isolated git worktree or read-only directory.",
+      "Convenience wrapper around start_workers to launch a single ephemeral development worker in an isolated git worktree or read-only directory. Requires a stable idempotency key.",
     inputSchema: {
       type: "object",
       properties: {
-        key: { type: "string", description: "Optional stable idempotency key (3-128 chars)." },
+        key: { type: "string", minLength: 3, maxLength: 128, description: "Required stable idempotency key (3-128 chars); reuse on retry within the same task." },
         label: { type: "string", description: "Short human label for this worker." },
         goal: { type: "string", description: "Clear task goal for this worker." },
         prompt: { type: "string", description: "Optional detailed instructions." },
@@ -268,11 +268,11 @@ const tools = [
         workspace: { type: "string", enum: ["worktree", "read_only"] },
         workdir: { type: "string" },
         baseRef: { type: "string" },
-        allowedPaths: { type: "array", items: { type: "string" }, maxItems: 64 },
+        allowedPaths: { type: "array", items: { type: "string" }, maxItems: 64, description: "Optional repository-relative path/glob allowlist; empty array [] is rejected for worktree mode." },
         verifyCommand: { type: "string" },
         timeoutSeconds: { type: "integer", minimum: 60, maximum: 3600 },
       },
-      required: ["goal"],
+      required: ["key", "goal"],
       additionalProperties: false,
     },
   },

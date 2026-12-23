@@ -752,7 +752,8 @@ export async function handleManagerChatControlRoute(
     const workerId = typeof data?.workerId === "string" && data.workerId.trim() ? data.workerId.trim() : undefined;
     const result = await ctx.workerPool.cancelWorker({
       conversationId: id,
-      ...(workerId ? { workerId } : { batchId: parts[4] }),
+      batchId: parts[4],
+      ...(workerId ? { workerId } : {}),
       reason: "Cancelled by owner",
     });
     json(res, 200, {

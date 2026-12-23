@@ -418,6 +418,14 @@ export function normalizeStartWorkersRequest(
           {status: 400, code: 'WORKER_REQUEST_INVALID'},
         );
       }
+      if (workspace === 'worktree' && item.allowedPaths.length === 0) {
+        throw Object.assign(
+          new Error(
+            `workers[${idx}].allowedPaths cannot be empty for workspace="worktree"; specify allowed paths or ["**"] for full repository access`,
+          ),
+          {status: 400, code: 'WORKER_REQUEST_INVALID'},
+        );
+      }
       allowedPaths = Array.from(new Set(item.allowedPaths.map(validateAllowedPathPattern)));
     }
 
@@ -482,16 +490,13 @@ export function normalizeStartWorkersRequest(
     };
   });
 
-  let intentKey = '';
-  if (raw.key !== undefined && raw.key !== null && raw.key !== '') {
-    if (typeof raw.key !== 'string' || !/^[\w.:-]{3,128}$/.test(raw.key.trim())) {
-      throw Object.assign(
-        new Error('key must be 3-128 characters matching [A-Za-z0-9_.:-]'),
-        {status: 400, code: 'WORKER_REQUEST_INVALID'},
-      );
-    }
-    intentKey = raw.key.trim();
+  if (typeof raw.key !== 'string' || !/^[\w.:-]{3,128}$/.test(raw.key.trim())) {
+    throw Object.assign(
+      new Error('A stable idempotency key (3-128 characters matching [A-Za-z0-9_.:-]) is required'),
+      {status: 400, code: 'WORKER_REQUEST_INVALID'},
+    );
   }
+  const intentKey = raw.key.trim();
 
   const hashPayload = {
     wakeOn,
