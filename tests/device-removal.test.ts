@@ -8,8 +8,8 @@ import readline from 'node:readline';
 
 const root=process.env.AW_DEVICE_REMOVAL_ROOT || fileURLToPath(new URL('..',import.meta.url));
 const {taskInstructions}=await import(pathToFileURL(path.join(root,'src/task.ts')).href);
-const instructionTools=['update_task','report_task','list_entities','send_work','get_work','report_work','publish_result','start_audit'].sort();
-const expected=[...instructionTools,'allocate_work_dir','cancel_work','get_audit'].sort();
+const instructionTools=['update_task','report_task','list_entities','send_work','get_work','report_work','publish_result','start_audit','start_workers','get_workers','cancel_worker'].sort();
+const expected=[...instructionTools,'allocate_work_dir','cancel_work','get_audit','start_worker'].sort();
 
 test('ordinary owner and colleague instructions contain no mandatory phone transport',()=>{
   for(const autoContinue of [false,true]) for(const dispatchActivation of [undefined,{workId:'work'}]) {

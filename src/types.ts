@@ -212,6 +212,7 @@ export interface Conversation {
   engineReleaseId?: string;
   activeTaskId?: string;
   activeAudit?: import('./sidecar-audit-schema.ts').ActiveSidecarAuditSummary | null;
+  activeWorkers?: import('./worker-pool-schema.ts').ActiveWorkerPoolSummary | null;
   networkRecovery?: { since: number; attempts: number };
   transientAttempts?: number;
 }
@@ -248,6 +249,7 @@ export interface Message {
     clearedAt: string;
   };
   sidecarAudit?: import('./sidecar-audit-schema.ts').SidecarAuditCardSummary;
+  workerBatch?: import('./worker-pool-schema.ts').WorkerBatchCardSummary;
   selfContinue?: import('./manual-self-continue.ts').SelfContinueReceipt;
   turnProgress?: boolean;
   turnIdentity?: {quality:'adapter_input_id';nativeTurnId:null;adapterTurnId:string;inputId:string};

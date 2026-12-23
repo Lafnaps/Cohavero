@@ -15,6 +15,7 @@ import type {GeminiCliCatalogReader} from './gemini-cli-catalog.ts';
 import type {LiveModelCatalogService} from './live-model-catalog.ts';
 import type {EngineAutoUpdater} from './engine-auto-update.ts';
 import type {SidecarAuditService} from './sidecar-audit.ts';
+import type {WorkerPoolService} from './worker-pool.ts';
 import type {ChatDeltaCache} from './chat-delta.ts';
 import type {StreamingDeltaCoalescer} from './streaming-delta-coalescer.ts';
 import type {NativeBootstrap} from './harness-workflow/native-bootstrap.ts';
@@ -185,6 +186,7 @@ export interface ManagerContext {
   liveModelCatalog: LiveModelCatalogService;
   engineAutoUpdater?: EngineAutoUpdater;
   sidecarAudit?: SidecarAuditService;
+  workerPool?: WorkerPoolService;
   chatDelta: ChatDeltaCache;
   streamingDeltas?: StreamingDeltaCoalescer;
   nativeBootstrap: NativeBootstrap | null;

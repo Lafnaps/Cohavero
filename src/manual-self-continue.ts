@@ -19,8 +19,10 @@ import {SYSTEM_SENDER_HANDOVER} from './system-facts.ts';
 
 export interface SelfContinueReceipt {
   version: 1;
-  kind: 'handover_resume' | 'audit_resume';
+  kind: 'handover_resume' | 'audit_resume' | 'worker_resume';
   auditId?: string;
+  batchId?: string;
+  workerId?: string;
   taskId: string;
   requestedTaskId?: string;
   ownerInputId: string;
@@ -141,11 +143,66 @@ function auditResumeStillAdmissible(
   }
 }
 
+function workerResumeStillAdmissible(
+  store: Store,
+  chatId: string,
+  batchId: string | undefined,
+  mail?: WorkspaceMail,
+): boolean {
+  if (!batchId) return false;
+  try {
+    const row = store.db
+      .prepare(
+        'SELECT status, wake_state, stop_revision, created_at, project_id, task_id FROM worker_batches WHERE id = ? AND conversation_id = ?',
+      )
+      .get(batchId, chatId) as
+      | {
+          status: string;
+          wake_state: string;
+          stop_revision: string | null;
+          created_at: string;
+          project_id: string;
+          task_id: string | null;
+        }
+      | undefined;
+    if (!row) return false;
+    if (row.status === 'cancelled') return false;
+    if (row.wake_state === 'skipped' || row.wake_state === 'none') return false;
+    const chat = store.get(chatId);
+    let activeTask: {continuationAuth?: {stopRevision?: string | null; revokedReason?: string}} | undefined;
+    if (row.task_id) {
+      try {
+        activeTask = mail ? mail.get(row.task_id) : readWork(store, row.task_id);
+      } catch {}
+    }
+    const currentStopRev = computeFallbackStopRevision(store, chat);
+    const fresh = isAuditWakeFreshAgainstStop(
+      store,
+      chat,
+      activeTask,
+      {
+        stopRevision: row.stop_revision,
+        startedAt: row.created_at,
+        projectId: row.project_id,
+      },
+      currentStopRev,
+    );
+    return fresh.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function reconcileRetiredSelfContinue(store: Store, chatId: string): void {
   try {
     const queuedResumes = store
       .queuedMessages(chatId)
-      .filter((m) => m.selfContinue?.kind === 'handover_resume' || m.selfContinue?.kind === 'audit_resume');
+      .filter(
+        (m) =>
+          m.selfContinue?.kind === 'handover_resume' ||
+          m.selfContinue?.kind === 'audit_resume' ||
+          m.selfContinue?.kind === 'worker_resume',
+      );
     if (queuedResumes.length === 0) return;
     const chat = store.get(chatId);
     const activeTaskId = chat.activeTaskId || '';
@@ -153,8 +210,8 @@ export function reconcileRetiredSelfContinue(store: Store, chatId: string): void
     for (const m of queuedResumes) {
       const receipt = m.selfContinue!;
       const taskChanged = (receipt.taskId || '') !== activeTaskId;
-      // Only handover_resume retires on latestOwner advance; audit_resume stays valid while its
-      // exact active task is still running (so a mid-audit question from the owner never drops the verdict).
+      // Only handover_resume retires on latestOwner advance; audit_resume and worker_resume stay
+      // valid while their exact active task is still running.
       const ownerChanged =
         receipt.kind === 'handover_resume' &&
         !!receipt.ownerInputId &&
@@ -163,7 +220,10 @@ export function reconcileRetiredSelfContinue(store: Store, chatId: string): void
       const auditRetired =
         receipt.kind === 'audit_resume' &&
         (!receipt.taskId || !receipt.auditId || !auditResumeStillAdmissible(store, chatId, receipt.auditId));
-      if (taskChanged || ownerChanged || auditRetired) {
+      const workerRetired =
+        receipt.kind === 'worker_resume' &&
+        (!receipt.taskId || !receipt.batchId || !workerResumeStillAdmissible(store, chatId, receipt.batchId));
+      if (taskChanged || ownerChanged || auditRetired || workerRetired) {
         store.patchMessage(m.id, {status: 'cancelled'});
       }
     }
@@ -178,7 +238,12 @@ export function validateManualSelfContinue(
   _expectedActiveGeneration?: () => string | null,
 ): boolean {
   const receipt = m.selfContinue;
-  if (!receipt || (receipt.kind !== 'handover_resume' && receipt.kind !== 'audit_resume')) return false;
+  if (
+    !receipt ||
+    (receipt.kind !== 'handover_resume' && receipt.kind !== 'audit_resume' && receipt.kind !== 'worker_resume')
+  ) {
+    return false;
+  }
   const chat = store.get(m.conversationId);
   if (chat.ownerStop?.stopped || chat.status === 'paused_by_owner' || isProjectStopped?.(chat)) return false;
   if (
@@ -192,6 +257,25 @@ export function validateManualSelfContinue(
     if (!receipt.taskId || !receipt.auditId) return false;
     if (receipt.taskId !== (chat.activeTaskId || '')) return false;
     if (!auditResumeStillAdmissible(store, m.conversationId, receipt.auditId, mail)) return false;
+    try {
+      const w = mail.get(receipt.taskId);
+      if (
+        !w ||
+        w.origin !== 'chat' ||
+        w.conversationId !== m.conversationId ||
+        ['completed', 'cancelled'].includes(w.status)
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+  if (receipt.kind === 'worker_resume') {
+    if (!receipt.taskId || !receipt.batchId) return false;
+    if (receipt.taskId !== (chat.activeTaskId || '')) return false;
+    if (!workerResumeStillAdmissible(store, m.conversationId, receipt.batchId, mail)) return false;
     try {
       const w = mail.get(receipt.taskId);
       if (

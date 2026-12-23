@@ -21,6 +21,7 @@ export type MessageOriginCode =
   | 'update_continuation'
   | 'handover_continuation'
   | 'audit_continuation'
+  | 'worker_continuation'
   | 'acceptance_continuation'
   | 'mail_assignment'
   | 'mail_result'
@@ -69,6 +70,7 @@ export const SYSTEM_SENDER_TASK = 'AgentWorkspace · task';
 export const SYSTEM_SENDER_UPDATE = 'AgentWorkspace · update';
 export const SYSTEM_SENDER_HANDOVER = 'AgentWorkspace · handover';
 export const SYSTEM_SENDER_AUDIT = 'AgentWorkspace · audit';
+export const SYSTEM_SENDER_WORKERS = 'AgentWorkspace · workers';
 export const SYSTEM_SENDER_ACCEPTANCE = 'AgentWorkspace · acceptance';
 
 // Native English canonical operational error/event strings for new producers.
@@ -87,6 +89,7 @@ const VALID_CODES_BY_KIND: Readonly<Record<SystemFactKind, ReadonlySet<string>>>
     'update_continuation',
     'handover_continuation',
     'audit_continuation',
+    'worker_continuation',
     'acceptance_continuation',
     'mail_assignment',
     'mail_result',
@@ -478,6 +481,7 @@ export function resolveMessageOriginCode(
     if (m.sender === SYSTEM_SENDER_UPDATE) return 'update_continuation';
     if (m.sender === SYSTEM_SENDER_HANDOVER) return 'handover_continuation';
     if (m.sender === SYSTEM_SENDER_AUDIT) return 'audit_continuation';
+    if (m.sender === SYSTEM_SENDER_WORKERS) return 'worker_continuation';
     if (m.sender === SYSTEM_SENDER_ACCEPTANCE) return 'acceptance_continuation';
   }
   if (db) {

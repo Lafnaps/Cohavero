@@ -15,6 +15,7 @@ import { useBoundConversationSession } from "./use-bound-conversation-session";
 import { PendingInputsSection } from "./pending-input";
 import { useChatReadReceipts } from "./chat-read-receipt";
 import { AuditCard } from "./audit-card";
+import { WorkerBatchCard } from "./worker-pool-card";
 import { WorkElapsed } from "./work-elapsed";
 import { ExecutionClock } from "./execution-clock";
 import { ScrollToBottomButton, scrollElementToBottom } from "./scroll-to-bottom";
@@ -276,6 +277,9 @@ export const SplitPane = React.memo(function SplitPane({
     return messages.map((m: any) => {
       if (m.role === "system" && m.sidecarAudit?.auditId) {
         return <article key={m.id} data-message-id={m.id}><AuditCard value={m.sidecarAudit} chatId={chatId} post={post} /></article>;
+      }
+      if (m.role === "system" && m.workerBatch?.batchId) {
+        return <article key={m.id} data-message-id={m.id}><WorkerBatchCard value={m.workerBatch} chatId={chatId} post={post} /></article>;
       }
       const presentation = messagePresentation(m, assistantLabel, recipientSlug, recipientAliases, { recipientEntityId: lanePres.entityId, resolveAuthor });
       return (

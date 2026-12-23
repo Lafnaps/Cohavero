@@ -524,6 +524,10 @@ async function checkConversationIdleForHygiene(
   if (audit && (audit.status === 'running' || audit.status === 'stopping')) {
     return `audit_${audit.status}`;
   }
+  const workers = ctx.workerPool?.activeSummaryForConversation(c.id);
+  if (workers && (workers.status === 'running' || workers.status === 'stopping')) {
+    return `workers_${workers.status}`;
+  }
   const obs = await ctx.sessions.currentSessionForConversation(c, true, false, {
     ignoreOwnChanging: ignoreChanging,
     observeExternalProcesses: true,

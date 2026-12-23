@@ -1,0 +1,596 @@
+import {createHash} from 'node:crypto';
+import type {DatabaseSync} from 'node:sqlite';
+import type {Engine} from './types.ts';
+import {redactAuditSecrets} from './sidecar-audit-schema.ts';
+
+export type WorkerRunStatus =
+  | 'queued'
+  | 'running'
+  | 'stopping'
+  | 'completed'
+  | 'scope_violation'
+  | 'verify_failed'
+  | 'failed'
+  | 'cancelled'
+  | 'timeout';
+
+export type WorkerBatchStatus =
+  | 'running'
+  | 'stopping'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export type WorkerWorkspaceMode = 'worktree' | 'read_only';
+export type WorkerWakeMode = 'all' | 'each';
+export type WorkerWakeState = 'none' | 'pending' | 'delivered' | 'skipped';
+
+export interface StartWorkerItemRequest {
+  label?: string;
+  goal: string;
+  prompt?: string;
+  engine?: Engine | 'auto';
+  profile?: string;
+  model?: string;
+  effort?: string;
+  workspace?: WorkerWorkspaceMode;
+  workdir?: string;
+  baseRef?: string;
+  allowedPaths?: string[];
+  verifyCommand?: string;
+  timeoutSeconds?: number;
+}
+
+export interface StartWorkersBatchRequest {
+  key?: string;
+  wakeOn?: WorkerWakeMode;
+  workdir?: string;
+  baseRef?: string;
+  workers: StartWorkerItemRequest[];
+}
+
+export interface WorkerVerifyResult {
+  command: string;
+  exitCode: number | null;
+  exitSignal: string | null;
+  timedOut: boolean;
+  aborted: boolean;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface WorkerRunRecord {
+  id: string;
+  batchId: string;
+  conversationId: string;
+  projectId: string;
+  taskId: string | null;
+  label: string;
+  workspaceMode: WorkerWorkspaceMode;
+  baseWorkdir: string;
+  worktreePath: string | null;
+  branchName: string | null;
+  baseRef: string | null;
+  commitSha: string | null;
+  engine: Engine | null;
+  profile: string | null;
+  model: string | null;
+  effort: string;
+  status: WorkerRunStatus;
+  allowedPaths: string[];
+  changedFiles: string[];
+  scopeViolations: string[];
+  diffStat: string;
+  verifyCommand: string | null;
+  verifyResult: WorkerVerifyResult | null;
+  summary: string;
+  errorMessage: string | null;
+  transcriptAttachmentId: string | null;
+  request: StartWorkerItemRequest;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface WorkerBatchRecord {
+  id: string;
+  conversationId: string;
+  projectId: string;
+  taskId: string | null;
+  ownerInputId: string | null;
+  intentKey: string;
+  requestHash: string;
+  wakeOn: WorkerWakeMode;
+  status: WorkerBatchStatus;
+  stopRevision: string | null;
+  cardMessageId: string | null;
+  wakeState: WorkerWakeState;
+  notifiedWorkerIds: string[];
+  totalCount: number;
+  completedCount: number;
+  failedCount: number;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface WorkerCardItemSummary {
+  workerId: string;
+  label: string;
+  workspace: WorkerWorkspaceMode;
+  status: WorkerRunStatus;
+  engine: Engine | null;
+  profile: string | null;
+  model: string | null;
+  branch: string | null;
+  commitSha: string | null;
+  changedFilesCount: number;
+  scopeViolationsCount: number;
+  verifyOk: boolean | null;
+  summary: string;
+  errorMessage: string | null;
+  transcriptAttachmentId: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface WorkerBatchCardSummary {
+  version: 1;
+  batchId: string;
+  wakeOn: WorkerWakeMode;
+  status: WorkerBatchStatus;
+  total: number;
+  completed: number;
+  running: number;
+  queued: number;
+  failed: number;
+  cancelled: number;
+  workers: WorkerCardItemSummary[];
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface ActiveWorkerPoolSummary {
+  batchId: string;
+  status: 'running' | 'stopping';
+  total: number;
+  completed: number;
+  running: number;
+  queued: number;
+  failed: number;
+  startedAt: string;
+}
+
+export const MAX_WORKERS_PER_BATCH = 12;
+export const DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL = 12;
+export const DEFAULT_WORKER_TIMEOUT_SECONDS = 900;
+export const MIN_WORKER_TIMEOUT_SECONDS = 60;
+export const MAX_WORKER_TIMEOUT_SECONDS = 3600;
+export const DEFAULT_SPAWN_JITTER_MIN_MS = 1000;
+export const DEFAULT_SPAWN_JITTER_MAX_MS = 3000;
+export const MAX_WORKER_ALLOWED_PATHS = 64;
+export const MAX_WORKER_GOAL_CHARS = 4000;
+export const MAX_WORKER_PROMPT_CHARS = 32000;
+export const MAX_WORKER_VERIFY_CMD_CHARS = 1000;
+export const MAX_WORKER_TRANSCRIPT_BYTES = 256 * 1024;
+export const MAX_WORKER_SUMMARY_CHARS = 2400;
+
+export const TERMINAL_WORKER_STATUSES: ReadonlySet<WorkerRunStatus> = new Set([
+  'completed',
+  'scope_violation',
+  'verify_failed',
+  'failed',
+  'cancelled',
+  'timeout',
+]);
+
+export function isTerminalWorkerStatus(status: WorkerRunStatus): boolean {
+  return TERMINAL_WORKER_STATUSES.has(status);
+}
+
+export function redactWorkerSecrets(text: string): string {
+  return redactAuditSecrets(text);
+}
+
+export function installWorkerPoolSchema(db: DatabaseSync): void {
+  const hasBatches = !!db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_batches'")
+    .get();
+  if (!hasBatches) {
+    db.exec(`CREATE TABLE IF NOT EXISTS worker_batches(
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT,
+      owner_input_id TEXT,
+      intent_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      wake_on TEXT NOT NULL DEFAULT 'all',
+      status TEXT NOT NULL,
+      stop_revision TEXT,
+      card_message_id TEXT,
+      wake_state TEXT NOT NULL DEFAULT 'none',
+      notified_worker_ids_json TEXT NOT NULL DEFAULT '[]',
+      total_count INTEGER NOT NULL DEFAULT 0,
+      completed_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      finished_at TEXT
+    );`);
+  }
+  const hasRuns = !!db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_runs'")
+    .get();
+  if (!hasRuns) {
+    db.exec(`CREATE TABLE IF NOT EXISTS worker_runs(
+      id TEXT PRIMARY KEY,
+      batch_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_id TEXT,
+      label TEXT NOT NULL,
+      workspace_mode TEXT NOT NULL,
+      base_workdir TEXT NOT NULL,
+      worktree_path TEXT,
+      branch_name TEXT,
+      base_ref TEXT,
+      commit_sha TEXT,
+      engine TEXT,
+      profile TEXT,
+      model TEXT,
+      effort TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL,
+      allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+      changed_files_json TEXT NOT NULL DEFAULT '[]',
+      scope_violations_json TEXT NOT NULL DEFAULT '[]',
+      diff_stat TEXT NOT NULL DEFAULT '',
+      verify_command TEXT,
+      verify_result_json TEXT,
+      summary TEXT NOT NULL DEFAULT '',
+      error_message TEXT,
+      transcript_attachment_id TEXT,
+      request_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT
+    );`);
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_batches_conv_key
+      ON worker_batches(conversation_id, intent_key);
+    CREATE INDEX IF NOT EXISTS idx_worker_batches_conv_created
+      ON worker_batches(conversation_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_worker_batches_wake
+      ON worker_batches(wake_state, status);
+    CREATE INDEX IF NOT EXISTS idx_worker_runs_batch
+      ON worker_runs(batch_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_worker_runs_conv
+      ON worker_runs(conversation_id, created_at DESC);
+  `);
+}
+
+export interface NormalizedWorkerItemRequest {
+  label: string;
+  goal: string;
+  prompt: string;
+  engine: Engine | 'auto';
+  profile: string;
+  model: string;
+  effort: string;
+  workspace: WorkerWorkspaceMode;
+  workdir: string;
+  baseRef: string;
+  allowedPaths: string[];
+  verifyCommand: string | null;
+  timeoutSeconds: number;
+}
+
+export interface NormalizedWorkersBatchRequest {
+  intentKey: string;
+  requestHash: string;
+  wakeOn: WorkerWakeMode;
+  workdir: string;
+  baseRef: string;
+  workers: NormalizedWorkerItemRequest[];
+}
+
+function sanitizeLabel(raw: unknown, index: number): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  const cleaned = s.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 64);
+  return cleaned || `worker-${index + 1}`;
+}
+
+function validateAllowedPathPattern(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('allowedPaths entries must be strings'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
+  const normalized = raw.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+  if (!normalized || normalized.length > 260 || /[\x00-\x1f\x7f]/.test(normalized)) {
+    throw Object.assign(new Error(`Invalid allowedPaths entry: ${JSON.stringify(raw)}`), {
+      status: 400,
+      code: 'WORKER_REQUEST_INVALID',
+    });
+  }
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+    throw Object.assign(new Error(`allowedPaths must be repository-relative, got: ${normalized}`), {
+      status: 400,
+      code: 'WORKER_REQUEST_INVALID',
+    });
+  }
+  if (normalized.split('/').some((seg) => seg === '..')) {
+    throw Object.assign(new Error(`allowedPaths cannot contain parent traversal '..': ${normalized}`), {
+      status: 400,
+      code: 'WORKER_REQUEST_INVALID',
+    });
+  }
+  return normalized;
+}
+
+export function validateBaseRefFormat(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === '') return 'HEAD';
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('baseRef must be a string'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
+  const ref = raw.trim();
+  if (!ref) return 'HEAD';
+  if (ref.length > 160 || ref.startsWith('-') || !/^[A-Za-z0-9._/@^{}~-]+$/.test(ref) || ref.includes('..')) {
+    throw Object.assign(new Error(`Invalid git baseRef: ${ref}`), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
+  return ref;
+}
+
+export function normalizeStartWorkersRequest(
+  raw: StartWorkersBatchRequest,
+  defaultTimeoutSeconds = DEFAULT_WORKER_TIMEOUT_SECONDS,
+): NormalizedWorkersBatchRequest {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw Object.assign(new Error('Request body must be an object'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
+  if (!Array.isArray(raw.workers) || raw.workers.length < 1 || raw.workers.length > MAX_WORKERS_PER_BATCH) {
+    throw Object.assign(
+      new Error(`workers must be an array of 1 to ${MAX_WORKERS_PER_BATCH} items`),
+      {status: 400, code: 'WORKER_REQUEST_INVALID'},
+    );
+  }
+  const wakeOn: WorkerWakeMode = raw.wakeOn === undefined ? 'all' : raw.wakeOn;
+  if (wakeOn !== 'all' && wakeOn !== 'each') {
+    throw Object.assign(new Error('wakeOn must be "all" or "each"'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
+  const batchWorkdir = typeof raw.workdir === 'string' ? raw.workdir.trim() : '';
+  const batchBaseRef = validateBaseRefFormat(raw.baseRef);
+
+  const workers: NormalizedWorkerItemRequest[] = raw.workers.map((item, idx) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw Object.assign(new Error(`workers[${idx}] must be an object`), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+    }
+    const goal = typeof item.goal === 'string' ? item.goal.trim() : '';
+    if (!goal || goal.length > MAX_WORKER_GOAL_CHARS) {
+      throw Object.assign(
+        new Error(`workers[${idx}].goal is required and must be <= ${MAX_WORKER_GOAL_CHARS} characters`),
+        {status: 400, code: 'WORKER_REQUEST_INVALID'},
+      );
+    }
+    const prompt = typeof item.prompt === 'string' ? item.prompt.trim() : '';
+    if (prompt.length > MAX_WORKER_PROMPT_CHARS) {
+      throw Object.assign(
+        new Error(`workers[${idx}].prompt must be <= ${MAX_WORKER_PROMPT_CHARS} characters`),
+        {status: 400, code: 'WORKER_REQUEST_INVALID'},
+      );
+    }
+    const engine = item.engine === undefined ? 'auto' : item.engine;
+    if (!['auto', 'codex', 'gemini', 'claude'].includes(engine)) {
+      throw Object.assign(new Error(`workers[${idx}].engine must be auto, codex, gemini, or claude`), {
+        status: 400,
+        code: 'WORKER_REQUEST_INVALID',
+      });
+    }
+    const profile = typeof item.profile === 'string' && item.profile.trim() ? item.profile.trim() : 'auto';
+    if (profile.length > 64 || /[\x00-\x1f\x7f]/.test(profile)) {
+      throw Object.assign(new Error(`workers[${idx}].profile is invalid`), {
+        status: 400,
+        code: 'WORKER_REQUEST_INVALID',
+      });
+    }
+    const model = typeof item.model === 'string' ? item.model.trim().slice(0, 128) : '';
+    const effort = typeof item.effort === 'string' ? item.effort.trim().toLowerCase() : '';
+    if (effort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
+      throw Object.assign(new Error(`workers[${idx}].effort must be low, medium, high, xhigh, or max`), {
+        status: 400,
+        code: 'WORKER_REQUEST_INVALID',
+      });
+    }
+    const workspace: WorkerWorkspaceMode = item.workspace === undefined ? 'worktree' : item.workspace;
+    if (workspace !== 'worktree' && workspace !== 'read_only') {
+      throw Object.assign(new Error(`workers[${idx}].workspace must be "worktree" or "read_only"`), {
+        status: 400,
+        code: 'WORKER_REQUEST_INVALID',
+      });
+    }
+    const workdir = typeof item.workdir === 'string' && item.workdir.trim() ? item.workdir.trim() : batchWorkdir;
+    const baseRef = item.baseRef !== undefined ? validateBaseRefFormat(item.baseRef) : batchBaseRef;
+
+    let allowedPaths: string[] = [];
+    if (item.allowedPaths !== undefined) {
+      if (!Array.isArray(item.allowedPaths) || item.allowedPaths.length > MAX_WORKER_ALLOWED_PATHS) {
+        throw Object.assign(
+          new Error(`workers[${idx}].allowedPaths must be an array of up to ${MAX_WORKER_ALLOWED_PATHS} entries`),
+          {status: 400, code: 'WORKER_REQUEST_INVALID'},
+        );
+      }
+      allowedPaths = Array.from(new Set(item.allowedPaths.map(validateAllowedPathPattern)));
+    }
+
+    let verifyCommand: string | null = null;
+    if (item.verifyCommand !== undefined && item.verifyCommand !== null) {
+      if (typeof item.verifyCommand !== 'string') {
+        throw Object.assign(new Error(`workers[${idx}].verifyCommand must be a string`), {
+          status: 400,
+          code: 'WORKER_REQUEST_INVALID',
+        });
+      }
+      const trimmed = item.verifyCommand.trim();
+      if (trimmed.length > MAX_WORKER_VERIFY_CMD_CHARS || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(trimmed)) {
+        throw Object.assign(new Error(`workers[${idx}].verifyCommand is invalid or too long`), {
+          status: 400,
+          code: 'WORKER_REQUEST_INVALID',
+        });
+      }
+      if (trimmed) {
+        if (workspace !== 'worktree') {
+          throw Object.assign(
+            new Error(`workers[${idx}].verifyCommand is only permitted with workspace="worktree"`),
+            {status: 400, code: 'WORKER_REQUEST_INVALID'},
+          );
+        }
+        verifyCommand = trimmed;
+      }
+    }
+
+    let timeoutSeconds = defaultTimeoutSeconds;
+    if (item.timeoutSeconds !== undefined) {
+      if (
+        typeof item.timeoutSeconds !== 'number' ||
+        !Number.isSafeInteger(item.timeoutSeconds) ||
+        item.timeoutSeconds < MIN_WORKER_TIMEOUT_SECONDS ||
+        item.timeoutSeconds > MAX_WORKER_TIMEOUT_SECONDS
+      ) {
+        throw Object.assign(
+          new Error(
+            `workers[${idx}].timeoutSeconds must be an integer between ${MIN_WORKER_TIMEOUT_SECONDS} and ${MAX_WORKER_TIMEOUT_SECONDS}`,
+          ),
+          {status: 400, code: 'WORKER_REQUEST_INVALID'},
+        );
+      }
+      timeoutSeconds = item.timeoutSeconds;
+    }
+
+    return {
+      label: sanitizeLabel(item.label, idx),
+      goal,
+      prompt,
+      engine,
+      profile,
+      model,
+      effort,
+      workspace,
+      workdir,
+      baseRef,
+      allowedPaths,
+      verifyCommand,
+      timeoutSeconds,
+    };
+  });
+
+  let intentKey = '';
+  if (raw.key !== undefined && raw.key !== null && raw.key !== '') {
+    if (typeof raw.key !== 'string' || !/^[\w.:-]{3,128}$/.test(raw.key.trim())) {
+      throw Object.assign(
+        new Error('key must be 3-128 characters matching [A-Za-z0-9_.:-]'),
+        {status: 400, code: 'WORKER_REQUEST_INVALID'},
+      );
+    }
+    intentKey = raw.key.trim();
+  }
+
+  const hashPayload = {
+    wakeOn,
+    workdir: batchWorkdir,
+    baseRef: batchBaseRef,
+    workers,
+  };
+  const requestHash = createHash('sha256').update(JSON.stringify(hashPayload), 'utf8').digest('hex');
+
+  return {
+    intentKey,
+    requestHash,
+    wakeOn,
+    workdir: batchWorkdir,
+    baseRef: batchBaseRef,
+    workers,
+  };
+}
+
+export function deriveBatchStatus(workers: readonly Pick<WorkerRunRecord, 'status'>[]): {
+  status: WorkerBatchStatus;
+  total: number;
+  completed: number;
+  running: number;
+  queued: number;
+  failed: number;
+  cancelled: number;
+} {
+  let completed = 0;
+  let running = 0;
+  let queued = 0;
+  let stopping = 0;
+  let failed = 0;
+  let cancelled = 0;
+
+  for (const w of workers) {
+    if (w.status === 'completed') completed++;
+    else if (w.status === 'running') running++;
+    else if (w.status === 'queued') queued++;
+    else if (w.status === 'stopping') stopping++;
+    else if (w.status === 'cancelled') cancelled++;
+    else failed++;
+  }
+
+  const total = workers.length;
+  let status: WorkerBatchStatus;
+  if (running > 0 || queued > 0) {
+    status = stopping > 0 && running === 0 && queued === 0 ? 'stopping' : 'running';
+  } else if (stopping > 0) {
+    status = 'stopping';
+  } else if (completed === total) {
+    status = 'completed';
+  } else if (cancelled === total) {
+    status = 'cancelled';
+  } else if (completed > 0) {
+    status = 'partial';
+  } else {
+    status = 'failed';
+  }
+
+  return {status, total, completed, running: running + stopping, queued, failed, cancelled};
+}
+
+export function buildWorkerBatchCardSummary(
+  batch: WorkerBatchRecord,
+  workers: readonly WorkerRunRecord[],
+): WorkerBatchCardSummary {
+  const counts = deriveBatchStatus(workers);
+  return {
+    version: 1,
+    batchId: batch.id,
+    wakeOn: batch.wakeOn,
+    status: batch.status,
+    total: counts.total,
+    completed: counts.completed,
+    running: counts.running,
+    queued: counts.queued,
+    failed: counts.failed,
+    cancelled: counts.cancelled,
+    workers: workers.map((w) => ({
+      workerId: w.id,
+      label: w.label,
+      workspace: w.workspaceMode,
+      status: w.status,
+      engine: w.engine,
+      profile: w.profile,
+      model: w.model,
+      branch: w.branchName,
+      commitSha: w.commitSha,
+      changedFilesCount: w.changedFiles.length,
+      scopeViolationsCount: w.scopeViolations.length,
+      verifyOk: w.verifyResult ? w.verifyResult.exitCode === 0 && !w.verifyResult.timedOut && !w.verifyResult.aborted : null,
+      summary: w.summary.slice(0, 400),
+      errorMessage: w.errorMessage,
+      transcriptAttachmentId: w.transcriptAttachmentId,
+      startedAt: w.startedAt,
+      finishedAt: w.finishedAt,
+    })),
+    createdAt: batch.createdAt,
+    finishedAt: batch.finishedAt,
+  };
+}

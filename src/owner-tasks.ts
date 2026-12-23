@@ -157,11 +157,16 @@ export class OwnerTasks {
       m?.selfContinue?.kind === 'audit_resume' &&
       Boolean(m.selfContinue.taskId) &&
       Boolean(m.selfContinue.auditId);
+    const isVerifiedWorkerResume =
+      m?.role === 'system' &&
+      m?.selfContinue?.kind === 'worker_resume' &&
+      Boolean(m.selfContinue.taskId) &&
+      Boolean(m.selfContinue.batchId);
     if (
       !m ||
       m.workId ||
       m.purpose === 'dispatcher_bootstrap' ||
-      (m.sender && !m.sender.startsWith('AgentWorkspace') && !isVerifiedAuditResume)
+      (m.sender && !m.sender.startsWith('AgentWorkspace') && !isVerifiedAuditResume && !isVerifiedWorkerResume)
     ) {
       return;
     }
@@ -177,6 +182,17 @@ export class OwnerTasks {
         .prepare("SELECT 1 FROM audit_runs WHERE id = ? AND conversation_id = ? AND task_id = ? AND initiator = 'agent'")
         .get(sc.auditId, chat, sc.taskId);
       if (!auditRow) return;
+    }
+    if (m.selfContinue?.kind === 'worker_resume') {
+      const sc = m.selfContinue;
+      const activeId = this.store.get(chat).activeTaskId || '';
+      if (!sc.taskId || !sc.batchId || sc.taskId !== activeId) return;
+      const target = this.find(chat, sc.taskId);
+      if (!target || ['completed', 'cancelled'].includes(target.status)) return;
+      const batchRow = this.store.db
+        .prepare('SELECT 1 FROM worker_batches WHERE id = ? AND conversation_id = ? AND task_id = ?')
+        .get(sc.batchId, chat, sc.taskId);
+      if (!batchRow) return;
     }
 
     let w = m.taskId ? this.find(chat, m.taskId) : this.current(chat);

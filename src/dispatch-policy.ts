@@ -26,6 +26,7 @@ export function isExplicitlyAdmittedManualInput(
     !!input.parentWake ||
     input.selfContinue?.kind === 'handover_resume' ||
     input.selfContinue?.kind === 'audit_resume' ||
+    input.selfContinue?.kind === 'worker_resume' ||
     (!!input.taskDispatch && store.inputDispatchAllowed(input)) ||
     autoAdmittedInput(store.db, input)
   );

@@ -63,6 +63,7 @@ import { createTurnEngine } from "./manager-turn-engine.ts";
 import { handleManagerWorkspaceRoute } from "./manager-workspace-routes.ts";
 import { handleManagerChatRoute } from "./manager-chat-routes.ts";
 import { SidecarAuditService } from "./sidecar-audit.ts";
+import { WorkerPoolService } from "./worker-pool.ts";
 import { startHygieneDriftObserver } from "./hygiene-audit.ts";
 import { recordNativeWriterHold, type RunConflictErrorInput } from "./progress-events.ts";
 
@@ -555,6 +556,7 @@ const ctx: ManagerContext = {
       if (conv.project === project) {
         ownerTasks.disposition.revokeContinuation(conv.id, "project_stop");
         void ctx.sidecarAudit?.cancelForConversation(conv.id, "Project paused by owner");
+        void ctx.workerPool?.cancelForConversation(conv.id, "Project paused by owner");
       }
     }
   },
@@ -609,11 +611,22 @@ const sidecarAudit = new SidecarAuditService({
   stopRevision: (c) => continuationStopRevision(c),
   notify,
   event,
+  maxConcurrentGlobal: cfg.auditMaxConcurrentGlobal ?? 4,
   triggerPump: (cid) => {
     setImmediate(() => void ctx.turnEngine?.pump(cid));
   },
 });
 ctx.sidecarAudit = sidecarAudit;
+const workerPool = new WorkerPoolService({
+  cfg, store, workspaceMail, ownerTasks, capacity,
+  allProfiles: () => profiles(cfg),
+  isLaneStopped: (c) => !!laneStopDecision(c, true),
+  isProjectStopped,
+  stopRevision: (c) => continuationStopRevision(c),
+  notify, event,
+  triggerPump: (cid) => { setImmediate(() => void ctx.turnEngine?.pump(cid)); },
+});
+ctx.workerPool = workerPool;
 
 const taskDispositionGuards = {
   isProjectStopped,
@@ -621,7 +634,8 @@ const taskDispositionGuards = {
   isHandoverFrozen: () => state.handoverFrozen,
   isConversationBusy: (cid: string) => lanes.isRuntimeBusy(cid),
   hasPendingRequests: (cid: string) => lanes.hasPendingRequests(cid),
-  hasActiveAudits: (cid: string, taskId?: string) => sidecarAudit.hasActiveForConversation(cid, taskId),
+  hasActiveAudits: (cid: string, taskId?: string) =>
+    sidecarAudit.hasActiveForConversation(cid, taskId) || workerPool.hasActiveForConversation(cid, taskId),
   laneStopped: (c: Conversation) => !!laneStopDecision(c, true),
   getMessage: (msgId: string) => store.message(msgId),
 };
@@ -657,6 +671,7 @@ ctx.accountOps = createAccountOps(ctx);
 ctx.reconciler = createReconciler(ctx);
 ctx.reconciler.reconcileOnStartup();
 sidecarAudit.reconcileStaleOnStartup();
+workerPool.reconcileStaleOnStartup();
 const engineAutomation = attachManagerEngineAutomation(ctx);
 
 const harnessDeps = {
@@ -757,6 +772,7 @@ setInterval(() => {
   void dispatcher.tick();
   void ctx.dispatch.workspaceTick();
   sidecarAudit.tickRecovery();
+  workerPool.tickRecovery();
 }, 3000).unref();
 store.pruneActivity();
 setInterval(() => {

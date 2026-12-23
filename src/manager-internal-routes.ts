@@ -187,6 +187,7 @@ export async function handleManagerInternalRoute(
       state.backupRunning ||
       backupScheduler.busy ||
       ctx.sidecarAudit?.hasActiveAudits() ||
+      ctx.workerPool?.hasActiveWorkers() ||
       accountResets.busy.size ||
       quotaRefresh.busy.size
     ) {
@@ -1032,6 +1033,96 @@ export async function handleManagerInternalRoute(
         errorMessage: rec.errorMessage,
         startedAt: rec.startedAt,
         finishedAt: rec.finishedAt,
+      });
+      return true;
+    }
+    if (parts[3] === 'start_workers' || parts[3] === 'start_worker') {
+      if (!ctx.workerPool) {
+        throw Object.assign(new Error('Worker pool service is unavailable'), {status: 503});
+      }
+      const reqPayload =
+        parts[3] === 'start_worker'
+          ? {
+              key: data.key,
+              wakeOn: 'all' as const,
+              workdir: data.workdir,
+              baseRef: data.baseRef,
+              workers: [
+                {
+                  label: data.label,
+                  goal: data.goal,
+                  prompt: data.prompt,
+                  engine: data.engine,
+                  profile: data.profile,
+                  model: data.model,
+                  effort: data.effort,
+                  workspace: data.workspace,
+                  workdir: data.workdir,
+                  baseRef: data.baseRef,
+                  allowedPaths: data.allowedPaths,
+                  verifyCommand: data.verifyCommand,
+                  timeoutSeconds: data.timeoutSeconds,
+                },
+              ],
+            }
+          : data;
+      const {batch, workers, duplicate} = await ctx.workerPool.startBatch({
+        conversationId: id,
+        request: reqPayload,
+      });
+      const view = ctx.workerPool.formatBatchView(batch, workers);
+      json(res, duplicate ? 200 : 202, {
+        ...view,
+        ...(parts[3] === 'start_worker' && workers[0] ? {workerId: workers[0].id} : {}),
+        duplicate,
+        note:
+          'Workers started asynchronously. End the current turn with agent_workspace.report_task(status="waiting_children", summary="..."); the manager will automatically wake this lane with structured results.',
+      });
+      return true;
+    }
+    if (parts[3] === 'get_workers') {
+      if (!ctx.workerPool) {
+        throw Object.assign(new Error('Worker pool service is unavailable'), {status: 503});
+      }
+      const workerId = typeof data.workerId === 'string' ? data.workerId.trim() : '';
+      const batchId = typeof data.batchId === 'string' ? data.batchId.trim() : '';
+      if (workerId) {
+        const w = ctx.workerPool.getWorker(workerId, id);
+        if (!w) throw Object.assign(new Error('Worker not found in this chat'), {status: 404});
+        const b = ctx.workerPool.getBatch(w.batchId, id);
+        json(res, 200, {
+          batchId: w.batchId,
+          batchStatus: b?.status ?? null,
+          worker: ctx.workerPool.formatBatchView(b!, [w]).workers[0],
+        });
+        return true;
+      }
+      if (batchId) {
+        const b = ctx.workerPool.getBatch(batchId, id);
+        if (!b) throw Object.assign(new Error('Worker batch not found in this chat'), {status: 404});
+        json(res, 200, ctx.workerPool.formatBatchView(b, ctx.workerPool.listWorkersForBatch(b.id)));
+        return true;
+      }
+      const batches = ctx.workerPool.listBatchesForConversation(id, 15);
+      json(res, 200, {
+        batches: batches.map(({batch, workers}) => ctx.workerPool!.formatBatchView(batch, workers)),
+      });
+      return true;
+    }
+    if (parts[3] === 'cancel_worker') {
+      if (!ctx.workerPool) {
+        throw Object.assign(new Error('Worker pool service is unavailable'), {status: 503});
+      }
+      const result = await ctx.workerPool.cancelWorker({
+        conversationId: id,
+        workerId: typeof data.workerId === 'string' ? data.workerId.trim() || undefined : undefined,
+        batchId: typeof data.batchId === 'string' ? data.batchId.trim() || undefined : undefined,
+        reason: typeof data.reason === 'string' ? data.reason : undefined,
+      });
+      json(res, 200, {
+        ok: true,
+        cancelledWorkerIds: result.cancelledWorkerIds,
+        ...(result.batch && result.workers ? ctx.workerPool.formatBatchView(result.batch, result.workers) : {}),
       });
       return true;
     }

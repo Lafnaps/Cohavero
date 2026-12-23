@@ -947,6 +947,7 @@ export async function handleManagerWorkspaceRoute(
                 if (conv.project === project) {
                   ctx.ownerTasks.disposition.revokeContinuation(conv.id, "project_stop");
                   ctx.sidecarAudit?.revokeDurableWakesInTx(conv.id);
+                  ctx.workerPool?.revokeDurableWakesInTx(conv.id);
                 }
               }
             }
@@ -1738,6 +1739,7 @@ export async function handleManagerWorkspaceRoute(
           read,
         );
         const activeAudit = ctx.sidecarAudit?.activeSummaryForConversation(current.id) ?? null;
+        const activeWorkers = ctx.workerPool?.activeSummaryForConversation(current.id) ?? null;
         return isSummary
           ? {
               id: c.id,
@@ -1756,9 +1758,10 @@ export async function handleManagerWorkspaceRoute(
               pinned: !!c.pinned,
               currentSession,
               activeAudit,
+              activeWorkers,
               ...publicActivity(current, snapshot),
             }
-          : { ...c, currentSession, activeAudit, ...publicActivity(current, snapshot) };
+          : { ...c, currentSession, activeAudit, activeWorkers, ...publicActivity(current, snapshot) };
       },
       () => res.destroyed,
     );

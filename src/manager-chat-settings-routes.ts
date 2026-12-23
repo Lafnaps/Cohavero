@@ -574,7 +574,7 @@ export async function handleManagerChatSettingsRoute(
             includeLiveTurn: true,
             includeRequests: true,
             includeAssignment: true,
-          }),
+          }) || Boolean(ctx.workerPool?.hasActiveForConversation(cid)),
         activeAudit: (cid) => ctx.sidecarAudit?.activeSummaryForConversation(cid) ?? null,
         entitySpec,
         // G159-R2-02 & G159-R2-03: Observe real external OS processes AND exclude our own changing lock

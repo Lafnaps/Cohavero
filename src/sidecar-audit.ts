@@ -952,7 +952,7 @@ export class SidecarAuditService {
     this.execEngine = deps.execEngine ?? createDefaultEngineExecutor(deps.cfg);
     this.explicitTimeoutMs = deps.timeoutMs;
     this.defaultMaxRounds = Math.max(1, Math.min(MAX_ALLOWED_AUDIT_ROUNDS, deps.defaultMaxRounds ?? DEFAULT_MAX_AUDIT_ROUNDS));
-    this.maxConcurrentGlobal = Math.max(1, deps.maxConcurrentGlobal ?? 2);
+    this.maxConcurrentGlobal = Math.max(1, deps.maxConcurrentGlobal ?? 4);
   }
 
   private getStopRevision(c: Conversation): string | null {

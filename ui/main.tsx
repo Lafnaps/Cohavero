@@ -88,6 +88,7 @@ import {currentSessionForChat,latestCurrentObservation,checkedCurrentSession} fr
 import {conversationControlState} from './lane-status-view';
 import {EngineSwitchDivider, SessionRotationDivider} from './engine-switch-divider';
 import {ActiveAuditHeaderChip, AuditCard} from './audit-card';
+import {ActiveWorkersHeaderChip, WorkerBatchCard} from './worker-pool-card';
 import type {SwitchEngineResult} from '../src/switch-engine';
 import type {RotateSessionResult} from '../src/session-rotate';
 import {SessionStatus} from './session-status';
@@ -144,6 +145,7 @@ type Chat = {
   executionHostId?: string;
   currentSession?: unknown;
   activeAudit?: import('../src/sidecar-audit-schema').ActiveSidecarAuditSummary | null;
+  activeWorkers?: import('../src/worker-pool-schema').ActiveWorkerPoolSummary | null;
 };
 async function api(url: string, init?: RequestInit) {
   return workspaceJson("/api" + url, {...init,signal:init?.signal || AbortSignal.timeout(15000)});
@@ -1380,7 +1382,7 @@ function App() {
             ? needsAttention(x)
             : filter === "pinned"
               ? !!x.pinned
-              : ['unread','colleague','deferred','history'].includes(filter) ? insights.items.some((i:any)=>i.chat===x.id && matchesUnreadFilter(i,filter)) : filter === "working" && (laneActivity(x).kind==='running' || Boolean(x.activeAudit)))),
+              : ['unread','colleague','deferred','history'].includes(filter) ? insights.items.some((i:any)=>i.chat===x.id && matchesUnreadFilter(i,filter)) : filter === "working" && (laneActivity(x).kind==='running' || Boolean(x.activeAudit) || Boolean(x.activeWorkers)))),
     )
     .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id)), [chats, search, filter, insights.items]);
   const visitEntity = (project: string, entity = "") => {
@@ -1439,7 +1441,7 @@ function App() {
     personalChats.filter(requiresOwnerDecision).length;
   const workingCount =
     entityStates.filter((s: any) => s.working).length +
-    personalChats.filter(x=>laneActivity(x).kind==='running' || Boolean(x.activeAudit)).length;
+    personalChats.filter(x=>laneActivity(x).kind==='running' || Boolean(x.activeAudit) || Boolean(x.activeWorkers)).length;
   const uiUpdateChip = networkState.uiUpdateAvailable ? (
     <button
       type="button"
@@ -1663,6 +1665,16 @@ function App() {
           post={post}
           onRefreshState={() => refreshQueue.current?.request({ detail: true }, true)}
           onInsertFixDraft={(draftText) => appendContext(draftText)}
+        />
+      </article>;
+    }
+    if (m.role === 'system' && m.workerBatch?.batchId) {
+      return <article key={m.id} data-message-id={m.id} data-message-position={sqlPositions.get(m.id) as number || undefined}>
+        <WorkerBatchCard
+          value={m.workerBatch}
+          chatId={c.id}
+          post={post}
+          onRefreshState={() => refreshQueue.current?.request({ detail: true }, true)}
         />
       </article>;
     }
@@ -2049,6 +2061,23 @@ function App() {
                   </div>
                 );
               })()}
+              {c && headingChat?.activeWorkers && (
+                <div className="header-inline-controls" aria-label={t('workers.label')}>
+                  <ActiveWorkersHeaderChip
+                    value={headingChat.activeWorkers}
+                    onJump={(bid) => {
+                      const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(bid) : bid.replace(/[^a-zA-Z0-9_-]/g, '');
+                      const card = scroller.current?.querySelector<HTMLElement>(`[data-worker-batch-id="${safeId}"]`);
+                      if (card) {
+                        card.scrollIntoView({behavior: 'smooth', block: 'center'});
+                        card.classList.remove('is-flash');
+                        void card.offsetWidth;
+                        card.classList.add('is-flash');
+                      }
+                    }}
+                  />
+                </div>
+              )}
               {c && (
                 <GeminiContextHintChip
                   chat={headingChat}

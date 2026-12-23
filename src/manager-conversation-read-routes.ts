@@ -364,9 +364,10 @@ export async function handleConversationReadRoute(
     );
     const liveAgent = lanes.getAgent(id);
     const activeAudit = ctx.sidecarAudit?.activeSummaryForConversation(id) ?? null;
+    const activeWorkers = ctx.workerPool?.activeSummaryForConversation(id) ?? null;
     const chatPayload = {
       currentSession,
-      conversation: {...conversation, currentSession, attention, activity, activeAudit},
+      conversation: {...conversation, currentSession, attention, activity, activeAudit, activeWorkers},
       ...(current.engine === 'gemini'
         ? {
             geminiSettings: geminiSettingsView(current),
@@ -456,6 +457,7 @@ export async function handleConversationReadRoute(
         attention: stableAtt,
         activity: stableActivity,
         activeAudit,
+        activeWorkers,
       },
     });
     json(res, 200, chatPayload, validator);
@@ -487,9 +489,10 @@ export async function handleConversationReadRoute(
     );
     const currentSession = await ctx.sessions.currentSessionForConversation(c);
     const activeAudit = ctx.sidecarAudit?.activeSummaryForConversation(id) ?? null;
+    const activeWorkers = ctx.workerPool?.activeSummaryForConversation(id) ?? null;
     json(res, 200, {
       currentSession,
-      conversation: {...publicConversation, currentSession, activeAudit, ...ctx.publicActivity(c)},
+      conversation: {...publicConversation, currentSession, activeAudit, activeWorkers, ...ctx.publicActivity(c)},
       ...(c.engine === 'gemini'
         ? {
             geminiSettings: geminiSettingsView(c),
@@ -550,7 +553,9 @@ export async function handleConversationReadRoute(
       cfg,
       chat: current,
       session,
-      busy: lanes.isBusy(id, {includeLiveTurn: true, includeRequests: true, includeAssignment: true}),
+      busy:
+        lanes.isBusy(id, {includeLiveTurn: true, includeRequests: true, includeAssignment: true}) ||
+        Boolean(ctx.workerPool?.hasActiveForConversation(id)),
       activeAudit: ctx.sidecarAudit?.activeSummaryForConversation(id) ?? null,
     });
     json(res, 200, options);

@@ -227,12 +227,18 @@ export function currentChatSnapshots(chats:any[], detail:any) {
         ) {
           merged.currentSession = detailValid;
           if (Object.hasOwn(detail, 'activeAudit')) merged.activeAudit = detail.activeAudit;
+          if (Object.hasOwn(detail, 'activeWorkers')) merged.activeWorkers = detail.activeWorkers;
         } else {
           merged.currentSession = latestCurrentObservation([detailValid, listedValid]);
           if (merged.currentSession === listedValid && Object.hasOwn(listed, 'activeAudit')) {
             merged.activeAudit = listed.activeAudit;
           } else if (merged.currentSession === detailValid && Object.hasOwn(detail, 'activeAudit')) {
             merged.activeAudit = detail.activeAudit;
+          }
+          if (merged.currentSession === listedValid && Object.hasOwn(listed, 'activeWorkers')) {
+            merged.activeWorkers = listed.activeWorkers;
+          } else if (merged.currentSession === detailValid && Object.hasOwn(detail, 'activeWorkers')) {
+            merged.activeWorkers = detail.activeWorkers;
           }
         }
       } else merged.currentSession = null;

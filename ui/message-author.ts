@@ -35,6 +35,8 @@ function serviceAuthorFromCode(code: string, t: I18nContextValue['t']): string |
       return t('author.systemDetail', { detail: 'update' });
     case 'audit_continuation':
       return t('author.systemDetail', { detail: 'audit' });
+    case 'worker_continuation':
+      return t('author.systemDetail', { detail: t('workers.label') });
     case 'acceptance_continuation':
       return t('author.systemDetail', { detail: 'acceptance' });
     default:
@@ -52,7 +54,9 @@ export function serviceAuthorLabel(message: DisplayMessage, t: I18nContextValue[
       ? t('author.systemHandover')
       : message.selfContinue.kind === 'audit_resume'
         ? t('author.systemDetail', { detail: 'audit' })
-        : t('author.systemContinue');
+        : message.selfContinue.kind === 'worker_resume'
+          ? t('author.systemDetail', { detail: t('workers.label') })
+          : t('author.systemContinue');
   }
   if (message.taskDispatch) {
     return t('author.systemTask');

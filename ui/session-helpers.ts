@@ -4,7 +4,7 @@ import { getActiveI18n, type I18nContextValue } from "./i18n/index.ts";
 
 export const needsAttention = requiresOwnerDecision;
 export const inProgress = (chat: any) =>
-  laneActivity(chat).kind === "running" || Boolean(chat?.activeAudit);
+  laneActivity(chat).kind === "running" || Boolean(chat?.activeAudit) || Boolean(chat?.activeWorkers);
 
 export function getChatStatusLabel(status: string, t: I18nContextValue['t'] = getActiveI18n().t): string {
   switch (status) {

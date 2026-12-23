@@ -17,6 +17,23 @@ export type HistoryCatalogRetirement = {
   verifiedSha256: string;
 };
 export type HistoryCatalogSetting = string | HistoryCatalogRetirement;
+export interface WorkerPoolProfileConfig {
+  enabled: boolean;
+  engine: "codex" | "gemini" | "claude";
+  maxConcurrent: number;
+  weight: number;
+  model?: string;
+  effort?: string;
+}
+export interface WorkerPoolConfig {
+  enabled: boolean;
+  maxConcurrentGlobal?: number;
+  defaultTimeoutSeconds?: number;
+  spawnJitterMinMs?: number;
+  spawnJitterMaxMs?: number;
+  profiles?: Record<string, WorkerPoolProfileConfig>;
+  disallowedProfiles?: string[];
+}
 export interface Config {
   localHostId?: string; // Stable executor identity; pin explicitly before moving an existing installation.
   localHostLabel?: string;
@@ -42,6 +59,8 @@ export interface Config {
   gemini?: string; // Explicit existing agy executable; no download or fallback.
   geminiProfiles?: Array<{id: string; path: string; appDataDir: string; model: string; effort: string; addDirs?: string[]; sandbox?: boolean; mode?: 'manual'|'auto'}>;
   auditAllowedWorkdirs?: Record<string, string[]>;
+  auditMaxConcurrentGlobal?: number;
+  workerPool?: WorkerPoolConfig;
   powershell: string;
   python: string;
   managerPort: number;
@@ -233,6 +252,68 @@ export function readConfig(options: { createDirs?: boolean } = {}): Config {
       throw Error('ownerLanguage must be a plain language tag or name (1-64 ASCII characters)');
     }
     cfg.ownerLanguage = cfg.ownerLanguage.trim();
+  }
+  if (cfg.auditMaxConcurrentGlobal !== undefined) {
+    if (!Number.isSafeInteger(cfg.auditMaxConcurrentGlobal) || cfg.auditMaxConcurrentGlobal < 1 || cfg.auditMaxConcurrentGlobal > 16) {
+      throw Error('auditMaxConcurrentGlobal must be an integer between 1 and 16');
+    }
+  }
+  if (cfg.workerPool !== undefined) {
+    const wp = cfg.workerPool as any;
+    if (!wp || typeof wp !== 'object' || Array.isArray(wp)) {
+      throw Error('workerPool must be an object');
+    }
+    if (typeof wp.enabled !== 'boolean') {
+      throw Error('workerPool.enabled must be boolean');
+    }
+    if (wp.maxConcurrentGlobal !== undefined && (!Number.isSafeInteger(wp.maxConcurrentGlobal) || wp.maxConcurrentGlobal < 1 || wp.maxConcurrentGlobal > 64)) {
+      throw Error('workerPool.maxConcurrentGlobal must be an integer between 1 and 64');
+    }
+    if (wp.defaultTimeoutSeconds !== undefined && (!Number.isSafeInteger(wp.defaultTimeoutSeconds) || wp.defaultTimeoutSeconds < 60 || wp.defaultTimeoutSeconds > 3600)) {
+      throw Error('workerPool.defaultTimeoutSeconds must be an integer between 60 and 3600');
+    }
+    if (wp.spawnJitterMinMs !== undefined && (!Number.isSafeInteger(wp.spawnJitterMinMs) || wp.spawnJitterMinMs < 0 || wp.spawnJitterMinMs > 60_000)) {
+      throw Error('workerPool.spawnJitterMinMs must be an integer between 0 and 60000');
+    }
+    if (wp.spawnJitterMaxMs !== undefined && (!Number.isSafeInteger(wp.spawnJitterMaxMs) || wp.spawnJitterMaxMs < 0 || wp.spawnJitterMaxMs > 60_000)) {
+      throw Error('workerPool.spawnJitterMaxMs must be an integer between 0 and 60000');
+    }
+    if (wp.spawnJitterMinMs !== undefined && wp.spawnJitterMaxMs !== undefined && wp.spawnJitterMinMs > wp.spawnJitterMaxMs) {
+      throw Error('workerPool.spawnJitterMinMs cannot exceed workerPool.spawnJitterMaxMs');
+    }
+    if (wp.disallowedProfiles !== undefined && (!Array.isArray(wp.disallowedProfiles) || wp.disallowedProfiles.some((x: unknown) => typeof x !== 'string' || !x.trim()))) {
+      throw Error('workerPool.disallowedProfiles must be an array of non-empty profile IDs');
+    }
+    if (wp.profiles !== undefined) {
+      if (!wp.profiles || typeof wp.profiles !== 'object' || Array.isArray(wp.profiles)) {
+        throw Error('workerPool.profiles must be an object keyed by profile ID');
+      }
+      for (const [profileId, rawEntry] of Object.entries(wp.profiles)) {
+        if (!profileId.trim()) throw Error('workerPool.profiles keys must be non-empty');
+        const entry = rawEntry as any;
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw Error(`workerPool.profiles[${profileId}] must be an object`);
+        }
+        if (typeof entry.enabled !== 'boolean') {
+          throw Error(`workerPool.profiles[${profileId}].enabled must be boolean`);
+        }
+        if (!['codex', 'gemini', 'claude'].includes(entry.engine)) {
+          throw Error(`workerPool.profiles[${profileId}].engine must be codex, gemini, or claude`);
+        }
+        if (!Number.isSafeInteger(entry.maxConcurrent) || entry.maxConcurrent < 1 || entry.maxConcurrent > 32) {
+          throw Error(`workerPool.profiles[${profileId}].maxConcurrent must be an integer between 1 and 32`);
+        }
+        if (!Number.isSafeInteger(entry.weight) || entry.weight < 1 || entry.weight > 1000) {
+          throw Error(`workerPool.profiles[${profileId}].weight must be an integer between 1 and 1000`);
+        }
+        if (entry.model !== undefined && (typeof entry.model !== 'string' || !entry.model.trim())) {
+          throw Error(`workerPool.profiles[${profileId}].model must be a non-empty string`);
+        }
+        if (entry.effort !== undefined && (typeof entry.effort !== 'string' || !entry.effort.trim())) {
+          throw Error(`workerPool.profiles[${profileId}].effort must be a non-empty string`);
+        }
+      }
+    }
   }
   if (options.createDirs !== false) ensureConfigDirs(cfg);
   Object.defineProperty(cfg, LOADED_CONFIG_FILE, {

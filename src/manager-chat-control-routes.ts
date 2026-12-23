@@ -187,13 +187,16 @@ export async function handleManagerChatControlRoute(
         lanes.clearRequests(id);
         ownerTasks.disposition.revokeContinuation(id, "stop");
         ctx.sidecarAudit?.revokeDurableWakesInTx(id);
+        ctx.workerPool?.revokeDurableWakesInTx(id);
         patch(id, { status: "paused_by_owner", autoContinue: false, retryAt: null });
       }),
     );
-    // Snapshot & abort pre-Stop audits synchronously BEFORE awaiting interrupt() so a concurrent Resume can never be affected (R6-P1-01)
+    // Snapshot & abort pre-Stop audits and workers synchronously BEFORE awaiting interrupt() so a concurrent Resume can never be affected (R6-P1-01)
     const cancelAuditsPromise = ctx.sidecarAudit?.cancelForConversation(id, "Stopped by owner");
+    const cancelWorkersPromise = ctx.workerPool?.cancelForConversation(id, "Stopped by owner");
     await lanes.getAgent(id)?.interrupt();
     await cancelAuditsPromise;
+    await cancelWorkersPromise;
     event(id, "status", "Paused by owner", { code: "OWNER_PAUSE" });
     for (const childCid of workspaceMail.dependentWaitingChildConversations([id])) {
       if (childCid !== id) notify(childCid, true);
@@ -728,6 +731,35 @@ export async function handleManagerChatControlRoute(
     await body(req);
     const rec = await ctx.sidecarAudit.cancel(parts[4], id, "Cancelled by owner");
     json(res, 200, { ok: true, auditId: rec.id, status: rec.status });
+    return true;
+  }
+
+  if (parts[3] === "workers" && !parts[4] && req.method === "GET") {
+    const batches = ctx.workerPool
+      ? ctx.workerPool.listBatchesForConversation(id, 20).map(({ batch, workers }) =>
+          ctx.workerPool!.formatBatchView(batch, workers),
+        )
+      : [];
+    json(res, 200, { batches });
+    return true;
+  }
+
+  if (parts[3] === "workers" && parts[4] && parts[5] === "cancel" && req.method === "POST") {
+    if (!ctx.workerPool) {
+      throw Object.assign(new Error("Worker pool service is unavailable"), { status: 503 });
+    }
+    const data = await body(req);
+    const workerId = typeof data?.workerId === "string" && data.workerId.trim() ? data.workerId.trim() : undefined;
+    const result = await ctx.workerPool.cancelWorker({
+      conversationId: id,
+      ...(workerId ? { workerId } : { batchId: parts[4] }),
+      reason: "Cancelled by owner",
+    });
+    json(res, 200, {
+      ok: true,
+      cancelledWorkerIds: result.cancelledWorkerIds,
+      ...(result.batch && result.workers ? ctx.workerPool.formatBatchView(result.batch, result.workers) : {}),
+    });
     return true;
   }
 

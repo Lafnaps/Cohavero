@@ -62,6 +62,10 @@ export function runtimeProjectionFingerprint(ctx: ManagerContext): string {
     typeof (ctx.sidecarAudit as any)?.activeFingerprint === 'function'
       ? (ctx.sidecarAudit as any).activeFingerprint()
       : '';
+  const workersFp =
+    typeof (ctx.workerPool as any)?.activeFingerprint === 'function'
+      ? (ctx.workerPool as any).activeFingerprint()
+      : '';
   const factsRev = systemFactsRevision(ctx.store.db).global;
   return [
     dbStamp,
@@ -72,6 +76,7 @@ export function runtimeProjectionFingerprint(ctx: ManagerContext): string {
     charterStamp,
     lanesFp,
     auditFp,
+    workersFp,
   ].join('|');
 }
 

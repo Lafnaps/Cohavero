@@ -72,6 +72,9 @@ export function createShutdownController(
     if (ctx.sidecarAudit) {
       members.push(...ctx.sidecarAudit.drainMembers());
     }
+    if (ctx.workerPool) {
+      members.push(...ctx.workerPool.drainMembers());
+    }
     return members;
   }
 
@@ -118,6 +121,8 @@ export function createShutdownController(
     for (const res of ctx.clients) res.end();
     shutdownPhase = 'sidecar_audits';
     if (ctx.sidecarAudit) await ctx.sidecarAudit.shutdown();
+    shutdownPhase = 'worker_pool';
+    if (ctx.workerPool) await ctx.workerPool.shutdown();
     shutdownPhase = 'agents';
     for (const agent of ctx.lanes.agents()) await agent.close();
     shutdownPhase = 'flush_streams';

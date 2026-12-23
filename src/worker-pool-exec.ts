@@ -1,0 +1,464 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {spawn, type ChildProcess} from 'node:child_process';
+import type {Config} from './config.ts';
+import type {Engine, Profile} from './types.ts';
+import type {WorkerWorkspaceMode} from './worker-pool-schema.ts';
+import {buildAgyReadOnlySettings} from './sidecar-audit.ts';
+import {validateGeminiPrintProfileBinding} from './sidecar-audit-context.ts';
+import {isStrictStorageConfigured, loadValidatedStoragePaths} from './storage-routing.ts';
+import {killWorkerProcessTree} from './worker-pool-git.ts';
+
+export interface WorkerEngineExecInput {
+  batchId: string;
+  workerId: string;
+  label: string;
+  engine: Engine;
+  profile: Profile;
+  model: string;
+  effort: string;
+  workspaceMode: WorkerWorkspaceMode;
+  cwd: string;
+  scratchRoot: string;
+  prompt: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+  onChild: (child: ChildProcess | null) => void;
+}
+
+export interface WorkerEngineExecOutput {
+  rawOutput: string;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  exitSignal: string | null;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+export type WorkerEngineExecutor = (input: WorkerEngineExecInput) => Promise<WorkerEngineExecOutput>;
+
+const MAX_WORKER_STREAM_BYTES = 1024 * 1024;
+
+function appendBounded(current: string, chunk: string, limit: number): string {
+  if (current.length >= limit) return current;
+  return current + chunk.slice(0, limit - current.length);
+}
+
+/**
+ * Resolves the verified base root for ephemeral worker scratch / worktrees, failing closed
+ * when strict storage policy is configured and cannot be validated.
+ */
+export function resolveWorkerPoolScratchBase(cfg: Config): string {
+  if (isStrictStorageConfigured(cfg)) {
+    const loaded = loadValidatedStoragePaths(cfg);
+    if (!loaded.ok) {
+      throw Object.assign(
+        new Error(`Strict storage policy check failed before worker launch: ${loaded.reason}`),
+        {status: 409, code: 'STRICT_STORAGE_POLICY_FAILED'},
+      );
+    }
+    return path.join(loaded.paths.cache || cfg.cache || cfg.runtime, 'worker-pool');
+  }
+  return path.join(cfg.cache || cfg.runtime, 'worker-pool');
+}
+
+/**
+ * Builds an isolated per-worker environment:
+ * - Strips Cohavero control tokens (`AW_TASK_PROXY_TOKEN`, `COHAVERO_*`).
+ * - Gives every worker its OWN `TEMP` / `TMP` directory (never shared with other workers).
+ * - For Codex: shares read-only `auth.json` via `CODEX_HOME = profile.path` while assigning a
+ *   unique per-worker `CODEX_SQLITE_HOME` so concurrent workers on the same account never hit
+ *   `SQLITE_BUSY`.
+ */
+export function buildIsolatedWorkerEnv(params: {
+  engine: Engine;
+  profilePath: string;
+  tempDir: string;
+  sqliteHome?: string;
+}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    TEMP: params.tempDir,
+    TMP: params.tempDir,
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
+  for (const key of Object.keys(env)) {
+    if (
+      key === 'AW_TASK_PROXY_TOKEN' ||
+      key.startsWith('COHAVERO_') ||
+      key === 'CODEX_HOME' ||
+      key === 'CODEX_SQLITE_HOME' ||
+      key === 'CLAUDE_CONFIG_DIR' ||
+      key === 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE' ||
+      key === 'CLAUDE_CODE_SESSION_ID' ||
+      key === 'GEMINI_CLI_HOME' ||
+      key === 'ANTIGRAVITY_CLI_HOME'
+    ) {
+      delete env[key];
+    }
+  }
+  if (params.engine === 'codex') {
+    env.CODEX_HOME = params.profilePath;
+    if (params.sqliteHome) {
+      env.CODEX_SQLITE_HOME = params.sqliteHome;
+    }
+  } else if (params.engine === 'claude') {
+    env.CLAUDE_CONFIG_DIR = params.profilePath;
+  }
+  return env;
+}
+
+/**
+ * Builds scoped Gemini (`agy`) permissions strictly limited to the worker's worktree
+ * (plus read access to scratch brief), denying subagents/swarms/workflows and secret files.
+ */
+export function buildAgyWorktreeSettings(
+  worktreeCwd: string,
+  scratchRoot: string,
+): {permissions: {allow: string[]; deny: string[]}} {
+  const allow: string[] = [];
+  const rootScoped = new Set(['list_dir', 'find_by_name', 'grep_search']);
+  const addScoped = (tools: string[], dirPath: string) => {
+    const resolved = path.resolve(dirPath);
+    const bases = [resolved];
+    try {
+      const real = fs.realpathSync(resolved);
+      if (real && !bases.includes(real)) bases.push(real);
+    } catch {}
+    const variants: string[] = [];
+    for (const base of bases) {
+      const cleanWin = base.replace(/[\\/]+$/, '') || base;
+      const cleanPosix = cleanWin.replaceAll('\\', '/');
+      if (!variants.includes(cleanPosix)) variants.push(cleanPosix);
+      if (!variants.includes(cleanWin)) variants.push(cleanWin);
+    }
+    for (const tool of tools) {
+      for (const v of variants) {
+        const sep = v.includes('\\') ? '\\' : '/';
+        if (rootScoped.has(tool)) {
+          allow.push(`${tool}(${v})`);
+        }
+        allow.push(`${tool}(${v}${sep}**)`);
+      }
+    }
+  };
+
+  addScoped(['read_file', 'write_file', 'edit_file', 'list_dir', 'find_by_name', 'grep_search'], worktreeCwd);
+  addScoped(['read_file'], scratchRoot);
+
+  const winSecretDenies =
+    process.platform === 'win32'
+      ? [
+          'read_file(**\\.env)',
+          'read_file(**\\.env.*)',
+          'read_file(**\\auth.json)',
+          'read_file(**\\.credentials.json)',
+          'read_file(**\\.ssh\\**)',
+        ]
+      : [];
+
+  return {
+    permissions: {
+      allow: Array.from(new Set(allow)),
+      deny: [
+        'run_workflow(*)',
+        'invoke_subagent(*)',
+        'define_subagent(*)',
+        'swarm(*)',
+        'schedule(*)',
+        'manage_task(*)',
+        'read_file(**/.env)',
+        'read_file(**/.env.*)',
+        'read_file(**/auth.json)',
+        'read_file(**/.credentials.json)',
+        'read_file(**/.ssh/**)',
+        ...winSecretDenies,
+      ],
+    },
+  };
+}
+
+function runWorkerCli(params: {
+  bin: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdinText: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+  onChild: (child: ChildProcess | null) => void;
+}): Promise<{stdout: string; stderr: string; exitCode: number | null; exitSignal: string | null; timedOut: boolean; aborted: boolean}> {
+  return new Promise((resolve) => {
+    if (params.signal.aborted) {
+      resolve({stdout: '', stderr: '', exitCode: null, exitSignal: null, timedOut: false, aborted: true});
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+
+    const child = spawn(params.bin, params.args, {
+      cwd: params.cwd,
+      env: params.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    params.onChild(child);
+
+    const finish = (exitCode: number | null, exitSignal: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      params.signal.removeEventListener('abort', onAbort);
+      params.onChild(null);
+      resolve({stdout, stderr, exitCode, exitSignal, timedOut, aborted});
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killWorkerProcessTree(child);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killWorkerProcessTree(child);
+    }, params.timeoutMs);
+    timer.unref?.();
+
+    params.signal.addEventListener('abort', onAbort, {once: true});
+
+    child.stdout?.on('data', (d) => {
+      stdout = appendBounded(stdout, d.toString('utf8'), MAX_WORKER_STREAM_BYTES);
+    });
+    child.stderr?.on('data', (d) => {
+      stderr = appendBounded(stderr, d.toString('utf8'), MAX_WORKER_STREAM_BYTES);
+    });
+    child.on('error', (err) => {
+      stderr = appendBounded(stderr, `\n${String(err?.message || err)}`, MAX_WORKER_STREAM_BYTES);
+      finish(null, null);
+    });
+    child.on('close', (code, sig) => finish(code, sig));
+
+    try {
+      if (params.stdinText) {
+        child.stdin?.end(params.stdinText, 'utf8');
+      } else {
+        child.stdin?.end();
+      }
+    } catch {}
+  });
+}
+
+function extractAgyResponseText(stdout: string): string {
+  const trimmed = stdout.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed?.response === 'string') return parsed.response.trim();
+    if (typeof parsed?.text === 'string') return parsed.text.trim();
+  } catch {}
+  return trimmed;
+}
+
+function extractClaudeResponseText(stdout: string): string {
+  const trimmed = stdout.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed?.result === 'string') return parsed.result.trim();
+    if (typeof parsed?.text === 'string') return parsed.text.trim();
+  } catch {}
+  return trimmed;
+}
+
+export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
+  return async (input) => {
+    const tempDir = path.join(input.scratchRoot, 'tmp');
+    const sqliteHome = path.join(input.scratchRoot, 'sqlite');
+    const outputFile = path.join(input.scratchRoot, 'last-message.txt');
+    fs.mkdirSync(tempDir, {recursive: true});
+    fs.mkdirSync(sqliteHome, {recursive: true});
+
+    if (input.engine === 'codex') {
+      const env = buildIsolatedWorkerEnv({
+        engine: 'codex',
+        profilePath: input.profile.path,
+        tempDir,
+        sqliteHome,
+      });
+      const sandboxMode = input.workspaceMode === 'worktree' ? 'workspace-write' : 'read-only';
+      const args = [
+        'exec',
+        '--ephemeral',
+        '--ignore-user-config',
+        '--ignore-rules',
+        '--sandbox',
+        sandboxMode,
+        '--skip-git-repo-check',
+        '--color',
+        'never',
+        '-C',
+        input.cwd,
+        '--model',
+        input.model,
+        ...(input.effort ? ['-c', `model_reasoning_effort="${input.effort}"`] : []),
+        '-c',
+        'mcp_servers={}',
+        '-c',
+        'approval_policy="never"',
+        // On Windows, unelevated sandbox is verified for concurrent multi-worker workspace-write in git worktrees.
+        ...(process.platform === 'win32' ? ['-c', 'windows.sandbox="unelevated"'] : []),
+        '-o',
+        outputFile,
+        '-',
+      ];
+      const res = await runWorkerCli({
+        bin: cfg.codex,
+        args,
+        cwd: input.cwd,
+        env,
+        stdinText: input.prompt,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        onChild: input.onChild,
+      });
+      let fileText = '';
+      try {
+        if (fs.existsSync(outputFile)) fileText = fs.readFileSync(outputFile, 'utf8');
+      } catch {}
+      return {
+        rawOutput: fileText.trim() || res.stdout.trim(),
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: res.exitCode,
+        exitSignal: res.exitSignal,
+        timedOut: res.timedOut,
+        aborted: res.aborted,
+      };
+    }
+
+    if (input.engine === 'claude') {
+      const env = buildIsolatedWorkerEnv({
+        engine: 'claude',
+        profilePath: input.profile.path,
+        tempDir,
+      });
+      const emptyMcpFile = path.join(input.scratchRoot, 'empty-mcp.json');
+      fs.writeFileSync(emptyMcpFile, JSON.stringify({mcpServers: {}}), 'utf8');
+      const isWrite = input.workspaceMode === 'worktree';
+      const args = [
+        '-p',
+        '--no-session-persistence',
+        '--strict-mcp-config',
+        '--mcp-config',
+        emptyMcpFile,
+        '--permission-prompts',
+        'none',
+        '--no-chrome',
+        '--disable-slash-commands',
+        ...(isWrite
+          ? ['--permission-mode', 'acceptEdits', '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--disallowedTools', 'WebFetch,WebSearch']
+          : ['--safe-mode', '--permission-mode', 'plan', '--tools', 'Read,Glob,Grep,Bash', '--disallowedTools', 'Edit,Write,NotebookEdit,WebFetch,WebSearch']),
+        '--output-format',
+        'json',
+        '--model',
+        input.model,
+        ...(input.effort ? ['--effort', input.effort] : []),
+      ];
+      const res = await runWorkerCli({
+        bin: cfg.claude,
+        args,
+        cwd: input.cwd,
+        env,
+        stdinText: input.prompt,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        onChild: input.onChild,
+      });
+      return {
+        rawOutput: extractClaudeResponseText(res.stdout),
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: res.exitCode,
+        exitSignal: res.exitSignal,
+        timedOut: res.timedOut,
+        aborted: res.aborted,
+      };
+    }
+
+    // Gemini (`agy --no-server --print`)
+    if (!cfg.gemini) {
+      throw new Error('Gemini executable (agy) is not configured in config.json.');
+    }
+    const binding = validateGeminiPrintProfileBinding(input.profile);
+    const env = buildIsolatedWorkerEnv({
+      engine: 'gemini',
+      profilePath: input.profile.path,
+      tempDir,
+    });
+    env.USERPROFILE = binding.profileHome;
+    env.HOME = binding.profileHome;
+    if (binding.homedrive) env.HOMEDRIVE = binding.homedrive;
+    if (binding.homepath) env.HOMEPATH = binding.homepath;
+
+    const timeoutSec = Math.max(15, Math.ceil(input.timeoutMs / 1000));
+    let agyPromptArg = input.prompt;
+    const extraDirs: string[] = [];
+    if (input.prompt.length > 6000) {
+      const briefFile = path.join(input.scratchRoot, 'worker-brief.md');
+      fs.writeFileSync(briefFile, input.prompt, 'utf8');
+      extraDirs.push('--add-dir', input.scratchRoot);
+      agyPromptArg = `Read the full task brief in ${briefFile} and execute it strictly within your working directory.`;
+    }
+    const settingsFile = path.join(input.scratchRoot, 'agy-worker-settings.json');
+    const settings =
+      input.workspaceMode === 'worktree'
+        ? buildAgyWorktreeSettings(input.cwd, input.scratchRoot)
+        : buildAgyReadOnlySettings(input.cwd, input.scratchRoot);
+    fs.writeFileSync(settingsFile, JSON.stringify(settings), 'utf8');
+
+    const args = [
+      '--no-server',
+      '--mode',
+      input.workspaceMode === 'worktree' ? 'auto' : 'plan',
+      ...(input.workspaceMode === 'read_only' ? ['--sandbox'] : []),
+      '--disable-slash-commands',
+      '--settings',
+      settingsFile,
+      ...extraDirs,
+      '--output-format',
+      'json',
+      '--model',
+      input.model,
+      ...(input.effort ? ['--effort', input.effort] : []),
+      '--print-timeout',
+      `${timeoutSec}s`,
+      '--print',
+      agyPromptArg,
+    ];
+    const res = await runWorkerCli({
+      bin: cfg.gemini,
+      args,
+      cwd: input.cwd,
+      env,
+      stdinText: '',
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
+      onChild: input.onChild,
+    });
+    return {
+      rawOutput: extractAgyResponseText(res.stdout),
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: res.exitCode,
+      exitSignal: res.exitSignal,
+      timedOut: res.timedOut,
+      aborted: res.aborted,
+    };
+  };
+}

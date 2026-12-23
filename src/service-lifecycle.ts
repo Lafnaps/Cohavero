@@ -27,7 +27,7 @@ export function markServiceStopping(runtime:string,role:'manager'|'web') {
 // This is not a PID/ancestry allowlist. Failure to observe is never permission.
 export type DrainIdentity = {pid:number; created:string; exe:string};
 export type DrainChild = {child:ChildProcess; registration:string; identity:DrainIdentity|null; ready:Promise<void>};
-export type DrainMember = {kind:'agent'|'mailbox'|'sidecar_audit'; id:string; owner:object; registration:DrainChild};
+export type DrainMember = {kind:'agent'|'mailbox'|'sidecar_audit'|'worker_pool'; id:string; owner:object; registration:DrainChild};
 const processQuery = promisify(execFile);
 export async function drainIdentities(python:string,pids:number[]):Promise<DrainIdentity[]> {
   if (!pids.length || pids.length>4097 || new Set(pids).size!==pids.length || pids.some(p=>!Number.isSafeInteger(p)||p<=0))

@@ -212,14 +212,18 @@ test('SEQ104-2: deleted legacy modules are absent and task-mcp.mjs exposes the e
   assert.deepEqual(names, [
     'allocate_work_dir',
     'cancel_work',
+    'cancel_worker',
     'get_audit',
     'get_work',
+    'get_workers',
     'list_entities',
     'publish_result',
     'report_task',
     'report_work',
     'send_work',
     'start_audit',
+    'start_worker',
+    'start_workers',
     'update_task',
   ]);
   const updateProps = Object.keys(listResp.result.tools.find((x: any) => x.name === 'update_task').inputSchema.properties).sort();
