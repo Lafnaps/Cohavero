@@ -23,6 +23,7 @@ import { ownerInput as isDirectOwnerInput, explicitAdmissionReason } from "./dis
 import { stopRevision, eligibilityDecision, workEligibility, type LaneEligibilityCode } from "./lane-availability.ts";
 import { incomingLaneAdmission, boundTaskHoldDetail, admitIncomingDelivery } from "./incoming-admission.ts";
 import { reconcileRetiredSelfContinue, latestOwnerInstructionId } from "./manual-self-continue.ts";
+import { reconcileRetiredParentWake } from "./manual-parent-wake.ts";
 import { settingsIdentity, sameSettingsIdentity } from "./execution-settings.ts";
 import { matchesStrictExecutionBinding } from "./workflow/execution-identity.ts";
 import { resolveWorkReasonCode } from "./system-facts.ts";
@@ -477,7 +478,14 @@ export function createWorkspaceDispatch(ctx: ManagerContext) {
     workspaceMail.busy = true;
     let changed = false;
     try {
-      // Priority 1: Proven parentWake (colleague + native children) runs before scheduled checks and incoming mail.
+      // Priority 1: Retire obsolete parentWake receipts, then run proven parentWake before scheduled checks and incoming mail.
+      const isBusy = (cid: string) => lanes.isBusy(cid, { includeRequests: true });
+      for (const c of store.conversations()) {
+        if (reconcileRetiredParentWake(store, workspaceMail, c.id, { isConversationBusy: isBusy }).length > 0) {
+          notify(c.id, true);
+          changed = true;
+        }
+      }
       workspaceMail.unblockParents();
       for (const w of workspaceMail.activeWorks()) {
         if (
@@ -697,6 +705,10 @@ export function createWorkspaceDispatch(ctx: ManagerContext) {
       // Retry the wake after a lost callback/restart; pump enforces pause and single-flight.
       for (const c of store.conversations()) {
         reconcileRetiredSelfContinue(store, c.id);
+        if (reconcileRetiredParentWake(store, workspaceMail, c.id, { isConversationBusy: isBusy }).length > 0) {
+          notify(c.id, true);
+          changed = true;
+        }
         const queued = nextQueued(store, c.id);
         if (queued && (!queued.workId || isDirectOwnerInput(queued) || autoAdmittedInput(store.db, queued)))
           setImmediate(() => void ctx.turnEngine.pump(c.id));

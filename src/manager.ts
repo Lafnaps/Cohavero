@@ -587,6 +587,7 @@ const ctx: ManagerContext = {
 // Parent result review uses the ordinary owner queue. The mail dispatcher may
 // remain disabled; explicit Stop, native questions and unknown effects still win.
 workspaceMail.setParentWakeAdmission(createParentWakeAdmission(ctx));
+workspaceMail.setConversationBusyCheck((cid) => lanes.isBusy(cid, { includeRequests: true }));
 store.activeGeneration = () => readConfirmedActiveGeneration(cfg.runtime);
 store.selfContinueAdmission = (m) => {
   try {

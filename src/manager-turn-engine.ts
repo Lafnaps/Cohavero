@@ -30,6 +30,7 @@ import { recordNativeUsage } from "./harness-workflow/native-observations.ts";
 import { nextQueued, interruptedByInput } from "./delivery.ts";
 import { ownerInput as isDirectOwnerInput } from "./dispatch-policy.ts";
 import { reconcileRetiredSelfContinue } from "./manual-self-continue.ts";
+import { reconcileRetiredParentWake } from "./manual-parent-wake.ts";
 import { materializeAttachment } from "./attachment-storage.ts";
 import { CodexTurnNotSubmitted } from "./codex-speed.ts";
 import { buildTurnModelSignature } from "./live-model-catalog.ts";
@@ -1065,6 +1066,13 @@ export function createTurnEngine(ctx: ManagerContext) {
     if (state.shuttingDown) return;
     if (lanes.isPumping(id) || lanes.isFinishing(id) || lanes.isChanging(id)) return;
     reconcileRetiredSelfContinue(store, id);
+    if (
+      reconcileRetiredParentWake(store, workspaceMail, id, {
+        isConversationBusy: (cid) => lanes.isBusy(cid, { includeRequests: true }),
+      }).length > 0
+    ) {
+      notify(id, true);
+    }
     const c = store.get(id);
     const m = nextQueued(store, id);
     if (!m || !store.inputDispatchAllowed(m)) return;

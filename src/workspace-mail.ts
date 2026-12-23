@@ -183,6 +183,7 @@ export class WorkspaceMail {
   onWorkChanged?: (conversationIds: string[]) => void;
   private workListeners = new Set<(conversationIds: string[], workId?: string) => void>();
   private parentWakeAdmission?: (c: Conversation, source: Message, returnInput?: Message) => boolean;
+  private conversationBusyCheck?: (conversationId: string) => boolean;
 
   constructor(readonly store: Store) {
     ensureWorkspaceMailSchema(store);
@@ -395,6 +396,12 @@ export class WorkspaceMail {
 
   setParentWakeAdmission(check: (c: Conversation, source: Message, returnInput?: Message) => boolean) {
     this.parentWakeAdmission = check;
+  }
+  setConversationBusyCheck(check: (conversationId: string) => boolean) {
+    this.conversationBusyCheck = check;
+  }
+  isConversationBusy(conversationId: string): boolean {
+    return this.conversationBusyCheck?.(conversationId) === true;
   }
   parentWakeRuntimeAllowed(c: Conversation, source: Message, returnInput?: Message): boolean {
     return this.parentWakeAdmission?.(c, source, returnInput) === true;

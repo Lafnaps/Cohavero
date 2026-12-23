@@ -2,7 +2,7 @@ import {randomUUID, createHash} from 'node:crypto';
 import {CommandRejectedError, tryAttachmentOrBusyRejection} from '../command-errors.ts';
 import {isLaneEffectivelyStopped} from '../owner-stop-store.ts';
 import {hasVerifiedOwnerDecisionGate, validateWaitFor, waitReportBinding} from '../owner-attention.ts';
-import {bindParentWake} from '../manual-parent-wake.ts';
+import {bindParentWake, reconcileRetiredParentWake} from '../manual-parent-wake.ts';
 import {childrenWakeMessageId} from '../continuation-wait.ts';
 import {validateReportText} from '../task-limits.ts';
 import {recordTaskProgress} from '../task-progress.ts';
@@ -451,7 +451,9 @@ function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[
 }
 
 export function unblockWaitingParents(mail: WorkspaceMail): void {
+  const isBusy = (cid: string) => mail.isConversationBusy(cid);
   for (const c of mail.store.conversations().filter((c) => c.nativeChildren && c.nativeChildren.taskId === c.activeTaskId)) {
+    reconcileRetiredParentWake(mail.store, mail, c.id, {isConversationBusy: isBusy});
     const preP = mail.get(c.activeTaskId!);
     const preWake = mail.parentWake(preP);
     if (!preWake?.events.some((e) => e.source === 'codex')) continue;
@@ -477,9 +479,31 @@ export function unblockWaitingParents(mail: WorkspaceMail): void {
       mail.save(p);
     });
   }
-  for (const p of mail
+  for (const initial of mail
     .activeWorks()
-    .filter((w) => w.status === 'waiting_children' || (w.origin === 'chat' && w.status === 'running' && w.report?.status === 'continue'))) {
+    .filter(
+      (w) =>
+        w.status === 'waiting_children' ||
+        (w.origin === 'chat' &&
+          w.status === 'running' &&
+          (w.report?.status === 'continue' || w.report?.status === 'waiting_children')),
+    )) {
+    let p = initial;
+    if (p.origin === 'chat' && p.conversationId) {
+      if (reconcileRetiredParentWake(mail.store, mail, p.conversationId, {isConversationBusy: isBusy}).length > 0) {
+        try {
+          p = mail.get(p.id);
+        } catch {
+          continue;
+        }
+      }
+    }
+    if (
+      p.status !== 'waiting_children' &&
+      !(p.origin === 'chat' && p.status === 'running' && p.report?.status === 'continue')
+    ) {
+      continue;
+    }
     const children = mail.children(p.id);
     if (p.origin !== 'chat') {
       if (p.status === 'waiting_children' && p.autoDispatch && children.length && children.every(isTerminalWork)) {
