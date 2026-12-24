@@ -945,14 +945,29 @@ export class SidecarAuditService {
   private readonly execEngine: SidecarEngineExecutor;
   private readonly explicitTimeoutMs?: number;
   private readonly defaultMaxRounds: number;
-  private readonly maxConcurrentGlobal: number;
+  private maxConcurrentGlobal: number;
   private shuttingDown = false;
 
   constructor(private readonly deps: SidecarAuditDeps) {
     this.execEngine = deps.execEngine ?? createDefaultEngineExecutor(deps.cfg);
     this.explicitTimeoutMs = deps.timeoutMs;
     this.defaultMaxRounds = Math.max(1, Math.min(MAX_ALLOWED_AUDIT_ROUNDS, deps.defaultMaxRounds ?? DEFAULT_MAX_AUDIT_ROUNDS));
-    this.maxConcurrentGlobal = Math.max(1, deps.maxConcurrentGlobal ?? 4);
+    this.maxConcurrentGlobal = Math.max(1, Math.min(16, deps.maxConcurrentGlobal ?? 4));
+  }
+
+  getMaxConcurrentGlobal(): number {
+    return this.maxConcurrentGlobal;
+  }
+
+  setMaxConcurrentGlobal(limit: number): void {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 16) {
+      throw new Error('auditMaxConcurrentGlobal must be an integer between 1 and 16');
+    }
+    this.maxConcurrentGlobal = limit;
+  }
+
+  activeGlobalCount(): number {
+    return this.active.size + this.reservations.size;
   }
 
   private getStopRevision(c: Conversation): string | null {

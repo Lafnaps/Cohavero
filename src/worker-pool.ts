@@ -611,6 +611,38 @@ export class WorkerPoolService {
     return `wp:${runningParts.join(',')}|${queuedParts.join(',')}|${finParts.join(',')}`;
   }
 
+  getRuntimeStats(): {
+    activeGlobalCount: number;
+    queuedCount: number;
+    pendingFinalizationsCount: number;
+    activeByProfile: Record<string, number>;
+    shuttingDown: boolean;
+  } {
+    const activeByProfile: Record<string, number> = {};
+    for (const [profileId, count] of this.activeByProfile.entries()) {
+      if (count > 0) activeByProfile[profileId] = count;
+    }
+    return {
+      activeGlobalCount: this.active.size,
+      queuedCount: this.queue.length,
+      pendingFinalizationsCount: this.pendingFinalizations.size,
+      activeByProfile,
+      shuttingDown: this.shuttingDown,
+    };
+  }
+
+  /**
+   * Applies live workerPool configuration changes immediately without restarting the manager.
+   * Already-running workers finish naturally; queued workers immediately launch if capacity or
+   * allowlist opened up, or fail cleanly if the pool or target profile was disabled.
+   */
+  applyConfigChanged(): void {
+    if (this.shuttingDown) return;
+    if (this.queue.length > 0) {
+      this.drainQueue();
+    }
+  }
+
   drainMembers(): DrainMember[] {
     const members: DrainMember[] = [];
     for (const run of this.active.values()) {

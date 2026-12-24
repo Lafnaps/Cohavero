@@ -143,6 +143,184 @@ export function getLoadedConfigFile(cfg: Config | null | undefined): string | nu
   return typeof val === 'string' && val.trim() ? val : null;
 }
 
+export function validateAuditMaxConcurrentGlobal(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 16) {
+    throw Error('auditMaxConcurrentGlobal must be an integer between 1 and 16');
+  }
+  return value as number;
+}
+
+const WORKER_POOL_ALLOWED_KEYS = new Set([
+  'enabled',
+  'maxConcurrentGlobal',
+  'defaultTimeoutSeconds',
+  'spawnJitterMinMs',
+  'spawnJitterMaxMs',
+  'profiles',
+  'disallowedProfiles',
+]);
+
+const WORKER_POOL_PROFILE_ALLOWED_KEYS = new Set([
+  'enabled',
+  'engine',
+  'maxConcurrent',
+  'weight',
+  'model',
+  'effort',
+]);
+
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function validateWorkerPoolConfig(
+  raw: unknown,
+  options: { strictUnknownKeys?: boolean; rejectOverlap?: boolean } = {},
+): WorkerPoolConfig {
+  const wp = raw as any;
+  if (!wp || typeof wp !== 'object' || Array.isArray(wp)) {
+    throw Error('workerPool must be an object');
+  }
+  if (options.strictUnknownKeys) {
+    for (const key of Object.keys(wp)) {
+      if (!WORKER_POOL_ALLOWED_KEYS.has(key)) {
+        throw Error(`Unknown workerPool setting: ${key}`);
+      }
+    }
+  }
+  if (typeof wp.enabled !== 'boolean') {
+    throw Error('workerPool.enabled must be boolean');
+  }
+  if (
+    wp.maxConcurrentGlobal !== undefined &&
+    (!Number.isSafeInteger(wp.maxConcurrentGlobal) || wp.maxConcurrentGlobal < 1 || wp.maxConcurrentGlobal > 64)
+  ) {
+    throw Error('workerPool.maxConcurrentGlobal must be an integer between 1 and 64');
+  }
+  if (
+    wp.defaultTimeoutSeconds !== undefined &&
+    (!Number.isSafeInteger(wp.defaultTimeoutSeconds) || wp.defaultTimeoutSeconds < 60 || wp.defaultTimeoutSeconds > 3600)
+  ) {
+    throw Error('workerPool.defaultTimeoutSeconds must be an integer between 60 and 3600');
+  }
+  if (
+    wp.spawnJitterMinMs !== undefined &&
+    (!Number.isSafeInteger(wp.spawnJitterMinMs) || wp.spawnJitterMinMs < 0 || wp.spawnJitterMinMs > 60_000)
+  ) {
+    throw Error('workerPool.spawnJitterMinMs must be an integer between 0 and 60000');
+  }
+  if (
+    wp.spawnJitterMaxMs !== undefined &&
+    (!Number.isSafeInteger(wp.spawnJitterMaxMs) || wp.spawnJitterMaxMs < 0 || wp.spawnJitterMaxMs > 60_000)
+  ) {
+    throw Error('workerPool.spawnJitterMaxMs must be an integer between 0 and 60000');
+  }
+  if (wp.spawnJitterMinMs !== undefined && wp.spawnJitterMaxMs !== undefined && wp.spawnJitterMinMs > wp.spawnJitterMaxMs) {
+    throw Error('workerPool.spawnJitterMinMs cannot exceed workerPool.spawnJitterMaxMs');
+  }
+
+  let normalizedDisallowed: string[] | undefined;
+  if (wp.disallowedProfiles !== undefined) {
+    if (!Array.isArray(wp.disallowedProfiles)) {
+      throw Error('workerPool.disallowedProfiles must be an array of non-empty profile IDs');
+    }
+    const seenDisallowed = new Set<string>();
+    normalizedDisallowed = [];
+    for (const item of wp.disallowedProfiles) {
+      if (typeof item !== 'string') {
+        throw Error('workerPool.disallowedProfiles must be an array of non-empty profile IDs');
+      }
+      const trimmed = item.trim();
+      if (!trimmed || trimmed.length > 128 || /[\x00-\x1f\x7f]/.test(trimmed) || FORBIDDEN_OBJECT_KEYS.has(trimmed)) {
+        throw Error('workerPool.disallowedProfiles must contain valid non-empty profile IDs');
+      }
+      if (!seenDisallowed.has(trimmed)) {
+        seenDisallowed.add(trimmed);
+        normalizedDisallowed.push(trimmed);
+      }
+    }
+  }
+
+  let normalizedProfiles: Record<string, WorkerPoolProfileConfig> | undefined;
+  if (wp.profiles !== undefined) {
+    if (!wp.profiles || typeof wp.profiles !== 'object' || Array.isArray(wp.profiles)) {
+      throw Error('workerPool.profiles must be an object keyed by profile ID');
+    }
+    normalizedProfiles = {};
+    for (const [rawId, rawEntry] of Object.entries(wp.profiles)) {
+      const profileId = rawId.trim();
+      if (!profileId || profileId.length > 128 || /[\x00-\x1f\x7f]/.test(profileId) || FORBIDDEN_OBJECT_KEYS.has(profileId)) {
+        throw Error('workerPool.profiles keys must be valid non-empty profile IDs');
+      }
+      if (Object.prototype.hasOwnProperty.call(normalizedProfiles, profileId)) {
+        throw Error(`Duplicate workerPool profile ID: ${profileId}`);
+      }
+      const entry = rawEntry as any;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw Error(`workerPool.profiles[${profileId}] must be an object`);
+      }
+      if (options.strictUnknownKeys) {
+        for (const k of Object.keys(entry)) {
+          if (!WORKER_POOL_PROFILE_ALLOWED_KEYS.has(k)) {
+            throw Error(`Unknown field in workerPool.profiles[${profileId}]: ${k}`);
+          }
+        }
+      }
+      if (typeof entry.enabled !== 'boolean') {
+        throw Error(`workerPool.profiles[${profileId}].enabled must be boolean`);
+      }
+      if (!['codex', 'gemini', 'claude'].includes(entry.engine)) {
+        throw Error(`workerPool.profiles[${profileId}].engine must be codex, gemini, or claude`);
+      }
+      if (!Number.isSafeInteger(entry.maxConcurrent) || entry.maxConcurrent < 1 || entry.maxConcurrent > 32) {
+        throw Error(`workerPool.profiles[${profileId}].maxConcurrent must be an integer between 1 and 32`);
+      }
+      if (!Number.isSafeInteger(entry.weight) || entry.weight < 1 || entry.weight > 1000) {
+        throw Error(`workerPool.profiles[${profileId}].weight must be an integer between 1 and 1000`);
+      }
+      let model: string | undefined;
+      if (entry.model !== undefined) {
+        if (typeof entry.model !== 'string' || !entry.model.trim() || entry.model.trim().length > 240 || /[\x00-\x1f\x7f]/.test(entry.model)) {
+          throw Error(`workerPool.profiles[${profileId}].model must be a non-empty string`);
+        }
+        model = entry.model.trim();
+      }
+      let effort: string | undefined;
+      if (entry.effort !== undefined) {
+        if (typeof entry.effort !== 'string' || !entry.effort.trim() || entry.effort.trim().length > 64 || /[\x00-\x1f\x7f]/.test(entry.effort)) {
+          throw Error(`workerPool.profiles[${profileId}].effort must be a non-empty string`);
+        }
+        effort = entry.effort.trim();
+      }
+      normalizedProfiles[profileId] = {
+        enabled: entry.enabled,
+        engine: entry.engine,
+        maxConcurrent: entry.maxConcurrent,
+        weight: entry.weight,
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+      };
+    }
+  }
+
+  if (options.rejectOverlap && normalizedProfiles && normalizedDisallowed) {
+    const disallowedSet = new Set(normalizedDisallowed);
+    for (const [pid, entry] of Object.entries(normalizedProfiles)) {
+      if (entry.enabled && disallowedSet.has(pid)) {
+        throw Error(`Profile "${pid}" cannot be both enabled in workerPool.profiles and listed in disallowedProfiles`);
+      }
+    }
+  }
+
+  return {
+    enabled: wp.enabled,
+    ...(wp.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: wp.maxConcurrentGlobal } : {}),
+    ...(wp.defaultTimeoutSeconds !== undefined ? { defaultTimeoutSeconds: wp.defaultTimeoutSeconds } : {}),
+    ...(wp.spawnJitterMinMs !== undefined ? { spawnJitterMinMs: wp.spawnJitterMinMs } : {}),
+    ...(wp.spawnJitterMaxMs !== undefined ? { spawnJitterMaxMs: wp.spawnJitterMaxMs } : {}),
+    ...(normalizedProfiles !== undefined ? { profiles: normalizedProfiles } : {}),
+    ...(normalizedDisallowed !== undefined ? { disallowedProfiles: normalizedDisallowed } : {}),
+  };
+}
+
 export function readConfig(options: { createDirs?: boolean } = {}): Config {
   const configFile = resolveConfigFilePath();
   const root = process.env.AW_ROOT?.trim()
@@ -254,66 +432,10 @@ export function readConfig(options: { createDirs?: boolean } = {}): Config {
     cfg.ownerLanguage = cfg.ownerLanguage.trim();
   }
   if (cfg.auditMaxConcurrentGlobal !== undefined) {
-    if (!Number.isSafeInteger(cfg.auditMaxConcurrentGlobal) || cfg.auditMaxConcurrentGlobal < 1 || cfg.auditMaxConcurrentGlobal > 16) {
-      throw Error('auditMaxConcurrentGlobal must be an integer between 1 and 16');
-    }
+    cfg.auditMaxConcurrentGlobal = validateAuditMaxConcurrentGlobal(cfg.auditMaxConcurrentGlobal);
   }
   if (cfg.workerPool !== undefined) {
-    const wp = cfg.workerPool as any;
-    if (!wp || typeof wp !== 'object' || Array.isArray(wp)) {
-      throw Error('workerPool must be an object');
-    }
-    if (typeof wp.enabled !== 'boolean') {
-      throw Error('workerPool.enabled must be boolean');
-    }
-    if (wp.maxConcurrentGlobal !== undefined && (!Number.isSafeInteger(wp.maxConcurrentGlobal) || wp.maxConcurrentGlobal < 1 || wp.maxConcurrentGlobal > 64)) {
-      throw Error('workerPool.maxConcurrentGlobal must be an integer between 1 and 64');
-    }
-    if (wp.defaultTimeoutSeconds !== undefined && (!Number.isSafeInteger(wp.defaultTimeoutSeconds) || wp.defaultTimeoutSeconds < 60 || wp.defaultTimeoutSeconds > 3600)) {
-      throw Error('workerPool.defaultTimeoutSeconds must be an integer between 60 and 3600');
-    }
-    if (wp.spawnJitterMinMs !== undefined && (!Number.isSafeInteger(wp.spawnJitterMinMs) || wp.spawnJitterMinMs < 0 || wp.spawnJitterMinMs > 60_000)) {
-      throw Error('workerPool.spawnJitterMinMs must be an integer between 0 and 60000');
-    }
-    if (wp.spawnJitterMaxMs !== undefined && (!Number.isSafeInteger(wp.spawnJitterMaxMs) || wp.spawnJitterMaxMs < 0 || wp.spawnJitterMaxMs > 60_000)) {
-      throw Error('workerPool.spawnJitterMaxMs must be an integer between 0 and 60000');
-    }
-    if (wp.spawnJitterMinMs !== undefined && wp.spawnJitterMaxMs !== undefined && wp.spawnJitterMinMs > wp.spawnJitterMaxMs) {
-      throw Error('workerPool.spawnJitterMinMs cannot exceed workerPool.spawnJitterMaxMs');
-    }
-    if (wp.disallowedProfiles !== undefined && (!Array.isArray(wp.disallowedProfiles) || wp.disallowedProfiles.some((x: unknown) => typeof x !== 'string' || !x.trim()))) {
-      throw Error('workerPool.disallowedProfiles must be an array of non-empty profile IDs');
-    }
-    if (wp.profiles !== undefined) {
-      if (!wp.profiles || typeof wp.profiles !== 'object' || Array.isArray(wp.profiles)) {
-        throw Error('workerPool.profiles must be an object keyed by profile ID');
-      }
-      for (const [profileId, rawEntry] of Object.entries(wp.profiles)) {
-        if (!profileId.trim()) throw Error('workerPool.profiles keys must be non-empty');
-        const entry = rawEntry as any;
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-          throw Error(`workerPool.profiles[${profileId}] must be an object`);
-        }
-        if (typeof entry.enabled !== 'boolean') {
-          throw Error(`workerPool.profiles[${profileId}].enabled must be boolean`);
-        }
-        if (!['codex', 'gemini', 'claude'].includes(entry.engine)) {
-          throw Error(`workerPool.profiles[${profileId}].engine must be codex, gemini, or claude`);
-        }
-        if (!Number.isSafeInteger(entry.maxConcurrent) || entry.maxConcurrent < 1 || entry.maxConcurrent > 32) {
-          throw Error(`workerPool.profiles[${profileId}].maxConcurrent must be an integer between 1 and 32`);
-        }
-        if (!Number.isSafeInteger(entry.weight) || entry.weight < 1 || entry.weight > 1000) {
-          throw Error(`workerPool.profiles[${profileId}].weight must be an integer between 1 and 1000`);
-        }
-        if (entry.model !== undefined && (typeof entry.model !== 'string' || !entry.model.trim())) {
-          throw Error(`workerPool.profiles[${profileId}].model must be a non-empty string`);
-        }
-        if (entry.effort !== undefined && (typeof entry.effort !== 'string' || !entry.effort.trim())) {
-          throw Error(`workerPool.profiles[${profileId}].effort must be a non-empty string`);
-        }
-      }
-    }
+    cfg.workerPool = validateWorkerPoolConfig(cfg.workerPool);
   }
   if (options.createDirs !== false) ensureConfigDirs(cfg);
   Object.defineProperty(cfg, LOADED_CONFIG_FILE, {

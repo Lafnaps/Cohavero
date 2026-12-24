@@ -76,6 +76,7 @@ import { CapacityProvider, CapacityButton, CapacityBadge } from "./capacity";
 import { WorkButton, ResumeBlockerFeedback } from "./work-controls";
 import { EngineButton } from "./engine-button";
 import { StorageUsageButton } from "./storage-usage-button";
+import { WorkerPoolSettingsButton } from "./worker-pool-settings-button";
 import { EntityDispatcher } from "./dispatcher";
 import { HelpButton, HelpProvider } from './help';
 import { useVisibleViewport } from './viewport';
@@ -1768,6 +1769,7 @@ function App() {
             <button type="button" onClick={() => setConnectionsOpen(true)}>{t('main.toolsConnections')}</button>
             <EngineButton api={api} post={post} />
             <CapacityButton />
+            <WorkerPoolSettingsButton api={api} post={post} />
           </>}
           projectTools={<>
             <button type="button" onClick={() => openFoldersModal(toolsTriggerRef.current)}>{t('main.toolsFolders')}</button>

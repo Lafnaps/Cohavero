@@ -57,6 +57,10 @@ import {
   switchEngineVersion,
 } from "./engine-versions.ts";
 import {
+  applyWorkerPoolSettingsUpdate,
+  readWorkerPoolSettingsSnapshot,
+} from "./worker-pool-settings.ts";
+import {
   assignProjectsToFolder,
   createProjectFolder,
   deleteProjectFolder,
@@ -1257,6 +1261,46 @@ export async function handleManagerWorkspaceRoute(
         eventSeq: state.notificationSeq,
       }),
     );
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/worker-pool/settings") {
+    const snap = readWorkerPoolSettingsSnapshot({
+      cfg,
+      allProfiles: () => (ctx.allProfiles ? ctx.allProfiles() : profiles(cfg)),
+      workerPool: ctx.workerPool,
+      sidecarAudit: ctx.sidecarAudit,
+      notify,
+      shuttingDown: () => state.shuttingDown,
+    });
+    json(res, 200, snap);
+    return true;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/worker-pool/settings") {
+    const data = await body(req);
+    try {
+      const updated = await applyWorkerPoolSettingsUpdate(
+        {
+          cfg,
+          allProfiles: () => (ctx.allProfiles ? ctx.allProfiles() : profiles(cfg)),
+          workerPool: ctx.workerPool,
+          sidecarAudit: ctx.sidecarAudit,
+          notify,
+          shuttingDown: () => state.shuttingDown,
+        },
+        data,
+      );
+      json(res, 200, updated);
+    } catch (err: any) {
+      const status = typeof err?.status === "number" ? err.status : 500;
+      json(res, status, {
+        error: String(err?.message || err),
+        ...(err?.code ? { code: err.code } : {}),
+        ...(err?.notAccepted ? { notAccepted: true } : {}),
+        ...(err?.settings ? { settings: err.settings } : {}),
+      });
+    }
     return true;
   }
 
