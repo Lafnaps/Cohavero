@@ -23,10 +23,33 @@ export function assertWslAllowed(pool: WorkerPoolConfig | undefined, distro: str
   }
 }
 
+// Kept independently executable so the permission and unlink order can be
+// tested on development hosts without a registered WSL distribution.
+export const wslCleanupScript = String.raw`
+def cleanup(base):
+    def restore(directory):
+        try:
+            if not stat.S_ISDIR(os.lstat(directory).st_mode): return False
+            os.chmod(directory, 0o700)
+            return True
+        except FileNotFoundError:
+            return False
+
+    if not restore(base): raise RuntimeError('WSL run directory is unavailable')
+    home = os.path.join(base, 'home')
+    if restore(home):
+        try: os.unlink(os.path.join(home, 'auth.json'))
+        except (FileNotFoundError, IsADirectoryError): pass
+    # Repair each real directory before descending into it. Never chmod a link.
+    for parent, dirs, _ in os.walk(base, topdown=True, followlinks=False):
+        dirs[:] = [name for name in dirs if restore(os.path.join(parent, name))]
+    shutil.rmtree(base)
+`;
+
 // A fixed Linux supervisor owns the private directory and the process group.
 // No job data in shell arguments. EOF on the control pipe also covers manager exit.
 const supervisor = String.raw`
-import ctypes, json, os, pwd, select, shutil, signal, subprocess, sys, tempfile, time
+import ctypes, json, os, pwd, select, shutil, signal, stat, subprocess, sys, tempfile, time
 os.umask(0o077)
 cancelled = False
 def cancel(*unused):
@@ -42,27 +65,47 @@ home, tmp, sqlite = [base + '/' + n for n in ('home','tmp','sqlite')]
 deadline = time.monotonic() + job['ms'] / 1000
 children = '/proc/self/task/%d/children' % os.getpid()
 # Adopt detached grandchildren as well as terminating the session we started.
-if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
+prctl = ctypes.CDLL(None).prctl
+prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+prctl.restype = ctypes.c_int
+if prctl(36, 1, 0, 0, 0):
     sys.exit(1)
 
+def reaped(p):
+    if p.poll() is None: return False
+    while True:
+        try:
+            if not os.waitpid(-1, os.WNOHANG)[0]: return False
+        except ChildProcessError:
+            return True
+
 def stop(p):
+    if reaped(p): return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try: os.killpg(p.pid, sig)
         except ProcessLookupError: pass
         until = time.monotonic() + (0.6 if sig == signal.SIGTERM else 2)
         while time.monotonic() < until:
-            p.poll()
-            if p.returncode is not None:
-                while True:
-                    try:
-                        if not os.waitpid(-1, os.WNOHANG)[0]: break
-                    except ChildProcessError: return
+            if reaped(p): return
             with open(children) as f:
                 for pid in f.read().split():
                     try: os.kill(int(pid), sig)
                     except ProcessLookupError: pass
             time.sleep(0.03)
     raise RuntimeError('WSL children did not exit')
+
+${wslCleanupScript}
+
+def read_output(out):
+    try:
+        fd = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ''
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError('Expected a regular Codex output file with one link')
+        return f.read(1048576).decode('utf-8', 'replace')
 
 def run():
     for d in (home,tmp,sqlite): os.mkdir(d,0o700)
@@ -96,21 +139,22 @@ def run():
         finally:
             stop(p)
         result = dict(code=p.returncode,timeout=timeout)
-        if verify:
-            for name, stream in [('stdout',stdout),('stderr',stderr)]:
-                stream.seek(0)
-                result[name] = stream.read(65536).decode('utf8','replace')
-        elif p.returncode == 0:
-            with os.fdopen(os.open(out, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
-                result['output'] = f.read(1048576).decode('utf8','replace')
+        # Keep room in the transcript for the last diagnostic, even on timeout.
+        limit = 65536
+        stdout.seek(0)
+        stderr.seek(max(0, os.fstat(stderr.fileno()).st_size - limit))
+        result['stdout'] = stdout.read(limit).decode('utf-8', 'replace')
+        result['stderr'] = stderr.read(limit).decode('utf-8', 'replace')
+        if not verify and p.returncode == 0:
+            result['output'] = read_output(out)
         return result
 
 os.mkdir(base,0o700)
 try:
     result = run()
 finally:
-    shutil.rmtree(base)
-print(json.dumps(result,ensure_ascii=False))
+    cleanup(base)
+sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))
 `;
 
 type Launch = Pick<WorkerEngineExecInput, 'workerId' | 'cwd' | 'timeoutMs' | 'signal' | 'onChild'>;
@@ -121,10 +165,17 @@ function checkId(id: string) {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) throw new Error('Invalid WSL worker ID');
 }
 
+function redactWslText(text: string) {
+  // A diagnostic can include quoted authentication fields without a Bearer prefix.
+  return redactWorkerSecrets(text.replace(
+    /("(?:access_token|refresh_token|id_token|openai_api_key)"\s*:\s*")[^"\r\n]*/gi, '$1[REDACTED]',
+  ));
+}
+
 async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
                       start: Launcher = spawn): Promise<WorkerEngineExecOutput> {
   const args = ['-d', distro, '--', '/usr/bin/env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin',
-    'LANG=C.UTF-8', '/usr/bin/python3', '-I', '-c', bootstrap];
+    'LANG=C.UTF-8', 'PYTHONUTF8=1', '/usr/bin/python3', '-I', '-X', 'utf8', '-c', bootstrap];
   const header = JSON.stringify({id: input.workerId, cwd: winPathToWslPath(input.cwd),
     ms: input.timeoutMs, size: auth?.length, ...job}) + '\n';
   const env: NodeJS.ProcessEnv = {WSLENV: ''};
@@ -135,6 +186,7 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
   if (result.aborted) return result;
   const child = start('wsl.exe', args, {env, windowsHide: true});
   let response = '';
+  let diagnostics = Buffer.alloc(0);
   let watchdog: NodeJS.Timeout | undefined;
   const cancel = () => {
     // Let Linux finish group teardown and credential removal before releasing the slot.
@@ -152,7 +204,9 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
     child.stdout?.setEncoding('utf8').on('data', chunk => {
       if (response.length < 7 * 1024 * 1024) response += chunk;
     });
-    child.stderr?.resume();
+    child.stderr?.on('data', chunk => {
+      diagnostics = Buffer.concat([diagnostics, Buffer.from(chunk)]).subarray(-4096);
+    });
     child.stdin?.on('error', () => { /* Close without a receipt fails below. */ });
     child.stdin?.write(header);
     if (auth) child.stdin?.write(auth, () => { auth.fill(0); });
@@ -166,14 +220,21 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
     if (input.signal.aborted) cancel();
     const code = await closed;
     result.aborted = input.signal.aborted;
-    if (code !== 0 || !response.trim()) throw new Error('WSL supervisor failed or cleanup was not confirmed');
+    if (code !== 0 || !response.trim()) {
+      // wsl.exe can report launcher errors in UTF-16LE. Python uses UTF-8.
+      const encoding = diagnostics.includes(0) ? 'utf16le' : 'utf8';
+      // Some WSL versions put their error code on stdout. Never echo the job receipt.
+      const launcherCode = response.slice(0, 4096).replace(/\0/g, '').match(/\bWsl\/[\w/.-]{1,160}/i)?.[0];
+      const detail = redactWslText(diagnostics.toString(encoding).replace(/\0/g, '')).trim().slice(-500) || launcherCode;
+      throw new Error('WSL supervisor failed or cleanup was not confirmed' + (detail ? ': ' + detail : ''));
+    }
     let receipt;
     try { receipt = JSON.parse(response); } catch { throw new Error('Invalid WSL supervisor receipt'); }
     result.timedOut ||= receipt.timeout === true;
     result.exitCode = Number.isInteger(receipt.code) ? receipt.code : null;
-    result.rawOutput = receipt.output ?? '';
-    result.stdout = redactWorkerSecrets(receipt.stdout ?? '');
-    result.stderr = redactWorkerSecrets(receipt.stderr ?? '');
+    result.stdout = redactWslText(receipt.stdout ?? '');
+    result.stderr = redactWslText(receipt.stderr ?? '');
+    result.rawOutput = redactWslText(receipt.output ?? '').trim() || result.stdout.trim();
     return result;
   } finally {
     clearTimeout(timer);
@@ -196,6 +257,9 @@ export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPo
   }
   const auth = fs.readFileSync(file);
   try {
+    if (auth.length < 1 || auth.length > 1024 * 1024) {
+      throw new Error('Unexpected Codex authentication file size');
+    }
     return await launch(input, distro, {
       bin: pool?.wslCodexPath ?? DEFAULT_WSL_CODEX_PATH, prompt: input.prompt.replace(/\r\n?/g, '\n'),
       model: input.model, effort: input.effort, sandbox: input.workspaceMode === 'worktree' ? 'workspace-write' : 'read-only',

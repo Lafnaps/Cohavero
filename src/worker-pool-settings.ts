@@ -472,10 +472,10 @@ export async function applyWorkerPoolSettingsUpdate(
   }
 
   // Tools edits only visible fields. Merge against the CAS-checked source,
-  // including an intentionally empty allowlist on disk.
+  // including an empty allowlist or a removed workerPool section on disk.
   function preserveWslSettings(current: WorkerPoolConfig | undefined) {
     const requested = req.workerPool as WorkerPoolConfig;
-    const source = normalizeEffectiveWorkerPool(current ?? deps.cfg.workerPool);
+    const source = normalizeEffectiveWorkerPool(current);
     if (requested.allowedWslDistros === undefined) normalizedWorkerPool.allowedWslDistros = source.allowedWslDistros;
     if (requested.wslCodexPath === undefined) normalizedWorkerPool.wslCodexPath = source.wslCodexPath;
   }

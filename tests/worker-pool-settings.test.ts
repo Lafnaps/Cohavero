@@ -1902,3 +1902,31 @@ test('WSL host settings survive Tools saves, including a CAS reload and an expli
     assert.equal(memory.workerPool.wslCodexPath, workerPool.wslCodexPath);
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });
+
+test('Tools respects deletion of the entire on-disk worker pool after a CAS reload', async () => {
+  const root = makeTempDir('pool-reset-');
+  try {
+    const {cfg, configPath} = createDiskBackedConfig(root, {
+      workerPool: {enabled: false, allowedWslDistros: ['dev'], wslCodexPath: '/opt/tools/codex'},
+    });
+    const deps = {cfg, allProfiles: () => []};
+    const disk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    delete disk.workerPool;
+    fs.writeFileSync(configPath, JSON.stringify(disk));
+    const snapshot = readWorkerPoolSettingsSnapshot(deps);
+    assert.equal(snapshot.diskDiffersFromLive, true);
+    assert.deepEqual(snapshot.diskSettings?.workerPool.allowedWslDistros, []);
+    assert.deepEqual(cfg.workerPool?.allowedWslDistros, ['dev']);
+    await applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: snapshot.configSha256,
+      auditMaxConcurrentGlobal: 4,
+      workerPool: {enabled: false, maxConcurrentGlobal: 2},
+    });
+    for (const current of [cfg, JSON.parse(fs.readFileSync(configPath, 'utf8'))]) {
+      assert.deepEqual(current.workerPool.allowedWslDistros, []);
+      assert.equal(current.workerPool.wslCodexPath, '/usr/local/bin/codex');
+      assert.equal(current.workerPool.maxConcurrentGlobal, 2);
+    }
+    assert.equal(readWorkerPoolSettingsSnapshot(deps).diskDiffersFromLive, false);
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
+});

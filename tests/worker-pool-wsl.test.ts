@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PassThrough} from 'node:stream';
 import {EventEmitter} from 'node:events';
-import type {ChildProcess} from 'node:child_process';
+import {execFileSync, type ChildProcess} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {validateWorkerPoolConfig} from '../src/config.ts';
 import {normalizeStartWorkersRequest, computeLegacyWorkerBatchHash} from '../src/worker-pool-schema.ts';
-import {assertWslAllowed, runWslWorker, runWslVerify, winPathToWslPath} from '../src/worker-pool-wsl.ts';
+import {assertWslAllowed, runWslWorker, runWslVerify, winPathToWslPath, wslCleanupScript} from '../src/worker-pool-wsl.ts';
 import type {WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
 
 const pool = {enabled: true, allowedWslDistros: ['dev.1', 'ci-2'], wslCodexPath: '/opt/cli/codex'};
@@ -71,14 +71,19 @@ test('G180 hashes remain stable, with effective distribution and explicit verifi
   }
 });
 
-function mockLauncher(waitForEof = false, clean = true) {
+function mockLauncher(waitForEof = false, clean = true,
+    receipt: object = {code: 0, output: 'finished', stdout: 'verified', timeout: false},
+    diagnostics = Buffer.alloc(0), launcherOutput = Buffer.alloc(0)) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const child = Object.assign(new EventEmitter(), {stdin, stdout, stderr: new PassThrough()});
   const data: Buffer[] = [];
   stdin.on('data', chunk => data.push(Buffer.from(chunk)));
   const close = () => {
-    if (clean) stdout.write(JSON.stringify({code: 0, output: 'finished', stdout: 'verified', timeout: false}));
+    if (clean) stdout.write(JSON.stringify(receipt));
+    else stdout.write(launcherOutput);
+    child.stderr.write(diagnostics.subarray(0, 7));
+    child.stderr.write(diagnostics.subarray(7));
     child.emit('close', clean ? 0 : 1);
   };
   return {
@@ -87,6 +92,7 @@ function mockLauncher(waitForEof = false, clean = true) {
       assert.equal(file, 'wsl.exe');
       assert.deepEqual(args.slice(0, 5), ['-d','dev.1','--','/usr/bin/env','-i']);
       assert.equal(opts.env.WSLENV, '');
+      assert.ok(args.includes('PYTHONUTF8=1'));
       assert.equal(Object.keys(opts.env).some(k => /^(COHAVERO_|TEMP|TMP|AW_TASK_PROXY_TOKEN)/i.test(k)), false);
       assert.doesNotMatch(JSON.stringify(args), /test-fixture|private-job/);
       if (waitForEof) stdin.once('finish', close);
@@ -96,7 +102,7 @@ function mockLauncher(waitForEof = false, clean = true) {
   };
 }
 
-test('Codex uses a private pipe, LF prompt, explicit sandbox and mandatory cleanup receipt', async () => {
+async function withProfile(check: (input: WorkerEngineExecInput) => Promise<void>) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-wsl-'));
   try {
     fs.writeFileSync(path.join(root, 'auth.json'), 'test-fixture');
@@ -106,6 +112,13 @@ test('Codex uses a private pipe, LF prompt, explicit sandbox and mandatory clean
       cwd: folder, profile: {path: root, id: 'dev', engine: 'codex', model: 'sample', effort: 'medium', hasLogin: true}, signal: new AbortController().signal, timeoutMs: 2000, onChild() {},
       model: 'sample', effort: 'medium', prompt: 'private-job\r\nnext',
     };
+    await check(input);
+    assert.equal(fs.readFileSync(path.join(root, 'auth.json'), 'utf8'), 'test-fixture');
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
+}
+
+test('Codex uses a private pipe, LF prompt, explicit sandbox and mandatory cleanup receipt', async () => {
+  await withProfile(async input => {
     const mock = mockLauncher();
     assert.equal((await runWslWorker(input, pool, mock.spawn)).rawOutput, 'finished');
     const [json, auth] = mock.read(), header = JSON.parse(json);
@@ -119,8 +132,7 @@ test('Codex uses a private pipe, LF prompt, explicit sandbox and mandatory clean
     assert.equal(JSON.parse(ro.read()[0]).sandbox, 'read-only');
     await assert.rejects(runWslWorker({...input, workerId: '../other'}, pool, mock.spawn), /worker ID/);
     await assert.rejects(runWslWorker(input, pool, mockLauncher(false, false).spawn), /cleanup/);
-    assert.equal(fs.readFileSync(path.join(root, 'auth.json'), 'utf8'), 'test-fixture');
-  } finally { fs.rmSync(root, {recursive: true, force: true}); }
+  });
 });
 
 test('WSL verification strips CR, receives no profile and waits for Linux cleanup on cancel and timeout', async () => {
@@ -142,4 +154,97 @@ test('WSL verification strips CR, receives no profile and waits for Linux cleanu
     assert.equal(tail, '');
     assert.equal(JSON.parse(header).size, undefined);
   }
+});
+
+test('WSL Codex preserves redacted diagnostics on failure and timeout', async () => {
+  await withProfile(async input => {
+    const marker = 'aB7C'.repeat(6);
+    for (const timeout of [false, true]) {
+      const mock = mockLauncher(false, true, {
+        code: timeout ? -15 : 17, timeout,
+        stdout: 'step 1: Bearer ' + marker, stderr: 'quota: Bearer ' + marker,
+      });
+      const result = await runWslWorker(input, pool, mock.spawn);
+      assert.equal(result.exitCode, timeout ? -15 : 17);
+      assert.equal(result.timedOut, timeout);
+      assert.equal(result.stdout, 'step 1: Bearer [REDACTED]');
+      assert.equal(result.stderr, 'quota: Bearer [REDACTED]');
+      assert.equal(result.rawOutput, result.stdout);
+    }
+  });
+});
+
+test('WSL Codex uses trimmed stdout when the output file is absent or empty', async () => {
+  await withProfile(async input => {
+    for (const output of [undefined, '  \n', ' report ']) {
+      const mock = mockLauncher(false, true, {code: 0, output, stdout: '  Build ✓ \n', timeout: false});
+      const result = await runWslWorker(input, pool, mock.spawn);
+      assert.equal(result.rawOutput, output?.trim() || 'Build ✓');
+      assert.equal(result.exitCode, 0);
+    }
+  });
+});
+
+test('WSL launch failure includes a bounded, redacted diagnostic tail', async () => {
+  await withProfile(async input => {
+    const marker = 'b7Wt'.repeat(6);
+    const missing = Buffer.from('Error code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\n' + marker, 'utf16le');
+    await assert.rejects(runWslWorker(input, pool, mockLauncher(false, false, {}, undefined, missing).spawn),
+      /Wsl\/Service\/WSL_E_DISTRO_NOT_FOUND$/);
+    for (const encoding of ['utf8', 'utf16le'] as const) {
+      const data = Buffer.from('discard-me' + 'x'.repeat(6000) + ' {"id_token":"' + marker + '"} missing helper: Bearer ' + marker, encoding);
+      await assert.rejects(runWslWorker(input, pool, mockLauncher(false, false, {}, data).spawn), (error: Error) => {
+        assert.match(error.message, /missing helper: Bearer \[REDACTED\]/);
+        assert.doesNotMatch(error.message, /discard-me|\0|test-fixture/);
+        assert.ok(!error.message.includes(marker));
+        assert.ok(error.message.length <= 600);
+        return true;
+      });
+    }
+  });
+});
+
+// Run the supervisor's own cleanup routine even on hosts without WSL.
+test('WSL removes the staged login before pruning read-only home and build directories', () => {
+  const python = process.env.AW_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const check = String.raw`
+import os, shutil, stat, tempfile
+from pathlib import Path
+${wslCleanupScript}
+
+with tempfile.TemporaryDirectory() as root:
+    base = Path(root) / 'job'
+    home = base / 'home'
+    ro = base / 'tmp' / 'ro'
+    nested = ro / 'fixture'
+    home.mkdir(parents=True)
+    nested.mkdir(parents=True)
+    auth = home / 'auth.json'
+    auth.write_text('fixture')
+    (nested / 'artifact').touch()
+    outside = Path(root) / 'outside'
+    outside.mkdir()
+    if os.name == 'posix':
+        outside.chmod(0o750)
+        (ro / 'link').symlink_to(outside, target_is_directory=True)
+    nested.chmod(0o400)
+    ro.chmod(0o500)
+    home.chmod(0o500)
+    base.chmod(0o500)
+    remove = shutil.rmtree
+    def inspect(directory):
+        assert not auth.exists()
+        if os.name == 'posix':
+            assert all(stat.S_IMODE(p.stat().st_mode) == 0o700 for p in (base, home, ro, nested))
+            assert stat.S_IMODE(outside.stat().st_mode) == 0o750
+        remove(directory)
+    shutil.rmtree = inspect
+    try:
+        cleanup(str(base))
+    finally:
+        shutil.rmtree = remove
+    assert not base.exists() and outside.is_dir()
+    print('clean')
+`;
+  assert.equal(execFileSync(python, ['-I', '-c', check], {windowsHide: true, encoding: 'utf8'}).trim(), 'clean');
 });
