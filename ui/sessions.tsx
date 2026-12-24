@@ -1,3 +1,4 @@
+import {canHighlightBackground, workerAccent, workerLabel} from './worker-activity';
 import React, { useMemo, useState } from "react";
 import { isPersonalConversation } from "./interface-state";
 import { laneActivity } from "./activity-state";
@@ -94,9 +95,11 @@ export function SessionOverview({
         statusKind: view.activity.kind || view.status || "idle",
         statusLabel: view.attention
           ? t('sessions.needsDecision')
+          : view.activeWorkers && workerAccent(view.activity)
+            ? workerLabel(view.activeWorkers, t)
           : view.activity.kind === "running"
             ? t('status.running')
-            : view.activeAudit
+            : view.activeAudit && canHighlightBackground(view.activity)
               ? (view.activeAudit.status === "stopping" ? t('sessions.auditStopping') : t('sessions.auditModel', { model: view.activeAudit.modelLabel }))
               : view.activity.label || view.label || t('status.idle'),
         attention: !!view.attention,
@@ -129,9 +132,11 @@ export function SessionOverview({
         statusKind: act.kind || chat.status || "idle",
         statusLabel: attention
           ? t('sessions.needsDecision')
+          : act.activeWorkers && workerAccent(act)
+            ? workerLabel(act.activeWorkers, t)
           : act.kind === "running"
             ? t('status.running')
-            : chat.activeAudit
+            : chat.activeAudit && canHighlightBackground(act)
               ? (chat.activeAudit.status === "stopping" ? t('sessions.auditStopping') : t('sessions.auditModel', { model: chat.activeAudit.modelLabel }))
               : act.label || getChatStatusLabel(chat.status, t) || t('status.idle'),
         attention,
@@ -327,7 +332,7 @@ export function SessionOverview({
                           </small>
                           {lane.error && <span className="overview-error">{lane.error}</span>}
                         </span>
-                        <span className={"overview-lane-status " + (lane.attention ? "attention" : lane.working ? "working" : lane.statusKind)}>
+                        <span className={"overview-lane-status " + (lane.attention ? "attention" : lane.working && !["checking","failed","paused"].includes(lane.statusKind) ? "working" : lane.statusKind)}>
                           {lane.statusLabel}
                         </span>
                       </button>
@@ -384,7 +389,7 @@ export function SessionOverview({
                         {[lane.profile, lane.model || lane.engine].filter(Boolean).join(" · ")}
                       </small>
                     </span>
-                    <span className={"overview-lane-status " + (lane.attention ? "attention" : lane.working ? "working" : lane.statusKind)}>
+                    <span className={"overview-lane-status " + (lane.attention ? "attention" : lane.working && !["checking","failed","paused"].includes(lane.statusKind) ? "working" : lane.statusKind)}>
                       {lane.statusLabel}
                     </span>
                   </button>

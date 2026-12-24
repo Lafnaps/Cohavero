@@ -26,6 +26,7 @@ import {
   type SelfContinueReceipt,
 } from './manual-self-continue.ts';
 import {isApplicationOrEffectUnknownHold, SYSTEM_SENDER_WORKERS} from './system-facts.ts';
+import {activeConversationSummaries, activeWorkerBatches} from './worker-pool-active.ts';
 import {assertNoReparseInChain, isWithinStorageRoot} from './storage-routing.ts';
 import {
   buildWorkerBatchCardSummary,
@@ -584,36 +585,15 @@ export class WorkerPoolService {
   }
 
   activeSummaryForConversation(conversationId: string): ActiveWorkerPoolSummary | null {
-    const activeBatchIds = new Set<string>();
-    for (const run of this.active.values()) {
-      if (run.conversationId === conversationId) activeBatchIds.add(run.batchId);
-    }
-    for (const q of this.queue) {
-      if (q.conversationId === conversationId) activeBatchIds.add(q.batchId);
-    }
-    if (activeBatchIds.size === 0) return null;
+    return activeConversationSummaries(this.deps.store.db, conversationId).get(conversationId) ?? null;
+  }
 
-    let latest: ActiveWorkerPoolSummary | null = null;
-    for (const batchId of activeBatchIds) {
-      const batch = this.getBatch(batchId, conversationId);
-      if (!batch) continue;
-      const workers = this.listWorkersForBatch(batchId);
-      const counts = deriveBatchStatus(workers);
-      const summary: ActiveWorkerPoolSummary = {
-        batchId: batch.id,
-        status: batch.status === 'stopping' ? 'stopping' : 'running',
-        total: counts.total,
-        completed: counts.completed,
-        running: counts.running,
-        queued: counts.queued,
-        failed: counts.failed,
-        startedAt: batch.createdAt,
-      };
-      if (!latest || summary.startedAt >= latest.startedAt) {
-        latest = summary;
-      }
-    }
-    return latest;
+  activeSummaries() {
+    return activeConversationSummaries(this.deps.store.db);
+  }
+
+  activeBatches(projects: ReadonlyMap<string, string>) {
+    return activeWorkerBatches(this.deps.store.db, projects);
   }
 
   activeFingerprint(): string {

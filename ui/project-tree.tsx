@@ -1,3 +1,4 @@
+import type {ActiveWorkerPoolSummary} from '../src/worker-pool-schema';
 import React,{useEffect,useMemo,useRef,useState} from "react";
 import {getActiveI18n, isImeComposing, useI18n} from "./i18n/index.ts";
 import {entityView} from "./workbench";
@@ -6,6 +7,8 @@ import {ActivityDetailsButton} from "./activity-indicator";
 import {EntityGlyph,FolderDisclosureIcon,ProjectGlyph,type FolderDisclosureState} from "./project-appearance";
 import {groupUnread,matchesUnreadFilter,readyForOwner,resultBucket} from "./unread-groups";
 import {ReadMarkIcon,UnreadSummary} from "./unread-summary";
+import {WorkerChip} from './worker-pool-card';
+import {canHighlightBackground, workerAccent, workerHint} from './worker-activity';
 import {projectActivity} from "./activity-state";
 import {
   useFolderDisclosure,
@@ -250,6 +253,12 @@ export function ProjectTree({
     const working = states.filter((s: any) => s.working).length;
     const auditingStates = states.filter((s: any) => Boolean(s.activeAudit));
     const auditingCount = auditingStates.length;
+    const pools: ActiveWorkerPoolSummary[] = states.flatMap((s: ReturnType<typeof entityView>) => s.activeWorkers ? [s.activeWorkers] : []);
+    const projectPool = pools.length ? pools.reduce((a, b) => ({
+      ...a, status: a.status === 'stopping' && b.status === 'stopping' ? 'stopping' : 'running',
+      running: a.running + b.running, queued: a.queued + b.queued, failed: a.failed + b.failed,
+      completed: a.completed + b.completed, total: a.total + b.total,
+    })) : null;
     const projectStates = states;
     const groupActivity = projectActivity(projectStates);
     const ownerWaits = projectStates.filter((s: any) => s.activity.ownerRequired || s.activity.waitKind === 'owner').length;
@@ -272,7 +281,7 @@ export function ProjectTree({
 
     return (
       <ProjectGroup
-        className={(single ? "single-entity-project " : "") + (working ? "project-working" : projectAttention ? "project-attention" : "") + (auditingCount > 0 ? " project-auditing" : "")}
+        className={(single ? "single-entity-project " : "") + (ownerWaits || projectAttention ? "project-attention" : working && canHighlightBackground(groupActivity) ? "project-working" : "") + (auditingCount > 0 && !ownerWaits && canHighlightBackground(groupActivity) ? " project-auditing" : "")}
         key={p.id}
         open={single ? undefined : expanded}
       >
@@ -309,6 +318,7 @@ export function ProjectTree({
               onClick={event => { event.preventDefault(); event.stopPropagation(); onProject(p.id); }}
             >
               <span className="project-name-text">{projectLabel}</span>
+              {collapsed && projectPool && <WorkerChip value={projectPool} compact/>}
               {collapsed && auditingCount > 0 && (
                 <span
                   className="project-audit-chip"
@@ -330,7 +340,7 @@ export function ProjectTree({
               state={groupActivity}
               chatIds={states.filter((s: any) => !s.run).map((s: any) => s.chat?.id).filter(Boolean)}
               count={ownerWaits ? undefined : working || undefined}
-              title={[t('tree.summaryEntities', {count: fmt.number(p.entities.length)}), ownerWaits ? t('tree.summaryOwnerWaits', {count: fmt.number(ownerWaits)}) : '', auditingCount ? t('tree.summaryAuditing', {count: fmt.number(auditingCount)}) : '', working > auditingCount ? t('tree.summaryWorking', {count: fmt.number(working - auditingCount)}) : !auditingCount && !ownerWaits ? groupActivity.label : '', projectAttention ? t('tree.summaryAttention') : ''].filter(Boolean).join(' · ')}
+              title={[t('tree.summaryEntities', {count: fmt.number(p.entities.length)}), projectPool ? workerHint(projectPool, t) : '', ownerWaits ? t('tree.summaryOwnerWaits', {count: fmt.number(ownerWaits)}) : '', auditingCount ? t('tree.summaryAuditing', {count: fmt.number(auditingCount)}) : '', working > auditingCount ? t('tree.summaryWorking', {count: fmt.number(working - auditingCount)}) : !auditingCount && !ownerWaits ? groupActivity.label : '', projectAttention ? t('tree.summaryAttention') : ''].filter(Boolean).join(' · ')}
             />
           </summary>
         )}
@@ -385,6 +395,7 @@ export function ProjectTree({
                   }
                 : {}),
             };
+            const activeWorkers = state.activeWorkers;
             const activeAudit = state.activeAudit || null;
             const auditStopping = activeAudit?.status === 'stopping';
             const auditHint = activeAudit
@@ -396,13 +407,14 @@ export function ProjectTree({
                 })
               : '';
             const hasWaitingChip = !isDelegatedRunning && isWaitingChildren && Boolean(waitingOn && waitingOn.total > 0);
-            const hasSublineChips = Boolean(activeAudit || isDelegatedRunning || hasWaitingChip);
+            const hasSublineChips = Boolean(activeWorkers || activeAudit || isDelegatedRunning || hasWaitingChip);
             const rowClasses = [
               "entity-row",
               "state-" + state.activity.kind,
               isDelegatedRunning ? "state-running-delegated" : "",
               isWaitingChildren ? "state-waiting-children" : "",
-              activeAudit ? "has-active-audit" : "",
+              activeAudit && canHighlightBackground(state.activity) ? "has-active-audit" : "",
+              workerAccent(state.activity) && !state.attention ? "has-active-workers" : "",
               hasSublineChips ? "has-subline-chips" : "",
               isPeerHighlighted ? "delegation-peer-highlight" : "",
               results.ready ? "ready-for-owner" : "",
@@ -411,6 +423,7 @@ export function ProjectTree({
             const entityDisplayName = safeEntityName(e, p);
             const rowTitle = [
               `${entityDisplayName} · ${state.activity.label}${state.profile ? " · " + state.profile : ""}${state.pending ? ` · ${t('tree.pendingAssignments', {count: fmt.number(state.pending)})}` : ""}`,
+              activeWorkers ? workerHint(activeWorkers, t) : "",
               auditHint,
               originHint,
               waitingSummaryTitle || state.activity.detail,
@@ -420,6 +433,7 @@ export function ProjectTree({
                 key={e.entity}
                 className={rowClasses}
                 data-delegation-linked={hasDelegationLink ? "true" : undefined}
+                data-workers-active={activeWorkers ? "true" : undefined}
                 data-audit-active={activeAudit ? "true" : undefined}
                 onMouseEnter={hasDelegationLink ? () => setHoveredChatId(chatId) : undefined}
                 onMouseLeave={hasDelegationLink ? () => setHoveredChatId((prev) => (prev === chatId ? null : prev)) : undefined}
@@ -440,6 +454,7 @@ export function ProjectTree({
                   </span>
                   {hasSublineChips && (
                     <span className="entity-subline">
+                      {activeWorkers && <WorkerChip value={activeWorkers}/>}
                       {activeAudit && (
                         <span
                           className={'lane-audit-chip' + (auditStopping ? ' is-stopping' : '')}
@@ -623,7 +638,7 @@ export function ProjectTree({
           data-folder-id={folder.id}
           className={
             "project-folder-group" +
-            (folderWorking ? " folder-working" : folderAttention ? " folder-attention" : "")
+            (folderOwnerWaits || folderAttention ? " folder-attention" : folderWorking && canHighlightBackground(folderActivity) ? " folder-working" : "")
           }
           open={folderExpanded}
         >

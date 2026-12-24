@@ -169,6 +169,7 @@ export interface WorkerBatchCardSummary {
 
 export interface ActiveWorkerPoolSummary {
   batchId: string;
+  cardMessageId?: string | null;
   status: 'running' | 'stopping';
   total: number;
   completed: number;
@@ -176,6 +177,40 @@ export interface ActiveWorkerPoolSummary {
   queued: number;
   failed: number;
   startedAt: string;
+}
+
+export interface ActiveWorker extends Pick<WorkerCardItemSummary,
+  'workerId' | 'label' | 'workspace' | 'status' | 'engine' | 'profile' | 'model' | 'errorMessage' | 'startedAt' | 'finishedAt'> {
+  effort: string;
+  wslDistro: string | null;
+  createdAt: string;
+}
+
+export interface ActiveWorkerBatch {
+  batchId: string;
+  cardMessageId: string | null;
+  conversationId: string;
+  chatTitle: string;
+  projectId: string;
+  projectName: string;
+  entity: string;
+  status: ActiveWorkerPoolSummary['status'];
+  wakeOn: WorkerWakeMode;
+  createdAt: string;
+  counts: Omit<ReturnType<typeof deriveBatchStatus>, 'status'>;
+  workers: ActiveWorker[];
+}
+
+export interface ActiveWorkersSnapshot {
+  runtime: {
+    activeGlobalCount: number;
+    queuedCount: number;
+    pendingFinalizationsCount: number;
+    maxConcurrentGlobal: number;
+    activeAudits: number;
+    shuttingDown: boolean;
+  };
+  batches: ActiveWorkerBatch[];
 }
 
 export const MAX_WORKERS_PER_BATCH = 12;
@@ -311,6 +346,10 @@ export function installWorkerPoolSchema(db: DatabaseSync): void {
       ON worker_batches(conversation_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_worker_batches_wake
       ON worker_batches(wake_state, status);
+    CREATE INDEX IF NOT EXISTS idx_worker_batches_active ON worker_batches(conversation_id, id)
+      WHERE status IN ('running', 'stopping');
+    CREATE INDEX IF NOT EXISTS idx_worker_runs_active ON worker_runs(conversation_id, batch_id)
+      WHERE status IN ('running', 'queued', 'stopping');
     CREATE INDEX IF NOT EXISTS idx_worker_runs_batch
       ON worker_runs(batch_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_worker_runs_conv

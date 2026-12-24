@@ -205,7 +205,10 @@ export function currentSessionActivity(value:any,chat?:any):ActivityState {
     label:treeLabel,
     detail,
     ...(waitingFor?{waitingFor}:{}),
-    ...(view.server?.runState==='waiting_children' || waitingOn?{waitingChildren:true}:{}),
+    ...(view.waitKind!=='workers' && (view.server?.runState==='waiting_children' || waitingOn)?{waitingChildren:true}:{}),
+    ...(view.stopRequested || view.uncertain || view.server?.taskWait || view.kind==='historical' ||
+      view.server?.blockingIncomingWork || ['reconciling','paused_by_owner','failed','uncertain'].includes(chat?.status)
+      ? {backgroundBlocked:true} : {}),
     ...(view.server?.delegation?{delegation:view.server.delegation}:{}),
     ...(view.server?.childrenProgress?{childrenProgress:view.server.childrenProgress}:{}),
     ...owner,

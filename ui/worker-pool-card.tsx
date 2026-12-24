@@ -5,9 +5,10 @@ import type {
   WorkerRunStatus,
 } from '../src/worker-pool-schema';
 import {useI18n, type I18nContextValue} from './i18n/index.ts';
+import {workerHint} from './worker-activity';
 import './worker-pool-card.css';
 
-function formatElapsed(
+export function formatElapsed(
   startedAt: string,
   finishedAt: string | null | undefined,
   nowMs: number,
@@ -23,7 +24,7 @@ function formatElapsed(
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-function workerStatusLabel(status: WorkerRunStatus, t: I18nContextValue['t']): string {
+export function workerStatusLabel(status: WorkerRunStatus, t: I18nContextValue['t']): string {
   switch (status) {
     case 'queued':
       return t('workers.status.queued');
@@ -46,6 +47,59 @@ function workerStatusLabel(status: WorkerRunStatus, t: I18nContextValue['t']): s
   }
 }
 
+export function WorkerChip({value, compact = false}: {value: ActiveWorkerPoolSummary; compact?: boolean}) {
+  const {t} = useI18n();
+  const hint = workerHint(value, t);
+  return <span className={compact ? 'project-worker-chip' : 'lane-worker-chip'} title={hint}
+    aria-label={t('workers.label') + ' · ' + hint}>
+    <span className="worker-pulse" aria-hidden="true"/>
+    {!compact && <span>{value.status === 'stopping' ? t('workers.status.stopping') : t('workers.label')}</span>}
+    <bdi dir="ltr">{value.completed}/{value.total}</bdi>
+  </span>;
+}
+
+export function WorkerActivityCard({value}: {value: ActiveWorkerPoolSummary}) {
+  const {t} = useI18n();
+  return <section className="worker-activity-card" aria-label={t('workers.monitor.title')}>
+    <div><strong>{t('workers.label')}</strong>
+      <span>{workerStatusLabel(value.status, t)}</span>
+      <bdi dir="ltr">{value.completed}/{value.total}</bdi>
+    </div>
+    <progress max={Math.max(1, value.total)} value={value.completed} aria-label={t('workers.progress', {completed:value.completed, total:value.total})}/>
+    <small>{workerHint(value, t)}</small>
+  </section>;
+}
+
+export function jumpToWorkerBatch(root: HTMLElement | null, batchId: string) {
+  const card = root?.querySelector<HTMLElement>(`[data-worker-batch-id="${CSS.escape(batchId)}"]`);
+  if (!card) return false;
+  card.scrollIntoView({behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'center'});
+  card.classList.remove('is-flash');
+  void card.offsetWidth;
+  card.classList.add('is-flash');
+  return true;
+}
+
+export function WorkerMonitorButton({chats, open, onOpen}: {
+  chats: {activeWorkers?: ActiveWorkerPoolSummary | null}[]; open: boolean; onOpen: () => void;
+}) {
+  const {t} = useI18n();
+  let running = 0, queued = 0;
+  for (const chat of chats) {
+    running += chat.activeWorkers?.running ?? 0;
+    queued += chat.activeWorkers?.queued ?? 0;
+  }
+  if (!running && !queued && !open) return null;
+  const title = t('workers.monitor.badge', {running, queued});
+  return <button type="button" className="worker-monitor-button" onClick={onOpen}
+    aria-label={title} title={title} aria-haspopup="dialog" aria-expanded={open}>
+    <span className="worker-pulse" aria-hidden="true"/>
+    <span className="worker-monitor-label">{t('workers.label')} · </span>
+    <bdi className="worker-monitor-compact" dir="ltr">{running || queued}</bdi>
+    <bdi className="worker-monitor-count" dir="ltr">{running}{queued > 0 && <span className="worker-monitor-queue"> (+{queued})</span>}</bdi>
+  </button>;
+}
+
 export function ActiveWorkersHeaderChip({
   value,
   onJump,
@@ -65,13 +119,13 @@ export function ActiveWorkersHeaderChip({
   return (
     <button
       type="button"
-      className="header-audit-pill"
-      title={t('workers.jumpTitle', {completed: value.completed, total: value.total})}
+      className="header-audit-pill header-worker-pill"
+      title={t('workers.jumpTitle', {completed: value.completed, total: value.total}) + '\n' + workerHint(value, t)}
       onClick={() => onJump(value.batchId)}
     >
       <span className="sidecar-audit-dot" aria-hidden="true" />
       <span className="header-audit-pill-label">
-        {t('workers.label')} · {value.completed}/{value.total}
+        {value.status === 'stopping' ? t('workers.status.stopping') : t('workers.label')} · <bdi dir="ltr">{value.completed}/{value.total}</bdi>
       </span>
       {elapsed && <span className="header-audit-pill-timer">{elapsed}</span>}
     </button>

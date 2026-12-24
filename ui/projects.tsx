@@ -1,3 +1,4 @@
+import {workerAccent, workerLabel} from './worker-activity';
 import {engineLabel} from './gemini-state';
 import { ChatMode } from "./result-summary";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -404,6 +405,9 @@ export function ProjectOverview({
                                 lv.runState === "waiting_children" &&
                                 !lv.taskWait &&
                                 state.chat?.status === "waiting_children"))));
+                      if (state.activeWorkers && !state.attention && !isPaused && workerAccent(state.activity)) {
+                        return workerLabel(state.activeWorkers, t);
+                      }
                       return canShowAuditLabel
                         ? (state.activeAudit!.status === "stopping"
                           ? t('sessions.auditStopping')

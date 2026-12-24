@@ -3649,3 +3649,64 @@ pre {
   align-items: center;
   gap: 6px;
 }
+
+/* Worker progress is independent of the bound lane's execution and owner controls. */
+.project-tree .entity-row.has-active-workers {
+  border-inline-start:1px solid #53d9da55;
+  background:linear-gradient(125deg,#2cabc422,#348abc12);
+}
+.project-tree .entity-row.has-active-workers::after {
+  content:""; position:absolute; inset-inline-start:2px; top:6px; bottom:6px;
+  width:3px; border-radius:4px; background:#59d1de; pointer-events:none;
+}
+.project-tree .entity-row.has-active-workers.selected { background:#27557699; }
+.project-tree .project-group-name:has(.project-worker-chip) .project-name-text {
+  min-width: min(42%, 7em); flex: 1 1 auto; text-overflow:ellipsis; overflow:hidden;
+}
+.project-tree .project-group-name:has(.project-worker-chip) .project-audit-chip { min-width:0; flex-shrink:1; overflow:hidden; }
+.lane-worker-chip, .project-worker-chip {
+  display:inline-flex; align-items:center; gap:5px; max-width:100%; min-width:0;
+  background:#16576666; color:#98e6ed; border:1px solid #56cad244; border-radius:99px;
+  font-variant-numeric:tabular-nums; white-space:nowrap; padding:1px 6px; line-height:15px; font-size:10px;
+}
+.lane-worker-chip > span:not(.worker-pulse) { overflow:hidden; text-overflow:ellipsis; }
+.worker-pulse {
+  display:inline-block; flex:0 0 6px; width:6px; height:6px; border-radius:50%;
+  background:#65e4db; animation:worker-pulse 1.8s ease-in-out infinite;
+}
+@keyframes worker-pulse { 50% { opacity:.62; box-shadow:0 0 0 3px #63e3e52b; } }
+.worker-activity-card {
+  display:grid; gap:7px; padding:12px; margin-block:8px;
+  border:1px solid #5cced350; border-radius:10px; background:#23788522;
+}
+.worker-activity-card > div { display:flex; flex-wrap:wrap; gap:10px; align-items:center; color:#95e2ee; }
+.worker-activity-card strong { margin-inline-end:auto; }
+.worker-activity-card progress, .worker-monitor progress { inline-size:100%; block-size:5px; accent-color:#59d4d1; }
+.workspace-header .header-actions button.worker-monitor-button,
+.workspace-header.has-chat .header-actions button.worker-monitor-button,
+.session-tools button.worker-monitor-button {
+  display:inline-flex; align-items:center; justify-content:center; gap:5px; width:auto; flex:none;
+  padding-inline:9px; color:#a3eced; background:#194453; border:1px solid #54ced354;
+  font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap;
+}
+.worker-monitor-compact { display:none; }
+.worker-monitor-button:hover { filter:brightness(1.2); }
+.split-pane-identity:has(.split-worker-jump) .split-pane-picker { min-width:0; }
+.split-pane-identity:has(.split-worker-jump) .split-pane-status { min-width:0; overflow:hidden; }
+.split-pane-header .split-worker-jump { padding:0; min-height:24px; flex:none; background:none; border:0; }
+@media (max-width:1100px) {
+  .worker-monitor-label { display:none; }
+  .header-worker-pill .header-audit-pill-timer { display:none; }
+}
+@media (max-width:480px) {
+  .worker-monitor-compact { display:inline; }
+  .worker-monitor-count { display:none; }
+  .workspace-header.has-chat .header-actions button.worker-monitor-button,
+  .workspace-header .header-actions button.worker-monitor-button, .session-tools button.worker-monitor-button {
+    padding-inline:6px; min-width:32px; gap:4px;
+  }
+}
+@media (prefers-reduced-motion:reduce) {
+  .worker-pulse, .header-worker-pill .sidecar-audit-dot, .worker-pool-card.is-flash { animation:none !important; }
+  .worker-pool-card.is-flash { outline:2px solid #65e4db; }
+}

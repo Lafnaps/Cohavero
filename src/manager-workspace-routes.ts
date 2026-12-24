@@ -47,6 +47,8 @@ import { nativeHistoryPage } from "./harness-workflow/native-history-store.ts";
 import { bootstrapPresentation, registeredNativeSource, describeNativeSource } from "./harness-workflow/native-bootstrap.ts";
 import { inspectRegisteredDrain } from "./service-lifecycle.ts";
 import { drainLoopback } from "./manager-shutdown.ts";
+import {getMaxConcurrentGlobal} from './worker-pool-scheduler.ts';
+import type {ActiveWorkersSnapshot} from './worker-pool-schema.ts';
 import { diagnosticStatus } from "./stall-diagnostics.ts";
 import { buildManagerHealthPayload, sanitizeExternalWorkIntent } from "./same-task-authority.ts";
 import {
@@ -1265,6 +1267,24 @@ export async function handleManagerWorkspaceRoute(
     return true;
   }
 
+  if (req.method === "GET" && url.pathname === "/api/worker-pool/active") {
+    const stats = ctx.workerPool?.getRuntimeStats();
+    const snapshot: ActiveWorkersSnapshot = {
+      runtime: {
+        activeGlobalCount: stats?.activeGlobalCount ?? 0,
+        queuedCount: stats?.queuedCount ?? 0,
+        pendingFinalizationsCount: stats?.pendingFinalizationsCount ?? 0,
+        maxConcurrentGlobal: getMaxConcurrentGlobal(cfg.workerPool ?? {enabled: false}),
+        activeAudits: ctx.sidecarAudit?.activeGlobalCount() ?? 0,
+        shuttingDown: Boolean(state.shuttingDown || stats?.shuttingDown),
+      },
+      batches: ctx.workerPool?.activeBatches(new Map(projectCatalog.value.projects.map(p => [p.id, p.name]))) ?? [],
+    };
+    res.setHeader("Cache-Control", "no-store");
+    json(res, 200, snapshot);
+    return true;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/worker-pool/settings") {
     const snap = readWorkerPoolSettingsSnapshot({
       cfg,
@@ -1795,6 +1815,7 @@ export async function handleManagerWorkspaceRoute(
     const startVersion = state.summaryListVersion;
     const observed = ctx.sessions.displayRunSnapshot();
     const conversations = store.conversations();
+    const workerSummaries = ctx.workerPool?.activeSummaries();
     const directory = workspaceMail.directory();
     const projectRoots = projectRootReadScope(cfg.projects);
     const value = await cooperativeReadBatched(
@@ -1822,7 +1843,7 @@ export async function handleManagerWorkspaceRoute(
           read,
         );
         const activeAudit = ctx.sidecarAudit?.activeSummaryForConversation(current.id) ?? null;
-        const activeWorkers = ctx.workerPool?.activeSummaryForConversation(current.id) ?? null;
+        const activeWorkers = workerSummaries?.get(current.id) ?? null;
         return isSummary
           ? {
               id: c.id,

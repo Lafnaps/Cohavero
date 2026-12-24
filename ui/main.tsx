@@ -89,7 +89,8 @@ import {currentSessionForChat,latestCurrentObservation,checkedCurrentSession} fr
 import {conversationControlState} from './lane-status-view';
 import {EngineSwitchDivider, SessionRotationDivider} from './engine-switch-divider';
 import {ActiveAuditHeaderChip, AuditCard} from './audit-card';
-import {ActiveWorkersHeaderChip, WorkerBatchCard} from './worker-pool-card';
+import {canHighlightBackground, workerAccent} from './worker-activity';
+import {ActiveWorkersHeaderChip, WorkerBatchCard, WorkerChip, WorkerMonitorButton, jumpToWorkerBatch} from './worker-pool-card';
 import type {SwitchEngineResult} from '../src/switch-engine';
 import type {RotateSessionResult} from '../src/session-rotate';
 import {SessionStatus} from './session-status';
@@ -104,6 +105,7 @@ import {nativePageBinding,sameNativePageBinding,nativeReaderKey,prefetchNativePa
 import {observeFollowBottom} from './scroll-follow';
 import {ScrollToBottomButton, scrollElementToBottom} from './scroll-to-bottom';
 import {lazyPanel} from "./lazy-panel";
+const ActiveWorkersModal=lazyPanel(()=>import("./active-workers-monitor").then(m=>({default:m.ActiveWorkersModal})));
 const ProjectFoldersModal=lazyPanel(()=>import("./project-folders-modal").then(m=>({default:m.ProjectFoldersModal})));
 const SplitPane=lazyPanel(()=>import("./split-pane").then(m=>({default:m.SplitPane})));
 const Settings=lazyPanel(()=>import("./settings").then(m=>({default:m.Settings})));
@@ -485,6 +487,8 @@ function App() {
   const [historyContext,setHistoryContext]=useState<any>(null);
   const [savedHistoryView,setSavedHistoryView]=useState<'messages'|'progress'|null>(null);
   const [focusEntry, setFocusEntry] = useState<any>(null);
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [batchJump, setBatchJump] = useState<{conversationId:string;batchId:string;cardMessageId?:string|null;requested?:boolean} | null>(null);
   const [sessionOpenRequest,setSessionOpenRequest]=useState(0);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
@@ -549,7 +553,7 @@ function App() {
   }, []);
   const readReceipts = useChatReadReceipts({chatId:selected,items:insights.items,loadedThrough,scroller,post,
     recoveryEpoch: readRecoveryEpoch,
-    enabled:detail?.conversation?.id===selected && !taskSelection && !settings && !toolsOpen && !globalHarnessOpen && !laneHarnessTarget && !creating && !quickSwitch && !historySearch && !historyContext && !savedHistoryView && !activityOpen && networkState.phase==='ready'});
+    enabled:detail?.conversation?.id===selected && !taskSelection && !settings && !toolsOpen && !globalHarnessOpen && !laneHarnessTarget && !creating && !monitorOpen && !quickSwitch && !historySearch && !historyContext && !savedHistoryView && !activityOpen && networkState.phase==='ready'});
   const refreshVersion = useRef(0);
   const historyWindow = useRef<ChatWindow>(tailWindow());
   const scrollFollow = useRef(true);
@@ -1091,6 +1095,38 @@ function App() {
     window.addEventListener("pagehide", save);
     return () => window.removeEventListener("pagehide", save);
   }, [selected, taskSelection, detail]);
+  function visitBatch({conversationId, batchId, cardMessageId}: NonNullable<typeof batchJump>) {
+    setMonitorOpen(false);
+    setSplitMobilePane('primary');
+    setTaskSelection('');
+    setHistoryContext(null);
+    setSavedHistoryView(null);
+    if (conversationId !== selected) choose(conversationId);
+    setBatchJump({conversationId, batchId, cardMessageId});
+  }
+  useEffect(() => {
+    if (!batchJump) return;
+    if (batchJump.conversationId !== selected) {setBatchJump(null); return;}
+    if (!c || !scroller.current || taskSelection || contentReady !== selected) return;
+    const {batchId, cardMessageId, requested} = batchJump;
+    readingRestore.current = selected + ':';
+    scrollFollow.current = false;
+    scrollInputAt.current = 0;
+    if (jumpToWorkerBatch(scroller.current, batchId)) {
+      setBatchJump(null);
+    } else if (!requested) {
+      // The card may be outside a restored or paginated message window.
+      historyWindow.current = cardMessageId ? {direction:'around', anchorId:cardMessageId} : tailWindow();
+      scrollAnchor.current = null;
+      setBatchJump({...batchJump, requested:true});
+      refreshQueue.current?.request({detail:true}, true);
+    }
+  }, [batchJump, selected, c, detail, taskSelection, contentReady]);
+  useEffect(() => {
+    if (!batchJump) return;
+    const timeout = window.setTimeout(() => setBatchJump(null), 30000);
+    return () => clearTimeout(timeout);
+  }, [batchJump]);
   function choose(id: string) {
     if (id && id === selectedRef.current) {
       setSidebar(false);
@@ -1443,6 +1479,7 @@ function App() {
   const workingCount =
     entityStates.filter((s: any) => s.working).length +
     personalChats.filter(x=>laneActivity(x).kind==='running' || Boolean(x.activeAudit) || Boolean(x.activeWorkers)).length;
+  const monitorButton = <WorkerMonitorButton chats={chats} open={monitorOpen} onOpen={()=>setMonitorOpen(true)}/>;
   const uiUpdateChip = networkState.uiUpdateAvailable ? (
     <button
       type="button"
@@ -1734,6 +1771,7 @@ function App() {
       detail?.attachments, catalog.projects, catalog.directory, c?.project, c?.entity, c?.entityId, c?.engine, c?.title, c?.status, selected, returning, t, locale]);
   return (
     <ActivityProvider chats={chats}>
+    {monitorOpen && <ActiveWorkersModal api={api} post={post} onClose={()=>setMonitorOpen(false)} onOpenChat={visitBatch}/>}
     <DocumentScope.Provider value={c?.project || focusProject || ''}>
     <div
       className={`workspace${collapsed ? " sidebar-collapsed" : ""}${wide ? " wide-chat" : ""}${splitActive && splitMobilePane === "secondary" ? " split-mobile-viewing-secondary" : ""}`}
@@ -1829,7 +1867,9 @@ function App() {
           {filter === "all" && personalChats.length>0 && <p className="eyebrow">{t('main.personalChats')}</p>}
           {visibleChats
             .filter(isPersonalConversation)
-            .map((chat) => (
+            .map((chat) => {
+              const activity = laneActivity(chat);
+              return (
               <button
                 key={chat.id}
                 onClick={() => choose(chat.id)}
@@ -1847,10 +1887,12 @@ function App() {
                 </span>
                 <span className="chat-meta">
                   {catalog.projects?.find((p:any)=>p.id===chat.project)?.name || (chat.project?t('tree.projectFallback'):chat.engine.toUpperCase())}{" "}
-                  <ActivityIndicator state={laneActivity(chat)} chatId={chat.id}/>
-                  {chat.activeAudit && laneActivity(chat).kind !== 'running'
+                  <ActivityIndicator state={activity} chatId={chat.id}/>
+                  {workerAccent(activity) && activity.kind !== 'running' ? null :
+                  chat.activeAudit && activity.kind !== 'running' && canHighlightBackground(activity)
                     ? (chat.activeAudit.status === 'stopping' ? t('tree.auditStopping') : `${t('tree.auditBadge')} · ${chat.activeAudit.modelLabel}`)
-                    : laneActivity(chat).label}
+                    : activity.label}
+                  {chat.activeWorkers && <WorkerChip value={chat.activeWorkers}/>}
                   {chat.activeAudit && (
                     <span className={'lane-audit-chip' + (chat.activeAudit.status === 'stopping' ? ' is-stopping' : '')}>
                       <span className="lane-audit-chip-dot" aria-hidden="true" />
@@ -1859,7 +1901,7 @@ function App() {
                   )}
                 </span>
               </button>
-            ))}
+            );})}
           {sidebarArchive.totalCount > 0 && (
             <section className="sidebar-archive" aria-label={t('sidebar.archive')}>
               <button
@@ -2067,16 +2109,7 @@ function App() {
                 <div className="header-inline-controls" aria-label={t('workers.label')}>
                   <ActiveWorkersHeaderChip
                     value={headingChat.activeWorkers}
-                    onJump={(bid) => {
-                      const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(bid) : bid.replace(/[^a-zA-Z0-9_-]/g, '');
-                      const card = scroller.current?.querySelector<HTMLElement>(`[data-worker-batch-id="${safeId}"]`);
-                      if (card) {
-                        card.scrollIntoView({behavior: 'smooth', block: 'center'});
-                        card.classList.remove('is-flash');
-                        void card.offsetWidth;
-                        card.classList.add('is-flash');
-                      }
-                    }}
+                    onJump={batchId=>visitBatch({conversationId:c.id,batchId,cardMessageId:headingChat.activeWorkers?.cardMessageId})}
                   />
                 </div>
               )}
@@ -2107,6 +2140,7 @@ function App() {
               </select>
             )}
             <div className="header-actions">
+              {monitorButton}
               {uiUpdateChip}
               {c && chats.length > 1 && (
                 <button
@@ -2288,7 +2322,7 @@ function App() {
               openInsight={openInsight}
               renderQuestion={renderQuestion}
               navigation={navigation}
-              uiUpdateAction={uiUpdateChip}
+              uiUpdateAction={<>{monitorButton}{uiUpdateChip}</>}
               recent={null}
               widthControl={widthControl}
               wide={wide}

@@ -9,6 +9,10 @@ import {
   toggleStatusBannerMap,
 } from '../ui/status-banner.ts';
 
+import {currentChatSnapshots, laneActivity, projectActivity} from '../ui/activity-state.ts';
+import {entityView} from '../ui/workbench.tsx';
+import {workerAccent} from '../ui/worker-activity.ts';
+
 const ROOT = path.resolve(import.meta.dirname, '..');
 
 function makeChat(id: string, status: string) {
@@ -356,4 +360,76 @@ test('115-P2-04: tone escalation (info -> danger) with identical label and reaso
   assert.equal(dangerBanner.defaultExpanded, true);
   assert.notEqual(dangerBanner.key, infoBanner.key);
   assert.equal(isStatusBannerVisible(dangerBanner, dismissed, 'chat-esc'), true);
+});
+
+const pool = {batchId: 'batch', status: 'running', total: 5, completed: 1, failed: 0, queued: 1, running: 3};
+const entity = {project: 'proj-1', entity: 'Worker-Lead', id: 'ent-1'};
+function waitingChat(lane: Record<string, unknown> = {}, status = 'waiting_children') {
+  return {...makeChat('c', status), activeWorkers: pool, currentSession: makeCurrentSession('c', {
+    runState: 'waiting_children', labelCode: 'waiting_colleagues', label: 'Waiting for colleagues',
+    reason: 'Waiting for lanes', ...lane,
+  })};
+}
+
+test('a worker-only wait counts as work without a duplicate colleagues banner', () => {
+  const chat = waitingChat();
+  const state = laneActivity(chat);
+  assert.equal(state.waitKind, 'workers');
+  assert.match(state.label, /1\/5/);
+  assert.equal(workerAccent(state), true);
+  assert.equal(describeStatusBanner(chat, chat.currentSession).hasBanner, false);
+  const view = entityView(entity, [chat], []);
+  assert.equal(view.working, true);
+  const legacy = {...makeChat('c', 'waiting_children'), activeWorkers: pool};
+  const idle = {...makeChat('old','idle'), updatedAt: '2026-12-01T22:00:00Z'};
+  const selected = entityView(entity, [idle, legacy], []);
+  assert.equal(selected.chat?.id, legacy.id);
+  assert.equal(selected.working, true);
+  assert.equal(workerAccent(selected.activity), true);
+  assert.equal(view.activity.activeWorkers, pool);
+  assert.equal(view.activeWorkers, pool);
+  const other = {activity: {kind: 'waiting', label: 'Other'}};
+  assert.equal(projectActivity([other, view]).activeWorkers, pool);
+  const fresh = {...chat, currentSession: {...chat.currentSession, observedAt: '2026-12-01T18:00:00Z'}, activeWorkers: null};
+  assert.equal(currentChatSnapshots([fresh], chat)[0].activeWorkers, null);
+  assert.equal(currentChatSnapshots([chat], fresh)[0].activeWorkers, null);
+  const done = {...chat, activeWorkers: null};
+  assert.equal(describeStatusBanner(done, done.currentSession).hasBanner, true);
+});
+
+test('workers preserve other waits, concurrent audit, owner decisions, Stop and uncertain execution', () => {
+  const delegation = {waitingOn: {active: true, completed: 1, total: 2, lanes: []}};
+  const audit = {id: 'audit', status: 'running'};
+  for (const wait of [{delegation}, {childrenProgress: {completed: 0, total: 2}}, {taskWait: {kind: 'external'}}]) {
+    const chat = {...waitingChat(wait), activeAudit: audit};
+    const view = entityView(entity, [chat], []);
+    assert.ok(view.working);
+    assert.equal(view.activity.activeAudit, audit);
+    assert.equal(view.activity.activeWorkers, pool);
+    assert.notEqual(view.activity.waitKind, 'workers');
+    assert.equal(describeStatusBanner(chat, chat.currentSession).hasBanner, true);
+  }
+  const owner = waitingChat({ownerRequired: true, runState: 'waiting_input', labelCode: 'waiting_you'}, 'waiting_owner');
+  const ownerView = entityView(entity, [owner], []);
+  assert.equal(projectActivity([entityView(entity, [waitingChat()], []), ownerView]).waitKind, 'owner');
+  for (const chat of [owner, waitingChat({paused: true, runState: 'idle', labelCode: 'stopped'}, 'paused_by_owner'),
+    waitingChat({runState: 'needs_check', labelCode: 'needs_check'}, 'reconciling')]) {
+    const view = entityView(entity, [chat], []);
+    assert.equal(workerAccent(laneActivity(chat)), false);
+    assert.equal(workerAccent(view.activity), false);
+    assert.equal(describeStatusBanner(chat, chat.currentSession).hasBanner, true);
+  }
+});
+
+test('a late generic waiting observation cannot override a newer Stop, check or decision', () => {
+  for (const [status, kind] of [['paused_by_owner', 'paused'], ['uncertain', 'checking'], ['reconciling', 'checking']]) {
+    const chat = waitingChat({}, status);
+    assert.equal(laneActivity(chat).kind, kind);
+    const banner = describeStatusBanner(chat, chat.currentSession);
+    assert.equal(banner.hasBanner, true);
+    assert.doesNotMatch(banner.pillLabel, /colleagues/i);
+  }
+  const owner = waitingChat({ownerRequired:true});
+  assert.equal(laneActivity(owner).waitKind, 'owner');
+  assert.equal(entityView(entity, [owner], []).attention, true);
 });

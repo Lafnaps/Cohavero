@@ -6,6 +6,8 @@ import {executionDispatchedStart, executionMatches, executionStart, type Executi
 import {useExecutionClock} from './use-execution-clock';
 import {workElapsedState} from './work-elapsed-state';
 import './activity-indicator.css';
+import {WorkerActivityCard} from './worker-pool-card';
+import {workerAccent, canHighlightBackground, workerHint} from './worker-activity';
 import {WaitingLanes} from './waiting-lanes';
 import {observeActivityIntersection} from './activity-intersection';
 import {useI18n, type I18nContextValue} from './i18n/index.ts';
@@ -44,13 +46,9 @@ export function ActivityIndicator({state,chatId,chatIds=[],count,className='',ti
   const { t } = useI18n();
   const env=useContext(ActivityContext),actual=observed(state,env.phase,t);
   const indicator=useRef<HTMLSpanElement>(null),[inViewport,setInViewport]=useState(true);
-  const auditActive =
-    env.phase==='ready' &&
-    Boolean(actual.activeAudit) &&
-    !actual.ownerRequired &&
-    actual.waitKind!=='owner' &&
-    actual.kind!=='running';
-  const rotating=actual.kind==='running' || actual.kind==='recovering' || auditActive;
+  const workersActive = workerAccent(actual) && actual.kind !== 'running';
+  const auditActive = !workersActive && !!actual.activeAudit && canHighlightBackground(actual) && actual.kind !== 'running';
+  const rotating=actual.kind==='running' || actual.kind==='recovering' || auditActive || workersActive;
   useEffect(()=>{
     if(!rotating || !indicator.current)return;
     return observeActivityIntersection(indicator.current,setInViewport);
@@ -64,9 +62,14 @@ export function ActivityIndicator({state,chatId,chatIds=[],count,className='',ti
         max: actual.activeAudit.maxRounds,
       })
     : '';
-  const defaultTitle = [auditTitle, actual.label, actual.detail].filter(Boolean).join('\n');
-  return <span ref={indicator} className={`activity-indicator activity-${actual.kind} ${auditActive?'activity-auditing':''} ${flash?'activity-finished':''} ${!env.visible || (rotating && !inViewport)?'activity-hidden':''} ${className}`} data-activity={actual.kind} data-audit-active={auditActive ? 'true' : undefined} data-current-session-revision={actual.currentSessionRevision} data-current-session-id={actual.currentSessionId} data-wait-kind={actual.kind==='waiting' ? actual.waitKind || 'unknown' : undefined} data-run-origin={actual.kind==='running' ? actual.delegation?.runOrigin?.kind : undefined} title={env.phase==='ready'?(title || defaultTitle):actual.detail} aria-label={env.phase==='ready'?(title || auditTitle || actual.label):actual.label}>
-    {auditActive ? (
+  const workerTitle = actual.activeWorkers ? workerHint(actual.activeWorkers, t) : '';
+  const defaultTitle = [workerTitle, auditTitle, actual.label, actual.detail].filter(Boolean).join('\n');
+  return <span ref={indicator} className={`activity-indicator activity-${actual.kind} ${workersActive?'activity-workers':auditActive?'activity-auditing':''} ${flash?'activity-finished':''} ${!env.visible || (rotating && !inViewport)?'activity-hidden':''} ${className}`} data-activity={actual.kind} data-workers-active={workersActive?'true':undefined} data-audit-active={auditActive ? 'true' : undefined} data-current-session-revision={actual.currentSessionRevision} data-current-session-id={actual.currentSessionId} data-wait-kind={actual.kind==='waiting' ? actual.waitKind || 'unknown' : undefined} data-run-origin={actual.kind==='running' ? actual.delegation?.runOrigin?.kind : undefined} title={env.phase==='ready'?(title || defaultTitle):actual.detail} aria-label={env.phase==='ready'?(title || defaultTitle):actual.label}>
+    {workersActive ? (
+      <svg className="activity-glyph activity-workers-glyph" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <circle cx="8" cy="3" r="2.4"/><circle cx="3.5" cy="11" r="2.4"/><circle cx="12.5" cy="11" r="2.4"/>
+      </svg>
+    ) : auditActive ? (
       <svg className="activity-glyph activity-audit-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
         <circle cx="7" cy="7" r="4.5"/>
         <path d="m10.4 10.4 3.3 3.3"/>
@@ -100,6 +103,7 @@ export function ActivityDetailsButton({state,name,chatId,chatIds=[],count,title,
   },[open]);
   const runOrigin = env.phase==='ready' ? actual.delegation?.runOrigin : undefined;
   const activeAudit = env.phase==='ready' ? actual.activeAudit : null;
+  const showAuditLabel = activeAudit && !workerAccent(actual) && actual.kind!=='running' && canHighlightBackground(actual);
   const openLinkedChat = (targetId:string)=>{setOpen(false);onOpenChat?.(targetId);};
   const auditAriaSuffix = activeAudit ? ` · ${activeAudit.status==='stopping' ? t('tree.auditStopping') : t('tree.auditRunning')}: ${activeAudit.modelLabel}` : '';
   const hasCount = count !== undefined && env.phase === 'ready';
@@ -115,8 +119,8 @@ export function ActivityDetailsButton({state,name,chatId,chatIds=[],count,title,
       <div className="activity-details-heading">
         <div className="activity-details-title">
           <strong><bdi>{name}</bdi></strong>
-          <span className={'status-pill kind-' + (activeAudit && actual.kind!=='running' && !actual.ownerRequired ? 'running' : actual.kind)}>
-            {activeAudit && actual.kind!=='running' && !actual.ownerRequired
+          <span className={'status-pill kind-' + (showAuditLabel || workerAccent(actual) ? 'running' : actual.kind)}>
+            {showAuditLabel
               ? (activeAudit.status==='stopping' ? t('tree.auditStopping') : t('tree.auditRunning'))
               : actual.label}
           </span>
@@ -124,6 +128,7 @@ export function ActivityDetailsButton({state,name,chatId,chatIds=[],count,title,
         <button type="button" onClick={()=>setOpen(false)} aria-label={t('indicator.closeStatusAria')}>×</button>
       </div>
       <div className="activity-details-body">
+        {actual.activeWorkers && <WorkerActivityCard value={actual.activeWorkers}/>}
         {activeAudit && (
           <div className="audit-active-card">
             <span className="audit-active-label">
@@ -206,13 +211,15 @@ export function ActivityStatus({chat,messages=[],authors={},execution,serverNow,
       <div className="activity-details-heading">
         <div className="activity-details-title">
           <strong><bdi>{chat.entity || chat.title}</bdi></strong>
-          <span className={'status-pill kind-' + state.kind}>{guard?.title || state.label}</span>
+          <span className={'status-pill kind-' + (workerAccent(state) ? 'running' : state.kind)}>{guard?.title || state.label}</span>
         </div>
         <button onClick={()=>setOpen(false)} aria-label={t('indicator.closeLaneDialogAria')}>×</button>
       </div>
       <div className="activity-details-body">
         {state.ownerRequired && <p className="owner-action-note">{t('indicator.ownerActionNote', { detail: state.ownerDetail || '' })}</p>}
         {reason && <p className="activity-reason">{reason}</p>}
+        {env.phase==='ready' && resolved.activeWorkers && <WorkerActivityCard value={resolved.activeWorkers}/>}
+        {env.phase==='ready' && resolved.activeAudit && <p className="audit-active-card">{t('sessions.auditModel',{model:resolved.activeAudit.modelLabel})}</p>}
         <WaitingLanes waitingFor={state.waitingFor} expected={state.waitingChildren}/>
         {state.kind==='running' && <p>{duration?t('progress.currentStep',{duration,start:fmt.dateTime(start!,'dateTime')}):t('progress.stepNoStartTime')}</p>}
         {timing?.messageAge && <small>{t('indicator.lastAgentMessage', { age: timing.messageAge })}</small>}

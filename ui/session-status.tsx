@@ -5,6 +5,7 @@ import {SessionPermissions} from './session-permissions';
 import {containModalTab} from './modal-focus';
 import {continuationModes, getContinuationModes} from './lane-status-view';
 import {describeStatusBanner} from './status-banner';
+import {WorkerActivityCard} from './worker-pool-card';
 import {WaitingLanes} from './waiting-lanes';
 import {uiBuildId} from './build-info';
 import {captureServerError, renderStoredUiError, useI18n, type StoredUiError} from './i18n/index.ts';
@@ -151,12 +152,14 @@ export function SessionStatus({chat,api,post,openRequest=0,bannerVisible=true,on
       <div className="run-session-dialog-heading">
         <div className="run-session-dialog-title">
           <strong><bdi>{chat.title}</bdi></strong>
-          <span className={'session-state-label status-pill kind-' + control.kind} role="status">{label}</span>
+          <span className={'session-state-label status-pill kind-' + (control.workerOnly ? 'running' : control.kind)} role="status">{label}</span>
         </div>
         <button aria-label={t('indicator.closeStatusAria')} onClick={close}>×</button>
       </div>
       <div className="status-dialog-body">
-        <p className="status-summary">{summaryText}</p>
+        {!control.workerOnly && <p className="status-summary">{summaryText}</p>}
+        {chat.activeWorkers && <WorkerActivityCard value={chat.activeWorkers}/>}
+        {chat.activeAudit && <p className="audit-active-card">{t('sessions.auditModel', {model:chat.activeAudit.modelLabel})}</p>}
         <div className="status-facts-grid">
           <div className="status-fact">
             <span className="status-fact-label">{t('sessionStatus.factTask')}</span>

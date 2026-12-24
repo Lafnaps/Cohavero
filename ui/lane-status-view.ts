@@ -1,3 +1,4 @@
+import {onlyWorkerWait, workerLabel} from './worker-activity';
 import {projectLaneView, type LaneView} from '../src/lane-view';
 import {currentCapability, checkedCurrentSession, currentSessionForChat, currentSessionPhase} from './current-session-state';
 import {nativeChildrenState, workspaceChildrenState} from './native-children-state';
@@ -20,7 +21,7 @@ export interface LaneStatusView {
   treeKind: 'running' | 'paused' | 'waiting' | 'checking' | 'terminal' | 'idle';
   label: string;
   reason: string;
-  waitKind?: 'owner' | 'children' | 'technical';
+  waitKind?: 'owner' | 'children' | 'technical' | 'workers';
   stopRequested: boolean;
   uncertain: boolean;
   ownerRequired: boolean;
@@ -299,20 +300,41 @@ function fromLaneView(
   lane: LaneView,
   phase: ReturnType<typeof currentSessionPhase> = null,
   i18n: Pick<I18nContextValue, 't' | 'locale'> = getActiveI18n(),
+  chat?: any,
 ): LaneStatusView {
+  // A chat update can arrive before the next lane observation. Never present
+  // a generic child wait as active background work over a hold or a decision.
+  if (chat?.activeWorkers && !lane.historical && !lane.externalTerminal &&
+      lane.runState === 'waiting_children' && !lane.blockingIncomingWork && !lane.taskWait) {
+    const owner = lane.ownerRequired || chat.currentSession?.attention?.ownerAction === 'required';
+    const checking = ['reconciling', 'uncertain'].includes(chat.status);
+    const paused = lane.paused || chat.status === 'paused_by_owner';
+    if (owner || checking || paused) {
+      return {
+        server: lane, phase, meaningfulBlockers: lane.blockers,
+        kind: checking ? 'help' : owner ? 'waiting' : 'stopped',
+        treeKind: checking ? 'checking' : owner ? 'waiting' : 'paused',
+        label: i18n.t(checking ? 'status.needsCheck' : owner ? 'status.waitingYou' : 'status.stopped'),
+        reason: lane.ownerDetail || lane.blockers[0]?.reason || '',
+        stopRequested: lane.stopping || paused, uncertain: checking, ownerRequired: owner,
+        ownerDetail: lane.ownerDetail, waitKind: owner ? 'owner' : undefined,
+      };
+    }
+  }
   const [kind, treeKind] = serverKinds(lane);
+  const workers = onlyWorkerWait(chat, lane);
   return {
     server: lane,
     kind,
     treeKind,
-    label: localizeLaneLabel(lane, i18n),
-    reason: localizeLaneReason(lane, i18n),
+    label: workers ? workerLabel(chat.activeWorkers, i18n.t) : localizeLaneLabel(lane, i18n),
+    reason: workers ? '' : localizeLaneReason(lane, i18n),
     stopRequested: lane.stopping || lane.paused,
     uncertain: lane.runState === 'needs_check',
     ownerRequired: lane.ownerRequired,
     ownerDetail: lane.ownerDetail,
     meaningfulBlockers: lane.blockers,
-    waitKind:
+    waitKind: workers ? 'workers' :
       kind === 'waiting'
         ? lane.ownerRequired
           ? 'owner'
@@ -366,7 +388,7 @@ export function projectLaneStatusView(
         phase: null,
       };
     }
-    return fromLaneView(current.laneView, null, i18n);
+    return fromLaneView(current.laneView, null, i18n, chat);
   }
 
   // Fallback for minimal observations without server-attached laneView: reuse the single
@@ -420,7 +442,7 @@ export function projectLaneStatusView(
       };
     }
   }
-  return fromLaneView(lane, null, i18n);
+  return fromLaneView(lane, null, i18n, chat);
 }
 
 /** A display projection only; server capabilities remain the action authority. */
@@ -428,6 +450,7 @@ export function conversationControlState(chat: any, i18nOverride?: Pick<I18nCont
   const view = projectLaneStatusView(currentSessionForChat(chat), chat, i18nOverride);
   return {
     kind: view.kind,
+    workerOnly: view.waitKind === 'workers',
     label: view.label,
     reason: view.reason,
     phase: view.phase,

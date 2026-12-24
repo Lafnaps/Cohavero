@@ -266,7 +266,7 @@ export function entityView(
       c.profile === binding?.profile &&
       (c.nativeId || "") === (binding?.sessionId || ""),
   );
-  const priority = (c: any) => (needsAttention(c) ? 3 : inProgress(c) || c.activeAudit ? 2 : 1);
+  const priority = (c: any) => (needsAttention(c) ? 3 : inProgress(c) || c.activeAudit || c.activeWorkers ? 2 : 1);
   const legacyChat = (currentChats.length ? currentChats : related)
     .slice()
     .sort(
@@ -296,8 +296,15 @@ export function entityView(
     ? {...selectedActivity,ownerRequired:true,ownerDetail:t('workbench.otherChatNeedsDecision',{title:otherOwner.title || otherOwner.id})}
     : selectedActivity;
   const activeAudit = chat?.activeAudit || related.find((c) => c.activeAudit)?.activeAudit || null;
-  const baseActivity = hasCurrentSession ? currentSessionActivity(currentSession, chat) : legacyActivity;
-  const activity = activeAudit ? {...baseActivity, activeAudit} : baseActivity;
+  const activeWorkers = chat?.activeWorkers || related.find(c => c.activeWorkers)?.activeWorkers || null;
+  const baseActivity = hasCurrentSession
+    ? currentSessionActivity(currentSession, chat && activeWorkers ? {...chat, activeWorkers} : chat)
+    : legacyActivity;
+  const activity = {...baseActivity, activeAudit, activeWorkers};
+  if (activeWorkers && otherOwner && !activity.ownerRequired) {
+    activity.ownerRequired = true;
+    activity.ownerDetail = t('workbench.otherChatNeedsDecision', {title:otherOwner.title || otherOwner.id});
+  }
   const label = queue?.attention
     ? t("workbench.needsAttention")
     : run
@@ -309,6 +316,7 @@ export function entityView(
     currentSession:hasCurrentSession?currentSession:undefined,
     activity,
     activeAudit,
+    activeWorkers,
     chat,
     current: currentChats.includes(chat),
     run,
@@ -320,8 +328,8 @@ export function entityView(
     reason: queue?.reason || "",
     pending: projection ? projection.incomingQueue.workIds.length : queue?.pending,
     updatedAt: chat?.updatedAt || "",
-    attention: hasCurrentSession ? requiresOwnerDecision(currentSession) : needsAttention(chat),
-    working: activity.kind === 'running' || Boolean(activeAudit),
+    attention: Boolean(activeWorkers && activity.ownerRequired) || (hasCurrentSession ? requiresOwnerDecision(currentSession) : needsAttention(chat)),
+    working: activity.kind === 'running' || Boolean(activeAudit) || Boolean(activeWorkers),
     pinned: related.some((c) => c.pinned),
   };
 }

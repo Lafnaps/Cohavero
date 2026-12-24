@@ -69,7 +69,7 @@ export function describeStatusBanner(
           : control.label;
 
   const isNormalInline =
-    (control.kind === 'ready' || control.kind === 'running') &&
+    (control.workerOnly || control.kind === 'ready' || control.kind === 'running') &&
     !control.reason &&
     !taskWait &&
     !needsReconcile &&
@@ -88,7 +88,9 @@ export function describeStatusBanner(
     control.laneView?.blockingIncomingWork?.status === 'waiting_owner' &&
     control.laneView.blockingIncomingWork.parentOwned === true;
   // Localize server-authoritative pillCode client-side (zero per-locale server caches).
-  const pillLabel =
+  const workerHold = chat?.activeWorkers && control.laneView?.runState === 'waiting_children' &&
+    (control.ownerRequired || control.uncertain || control.stopRequested);
+  const pillLabel = control.workerOnly || workerHold ? label :
     !scheduledTime && control.laneView
       ? localizeLanePillLabel(control.laneView, {t, locale})
       : parentOwnedIncoming

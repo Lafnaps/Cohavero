@@ -1,3 +1,5 @@
+import {WorkerChip} from './worker-pool-card';
+import type {ActivityState} from './activity-state';
 import React from 'react';
 import { useI18n } from './i18n/index.ts';
 
@@ -6,7 +8,8 @@ export interface SplitPaneToolbarProps {
   chat: any;
   projects: any[];
   switcherOptions: any[];
-  activity: { kind: string; label: string; detail?: string };
+  activity: ActivityState;
+  onWorkerJump: (batchId: string) => void;
   canStop: boolean;
   onSelectSecond: (id: string) => void;
   onStopChat: () => void;
@@ -20,6 +23,7 @@ export const SplitPaneToolbar = React.memo(function SplitPaneToolbar({
   projects,
   switcherOptions,
   activity,
+  onWorkerJump,
   canStop,
   onSelectSecond,
   onStopChat,
@@ -46,10 +50,16 @@ export const SplitPaneToolbar = React.memo(function SplitPaneToolbar({
             );
           })}
         </select>
-        <span className={'split-pane-status ' + activity.kind} title={activity.detail || activity.label}>
+        {activity.activeWorkers && (
+          <button type="button" className="split-worker-jump" onClick={()=>onWorkerJump(activity.activeWorkers!.batchId)}
+            aria-label={t('workers.jumpTitle',{completed:activity.activeWorkers.completed,total:activity.activeWorkers.total})}>
+            <WorkerChip value={activity.activeWorkers} compact/>
+          </button>
+        )}
+        {activity.waitKind !== 'workers' && <span className={'split-pane-status ' + activity.kind} title={activity.detail || activity.label}>
           {activity.kind === 'running' && <span className="header-inline-dot" aria-hidden="true" />}
           <span>{activity.label}</span>
-        </span>
+        </span>}
         {canStop && (
           <button
             type="button"

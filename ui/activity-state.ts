@@ -7,9 +7,11 @@ import {eligibilityDecision,type AnyLaneEligibility} from '../src/lane-availabil
 import {currentSessionForChat,currentSessionActivity,currentCapability,latestCurrentObservation} from './current-session-state';
 import {nativeChildrenState} from './native-children-state';
 import type {LaneDelegation,LaneView} from '../src/lane-view';
+import type {ActiveWorkerPoolSummary} from '../src/worker-pool-schema';
+import {workerLabel, workerAccent} from './worker-activity';
 import type {ActiveSidecarAuditSummary} from '../src/sidecar-audit-schema';
 import {getActiveI18n, translateLaneEligibility, type I18nContextValue} from './i18n/index.ts';
-export type ActivityState = {kind:string; label:string; detail?:string; waitKind?:'owner'|'children'|'technical'; ownerRequired?:boolean; ownerDetail?:string; waitingFor?:ChatAttention['waitingFor']; waitingChildren?:boolean; delegation?:LaneDelegation; childrenProgress?:LaneView['childrenProgress']; activeAudit?:ActiveSidecarAuditSummary|null; incoming?:AnyLaneEligibility;currentSessionRevision?:string;currentSessionId?:string};
+export type ActivityState = {kind:string; label:string; detail?:string; waitKind?:'owner'|'children'|'technical'|'workers'; activeWorkers?:ActiveWorkerPoolSummary|null; backgroundBlocked?:boolean; ownerRequired?:boolean; ownerDetail?:string; waitingFor?:ChatAttention['waitingFor']; waitingChildren?:boolean; delegation?:LaneDelegation; childrenProgress?:LaneView['childrenProgress']; activeAudit?:ActiveSidecarAuditSummary|null; incoming?:AnyLaneEligibility;currentSessionRevision?:string;currentSessionId?:string};
 export type ActivityOptions = {terminal?:boolean; pending?:number; workStatus?:string; reason?:string; available?:boolean; ownerInput?:boolean; attention?:boolean};
 
 export function getResumeInspectionUnknown() {
@@ -274,7 +276,7 @@ function fallbackLaneActivity(chat:any, options:ActivityOptions={}):ActivityStat
   }
   if (status==='failed') return {kind:'failed',label:t('status.failed'),detail:error};
   if (status==='paused_by_owner') return {kind:'paused',label:t('status.pausedByYou'),detail:t('activity.pausedByOwnerDetail')};
-  if (status==='reconciling') return {kind:'checking',label:t('activity.checkingState'),detail:error};
+  if (status==='reconciling' || status==='uncertain') return {kind:'checking',label:t('activity.checkingState'),detail:error};
   if (['queued','waiting_owner','waiting_children','waiting_quota','retry_wait'].includes(status)) {
     const state=waitingActivity(status,error || options.reason || '');
     return {...state,...(owner.value?.waitingFor ? {waitingFor:owner.value.waitingFor} : {}),...(status==='waiting_children' ? {waitingChildren:true} : {})};
@@ -288,15 +290,25 @@ function fallbackLaneActivity(chat:any, options:ActivityOptions={}):ActivityStat
 }
 
 export function laneActivity(chat:any, options:ActivityOptions={}):ActivityState {
-  const activeAudit: ActiveSidecarAuditSummary | null = chat?.activeAudit || null;
+  const activeWorkers = chat?.activeWorkers;
+  const withBackground = (state: ActivityState): ActivityState => ({
+    ...state,
+    ...(chat?.activeAudit ? {activeAudit: chat.activeAudit} : {}),
+    ...(activeWorkers ? {activeWorkers} : {}),
+  });
   if(chat && Object.hasOwn(chat,'currentSession')) {
     const state = currentSessionActivity(currentSessionForChat(chat),chat);
-    return activeAudit ? {...state, activeAudit} : state;
+    return withBackground(state);
   }
   let state=fallbackLaneActivity(chat,options);
   const children=nativeChildrenState(chat);
   if(children && !state.ownerRequired && !['running','recovering','checking','terminal','unavailable','paused','failed'].includes(state.kind))state=children;
-  return activeAudit ? {...state, activeAudit} : state;
+  if (activeWorkers && chat.status === 'waiting_children' && state.kind === 'waiting' && state.waitKind !== 'owner' &&
+      !state.ownerRequired && !state.waitingFor?.summary?.activeCount && !state.childrenProgress &&
+      !state.delegation?.waitingOn?.active && !chat.taskWait && !children) {
+    state = {kind: 'waiting', waitKind: 'workers', label: workerLabel(activeWorkers, getActiveI18n().t)};
+  }
+  return withBackground(state);
 }
 
 // A confirmed request for the owner stays visible even while another lane
@@ -305,7 +317,9 @@ export function projectActivity(states:{activity:ActivityState;working?:boolean}
   const { t } = getActiveI18n();
   const owner=states.find(s=>s.activity.ownerRequired || s.activity.waitKind==='owner')?.activity;
   return (owner ? owner.waitKind==='owner' ? owner : {kind:'waiting',waitKind:'owner',ownerRequired:true,label:t('activity.needsDecision'),detail:owner.ownerDetail || owner.detail} as ActivityState : undefined)
+    || states.find(s=>s.activity.activeWorkers && ['checking','paused','failed'].includes(s.activity.kind))?.activity
     || states.find(s=>s.activity.kind==='running')?.activity
+    || states.find(s=>workerAccent(s.activity))?.activity
     || states.find(s=>s.working)?.activity
     || states.find(s=>s.activity.kind==='recovering')?.activity
     || states.find(s=>['waiting','failed'].includes(s.activity.kind))?.activity

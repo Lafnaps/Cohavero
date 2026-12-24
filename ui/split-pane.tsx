@@ -15,7 +15,7 @@ import { useBoundConversationSession } from "./use-bound-conversation-session";
 import { PendingInputsSection } from "./pending-input";
 import { useChatReadReceipts } from "./chat-read-receipt";
 import { AuditCard } from "./audit-card";
-import { WorkerBatchCard } from "./worker-pool-card";
+import { WorkerBatchCard, jumpToWorkerBatch } from "./worker-pool-card";
 import { WorkElapsed } from "./work-elapsed";
 import { ExecutionClock } from "./execution-clock";
 import { ScrollToBottomButton, scrollElementToBottom } from "./scroll-to-bottom";
@@ -72,6 +72,7 @@ export const SplitPane = React.memo(function SplitPane({
   const windowRef = useRef<ChatWindow>(tailWindow());
   const scrollerRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
+  const batchJump = useRef<string | null>(null);
 
   const session = useBoundConversationSession({
     chatId,
@@ -147,6 +148,7 @@ export const SplitPane = React.memo(function SplitPane({
     setDetail(null);
     setLoading(true);
     windowRef.current = tailWindow();
+    batchJump.current = null;
     stickBottomRef.current = true;
   }, [chatId, restoreForChat]);
 
@@ -229,6 +231,19 @@ export const SplitPane = React.memo(function SplitPane({
     if (!el || !stickBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
   }, [detail?.messageRevision, detail?.messages?.length, Object.keys(pendingInputs).length]);
+
+  useEffect(() => {
+    if (batchJump.current && jumpToWorkerBatch(scrollerRef.current, batchJump.current)) batchJump.current = null;
+  }, [detail]);
+
+  function jumpToBatch(id: string) {
+    stickBottomRef.current = false;
+    if (jumpToWorkerBatch(scrollerRef.current, id)) return;
+    batchJump.current = id;
+    const anchorId = activity.activeWorkers?.cardMessageId;
+    windowRef.current = anchorId ? {direction:'around', anchorId} : tailWindow();
+    refreshDetailRef.current();
+  }
 
   async function loadOlder() {
     if (loadingOlder || !detail?.hasMore) return;
@@ -325,6 +340,7 @@ export const SplitPane = React.memo(function SplitPane({
         projects={projects}
         switcherOptions={switcherOptions}
         activity={activity}
+        onWorkerJump={jumpToBatch}
         canStop={chat?.status === "running" && stopCapability.allowed}
         onSelectSecond={onSelectSecond}
         onStopChat={() => void stopChat()}
