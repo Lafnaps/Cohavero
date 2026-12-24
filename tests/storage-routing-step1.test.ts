@@ -917,8 +917,21 @@ test('G180 abandoned lanes require a manager snapshot, matching metadata, no liv
   const id = randomUUID();
   const dir = path.join(batch, id.slice(0,12));
   fs.mkdirSync(dir, {recursive: true});
+  const worktreePath = path.join(dir, 'wt');
+  const targetRealPath = path.join(fx.root, 'dependencies');
+  fs.mkdirSync(worktreePath);
+  fs.mkdirSync(targetRealPath);
+  fs.writeFileSync(path.join(targetRealPath, 'marker'), 'keep');
+  const mounted = path.join(worktreePath, 'deps');
+  fs.symlinkSync(targetRealPath, mounted, process.platform === 'win32' ? 'junction' : 'dir');
+  fs.writeFileSync(path.join(dir, 'worktree-links.json'), JSON.stringify({
+    version: 1, worktreePath, links: [{relPath: 'deps', targetRealPath}],
+  }));
   trackChildScratch(fx.cfg, chat, dir, id, 'worker-pool')();
+  assert.equal(reconcileEphemeralScratch(fx.cfg, storage, Date.now(), protectedRuns), 0);
+  assert.ok(fs.lstatSync(mounted).isSymbolicLink());
   assert.equal(reconcileEphemeralScratch(fx.cfg, storage, later, protectedRuns), 5);
+  assert.equal(fs.readFileSync(path.join(targetRealPath, 'marker'), 'utf8'), 'keep');
   assert.equal(fs.existsSync(batch), false);
   const rows = readDurableStorageIndexStrict(fx.cfg).allocations;
   for (const run of [gone, uncertain]) {

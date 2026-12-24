@@ -1874,6 +1874,7 @@ test('WSL host settings survive Tools saves, including a CAS reload and an expli
     assert.equal(get().diskDiffersFromLive, false);
     const old = get().configSha256;
     const disk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    disk.workerPool.allowedWorktreeLinkDirs = ['deps'];
     disk.workerPool.allowedWslDistros = ['dev.2'];
     fs.writeFileSync(configPath, JSON.stringify(disk));
     const submit = (expectedConfigSha256: string, patch = {}) => applyWorkerPoolSettingsUpdate(deps, {
@@ -1884,12 +1885,14 @@ test('WSL host settings survive Tools saves, including a CAS reload and an expli
     await submit(get().configSha256);
     for (const current of [cfg, loadConfigFromPath(configPath)]) {
       assert.deepEqual(current.auditAllowedWorkdirs, auditAllowedWorkdirs);
+      assert.deepEqual(current.workerPool?.allowedWorktreeLinkDirs, ['deps']);
       assert.deepEqual(current.workerPool?.allowedWslDistros, ['dev.2']);
       assert.equal(current.workerPool?.wslCodexPath, workerPool.wslCodexPath);
       assert.equal(current.workerPool?.maxConcurrentGlobal, 3);
     }
     assert.equal(get().diskDiffersFromLive, false);
-    await submit(get().configSha256, {allowedWslDistros: []});
+    await submit(get().configSha256, {allowedWslDistros: [], allowedWorktreeLinkDirs: ['unapproved']});
+    assert.deepEqual(get().workerPool.allowedWorktreeLinkDirs, ['deps']);
     assert.deepEqual(get().workerPool.allowedWslDistros, []);
     assert.equal(get().workerPool.wslCodexPath, workerPool.wslCodexPath);
     assert.equal(get().diskDiffersFromLive, false);
@@ -1907,7 +1910,7 @@ test('Tools respects deletion of the entire on-disk worker pool after a CAS relo
   const root = makeTempDir('pool-reset-');
   try {
     const {cfg, configPath} = createDiskBackedConfig(root, {
-      workerPool: {enabled: false, allowedWslDistros: ['dev'], wslCodexPath: '/opt/tools/codex'},
+      workerPool: {enabled: false, allowedWorktreeLinkDirs: ['deps'], allowedWslDistros: ['dev'], wslCodexPath: '/opt/tools/codex'},
     });
     const deps = {cfg, allProfiles: () => []};
     const disk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
@@ -1923,6 +1926,7 @@ test('Tools respects deletion of the entire on-disk worker pool after a CAS relo
       workerPool: {enabled: false, maxConcurrentGlobal: 2},
     });
     for (const current of [cfg, JSON.parse(fs.readFileSync(configPath, 'utf8'))]) {
+      assert.deepEqual(current.workerPool.allowedWorktreeLinkDirs, []);
       assert.deepEqual(current.workerPool.allowedWslDistros, []);
       assert.equal(current.workerPool.wslCodexPath, '/usr/local/bin/codex');
       assert.equal(current.workerPool.maxConcurrentGlobal, 2);

@@ -7,36 +7,9 @@ import {ProjectManifestError} from './harness-runtime/project-manifest.ts';
 import {findEntitySpec} from './lane-identity.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
 import {resolveWorkerHarness} from './harness-v2/resolver.ts';
-import {contentHash} from './harness-v2/storage.ts';
-import {checkContextPath, containsSensitiveText, normalizeWorkerContext, rejectContext, type WorkerContextInput} from './worker-context-input.ts';
-
-function checked(root: string, relative: string) {
-  checkContextPath(relative);
-  if (containsSensitiveText(relative)) rejectContext('sensitive filename');
-  const target = path.resolve(root, relative);
-  const rel = path.relative(root, target);
-  if (!rel || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) rejectContext('path outside selection');
-  assertNoReparseInChain(target);
-  return target;
-}
-
-function readText(root: string, relative: string, limit: number, expectedHash?: string) {
-  const file = checked(root, relative);
-  const st = fs.lstatSync(file);
-  if (!st.isFile() || st.nlink !== 1 || st.size > limit) rejectContext('expected a regular file within the byte limit');
-  const real = fs.realpathSync.native(file);
-  const canonical = path.relative(fs.realpathSync.native(root), real);
-  const requested = path.relative(root, file);
-  if (!canonical || canonical === '..' || canonical.startsWith('..' + path.sep) || path.isAbsolute(canonical))
-    rejectContext('path outside selection');
-  const same = process.platform === 'win32' ? canonical.toLowerCase() === requested.toLowerCase() : canonical === requested;
-  if (!same) rejectContext('noncanonical path');
-  const bytes = fs.readFileSync(file);
-  if (bytes.length > limit || (expectedHash && contentHash(bytes) !== expectedHash)) rejectContext('file changed during selection');
-  const text = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
-  if (text.includes('\0') || containsSensitiveText(text)) rejectContext('binary data or potential secret in selected material');
-  return text;
-}
+import {checked, readText} from './context-file.ts';
+import {contentHash, validateSharedKbTopic, vaultSharedKbRoot} from './harness-v2/storage.ts';
+import {containsSensitiveText, normalizeWorkerContext, rejectContext, type WorkerContextInput} from './worker-context-input.ts';
 
 export function collectWorkerContext(cfg: Config, chat: Conversation, engine: Engine, input: WorkerContextInput, scratch?: string) {
   const {skills, kbRefs} = normalizeWorkerContext(input);
@@ -51,9 +24,23 @@ export function collectWorkerContext(cfg: Config, chat: Conversation, engine: En
     const blocks: string[] = selected.rules ? [selected.rules] : [];
     let kbBytes = 16_384;
     for (const file of kbRefs ?? []) {
-      const body = readText(path.join(selected.projectRoot, 'KB'), file, kbBytes);
+      let root = path.join(selected.projectRoot, 'KB');
+      let relative = file;
+      let title = `KB/${file}`;
+      if (file.startsWith('@shared/')) {
+        const [, topic, ...rest] = file.split('/');
+        if (validateSharedKbTopic(topic) !== topic || !rest.length) rejectContext('invalid shared KB reference');
+        const subscribed = selected.sharedKbTopics.some(t => process.platform === 'win32'
+          ? t.toLowerCase() === topic.toLowerCase() : t === topic);
+        if (!subscribed) rejectContext('shared KB topic is not enabled for this project');
+        root = path.join(vaultSharedKbRoot(cfg), topic);
+        assertNoReparseInChain(root);
+        relative = rest.join('/');
+        title = `Shared KB (${file})`;
+      }
+      const body = readText(root, relative, kbBytes);
       kbBytes -= Buffer.byteLength(body);
-      blocks.push(`## KB/${file}\n${body}`);
+      blocks.push(`## ${title}\n${body}`);
     }
 
     const copies = new Map<string, string>();
@@ -61,7 +48,7 @@ export function collectWorkerContext(cfg: Config, chat: Conversation, engine: En
     let companionBytes = 16_384;
     let entries = 0;
     for (const skill of selected.skills) {
-      readText(skill.skillDir, 'SKILL.md', 256 * 1024, skill.hash);
+      if (contentHash(readText(skill.skillDir, 'SKILL.md', 256 * 1024)) !== skill.hash) rejectContext('skill changed during selection');
       skillBytes -= Buffer.byteLength(skill.body);
       if (skillBytes < 0) rejectContext('skill bodies exceed 12288 bytes');
       blocks.push(`## Skill: ${skill.name}\n${skill.body}`);

@@ -1095,6 +1095,7 @@ export async function handleManagerInternalRoute(
                   baseRef: data.baseRef,
                   allowedPaths: data.allowedPaths,
                   verifyCommand: data.verifyCommand,
+                  linkIgnoredDirs: data.linkIgnoredDirs,
                   wslDistro: data.wslDistro,
                   verifyTimeoutSeconds: data.verifyTimeoutSeconds,
                   skills: data.skills,

@@ -26,6 +26,8 @@ export function normalizeWorkerContext(raw: WorkerContextInput): WorkerContextIn
       rejectContext('expected up to 8 skill names or 1 to 5 KB files');
     for (const name of list) {
       if (typeof name !== 'string') rejectContext('expected a string');
+      if (key === 'kbRefs' && name.startsWith('@shared/') && name.split('/').length < 3)
+        rejectContext('expected @shared/<topic>/<path>.md');
       checkContextPath(name);
       if (key === 'skills' ? name.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) : !/\.md$/i.test(name))
         rejectContext('expected a skill name or a relative Markdown path');

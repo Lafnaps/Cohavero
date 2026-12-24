@@ -629,6 +629,8 @@ export function buildSavePayloadFromDraft(
       expectedConfigSha256,
       auditMaxConcurrentGlobal,
       // Omit host-only WSL settings. The server preserves them under the config lock.
+      // Host-only settings, including allowedWorktreeLinkDirs, stay out of the
+      // draft and merge. The server carries them forward from the matched disk revision.
       workerPool: {
         enabled: draft.enabled,
         useEphemeralScratch: draft.useEphemeralScratch,

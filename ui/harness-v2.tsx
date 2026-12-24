@@ -38,6 +38,43 @@ function toggleQualifiedId(list: readonly string[], scope: HarnessScope, key: st
   return cleaned.sort();
 }
 
+function SharedKnowledge({data, saving, patchPolicy}: {
+  data: ProjectHarnessResponse;
+  saving: boolean;
+  patchPolicy: (patch: Partial<HarnessPolicy>) => Promise<void>;
+}) {
+  const {t} = useI18n();
+  const selected = data.policy.sharedKbTopics ?? [];
+  const available = (data.availableSharedKbTopics ?? []).map(item => item.topic);
+  const topics = [...new Set([...selected, ...available])];
+  if (!topics.length) return null;
+  return (
+    <section className="hv2-section hv2-shared" aria-label={t('harness.sharedKnowledge')}>
+      <div className="hv2-section-head"><h3>{t('harness.sharedKnowledge')}</h3></div>
+      <div className="hv2-policy-grid">
+        {topics.map(topic => {
+          const checked = selected.includes(topic);
+          const missing = !available.includes(topic);
+          const duplicate = selected.some(s => s.toLowerCase() === topic.toLowerCase());
+          return (
+            <label key={topic} className="hv2-switch-row">
+              <span>
+                <bdi dir="ltr">{topic}</bdi>
+                {missing && <span className="hv2-badge">{t('harness.topicMissing')}</span>}
+                <small dir="ltr">KB/{topic}/INDEX.md</small>
+              </span>
+              <input type="checkbox" role="switch" checked={checked}
+                disabled={saving || (!checked && (selected.length >= 16 || duplicate))}
+                onChange={() => void patchPolicy({sharedKbTopics: checked
+                  ? selected.filter(s => s !== topic) : [...selected, topic]})} />
+            </label>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 function EngineFilterPicker({
   value,
   onChange,
@@ -641,6 +678,7 @@ export function HarnessScopePanel({
 
       {data && subTab === 'rules' && (
         <>
+          {data.scope === 'project' && <SharedKnowledge data={data} saving={saving} patchPolicy={patchPolicy} />}
           {data.scope !== 'global' && (
             <section className="hv2-section" aria-label={t('harness.ruleInheritanceHeading')}>
               <div className="hv2-section-head">
@@ -1472,6 +1510,15 @@ function LanePromptPreview({
                 <span dir="ltr">{fmt.number(preview.budget.totalApproxTokens)}</span>{t('harness.tokensUnit')}
               </span>
             </div>
+            {preview.sharedKnowledgeIndex && (
+              <div className="hv2-shared-summary">
+                {t('harness.sharedSummary', {
+                  topics: fmt.number(preview.sharedKnowledgeIndex.topics.filter(topic => !topic.missing).length),
+                  chars: fmt.number(preview.sharedKnowledgeIndex.totalChars),
+                })}
+                {preview.sharedKnowledgeIndex.truncated && <span className="hv2-badge">{t('harness.sharedClipped')}</span>}
+              </div>
+            )}
             {preview.appliedHash && (
               <div className="hv2-card-meta">
                 {t('harness.sessionStatusPrefix')}

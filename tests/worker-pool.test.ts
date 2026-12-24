@@ -2382,16 +2382,19 @@ test('G180 worker service delivers only explicit context and rejects selections 
   }});
   try {
     makeChildContext(h.cfg, h.repo, identity.project, identity.entityId, 'Lead');
-    const start = (file: string) => h.service.startBatch({
+    const start = (file: string, shared = false) => h.service.startBatch({
       conversationId: h.chat.id,
       request: {key: 'context', workers: [{goal: 'Read selected notes', engine: 'codex', workspace: 'read_only',
-        skills: ['sample'], kbRefs: [file]}]},
+        skills: ['sample'], kbRefs: shared ? [file, '@shared/guide/card.md'] : [file]}]},
     });
     await assert.rejects(() => start('missing.md'), /context rejected/);
+    await assert.rejects(() => start('@shared/guide/card.md'), {status: 400, code: 'INVALID_WORKER_CONTEXT'});
+    (await import('./fixtures/child-context.ts')).addSharedCard(h.cfg);
     assert.equal(seen.length, 0);
-    const started = await start('selected.md');
+    const started = await start('selected.md', true);
     await waitFor(() => h.service.getBatch(started.batch.id)?.status === 'completed');
     assert.equal(seen.length, 1);
+    assert.match(seen[0], /SHARED_CONTENT/);
     assert.match(seen[0], /VISIBLE_RULE[\s\S]*CODEX_RULE[\s\S]*KB_CONTENT[\s\S]*SKILL_CONTENT/);
     assert.doesNotMatch(seen[0], /LOCAL_RULE|HIDDEN_SKILL|HIDDEN_INDEX|CohaveroSkills/);
     await assert.rejects(() => start('other.md'), (e: any) => e.status === 409);
@@ -2540,5 +2543,151 @@ test('WSL cannot reserve a key on a non-Windows host', async () => {
       key: 'unsupported', wslDistro: 'test', workers: [{goal: 'Inspect', workspace: 'read_only'}],
     }}), {status: 400});
     assert.equal(h.service.listBatchesForConversation(h.chat.id).length, 0);
+  } finally { h.cleanup(); }
+});
+
+test('Worktree link validation preserves old batch hashes and enforces host policy before admission', async () => {
+  const {validateWorkerPoolConfig} = await import('../src/config.ts');
+  const {normalizeStartWorkersRequest, assertLinksAllowed} = await import('../src/worker-pool-schema.ts');
+  const item = {label: 'build', goal: 'check code', allowedPaths: ['src/**']};
+  const normalize = (links?: string[], override?: string[]) => normalizeStartWorkersRequest({
+    key: 'baseline', linkIgnoredDirs: links, workers: [{...item, linkIgnoredDirs: override}],
+  }, 600);
+  assert.deepEqual(validateWorkerPoolConfig({enabled: false}).allowedWorktreeLinkDirs, []);
+  for (const bad of [null, 'deps', ['.git'], ['.HG'], ['.svn'], ['.env'], ['.ssh'], ['.cohavero'],
+      ['..'], ['a/b'], ['a\\b'], ['a.'], ['com1.txt'], ['x', 'X'], ['a'.repeat(65)], Array.from({length: 9}, (_, i) => String(i))]) {
+    assert.throws(() => validateWorkerPoolConfig({enabled: false, allowedWorktreeLinkDirs: bad}));
+    assert.throws(() => normalize(bad as any), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
+  assertLinksAllowed(['DEP'], ['dep'], 'win32');
+  assert.throws(() => assertLinksAllowed(['DEP'], ['dep'], 'linux'));
+  assert.equal(normalize().requestHash, 'b909c36de950f7896d13b86c36ab17b21ccf224296d716187bc19c5c795c97fd');
+  assert.equal(normalize(['deps'], []).requestHash, normalize().requestHash);
+  assert.equal(normalize(['deps']).requestHash, normalize(undefined, ['deps']).requestHash);
+  assert.notEqual(normalize(['deps']).requestHash, normalize().requestHash);
+  const h = createHarness({execWorker: async () => { throw Error('unexpected launch'); }});
+  try {
+    for (const override of [{}, {workspace: 'read_only'}, {wslDistro: 'dev'}]) {
+      await assert.rejects(() => h.service.startBatch({conversationId: h.chat.id,
+        request: {key: 'invalid-link', linkIgnoredDirs: ['deps'], workers: [{...item, ...override} as any]}}),
+        {status: 400, code: 'WORKER_REQUEST_INVALID'});
+    }
+    assert.equal(h.store.db.prepare('SELECT * FROM worker_batches').all().length, 0);
+  } finally { h.cleanup(); }
+});
+
+test('Dependency links reject tracked, visible and redirected sources and detach only directory entries', async t => {
+  const {attachWorktreeIgnoredDirLinks: attach, detachWorktreeIgnoredDirLinks: detach, verifyWorktreeIgnoredDirLinks: verify}
+    = await import('../src/worker-pool-links.ts');
+  const scratchRoot = makeTempDir('link-test-');
+  t.after(() => fs.rmSync(scratchRoot, {recursive: true, force: true}));
+  const repoRoot = initTempGitRepo(scratchRoot);
+  const worktreePath = path.join(scratchRoot, 'wt');
+  fs.mkdirSync(worktreePath);
+  const deps = path.join(repoRoot, 'deps');
+  fs.mkdirSync(deps);
+  fs.mkdirSync(path.join(repoRoot, 'visible'));
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(deps, path.join(repoRoot, 'alias'), kind);
+  fs.writeFileSync(path.join(repoRoot, '.gitignore'), 'src/\ndeps/\nalias/\n');
+  const run = (...dirs: string[]) => attach({scratchRoot, repoRoot, worktreePath, dirs});
+  for (const name of ['src', 'visible', 'alias', 'missing']) {
+    await assert.rejects(run('deps', name));
+    assert.equal(fs.existsSync(path.join(worktreePath, 'deps')), false);
+  }
+  const link = path.join(worktreePath, 'deps');
+  const receipt = await run('deps');
+  assert.ok(verify(receipt).ok);
+  fs.unlinkSync(link);
+  fs.symlinkSync(path.join(repoRoot, 'src'), link, kind);
+  assert.deepEqual(verify(receipt), {ok: false, tampered: ['deps']});
+  detach(scratchRoot);
+  assert.equal(fs.existsSync(link), false);
+  assert.equal(fs.readFileSync(path.join(repoRoot, 'src/a.txt'), 'utf8'), 'init-a\n');
+  const second = await run('deps');
+  fs.unlinkSync(link);
+  fs.mkdirSync(link);
+  assert.equal(verify(second).ok, false);
+  detach(second);
+  assert.ok(fs.statSync(link).isDirectory());
+  const outside = path.join(repoRoot, 'alias');
+  fs.writeFileSync(path.join(scratchRoot, 'worktree-links.json'), JSON.stringify({...second, worktreePath: repoRoot, links: [{relPath: 'alias'}]}));
+  assert.throws(() => detach(scratchRoot));
+  assert.ok(fs.lstatSync(outside).isSymbolicLink());
+});
+
+test('Linked dependency lifecycle covers completion, verification failure, tampering, cancellation and restart', async () => {
+  const {attachWorktreeIgnoredDirLinks} = await import('../src/worker-pool-links.ts');
+  let cancelReady = false;
+  const verified = new Set<string>();
+  const detached: boolean[] = [];
+  const deps = 'node_modules';
+  const env = buildIsolatedWorkerEnv({engine: 'codex', tempDir: 'temp', profilePath: 'profile', linkIgnoredDirs: [deps]});
+  assert.equal(env.npm_config_offline, 'true');
+  assert.equal(env.NPM_CONFIG_AUDIT, 'false');
+  const h = createHarness({
+    execWorker: async input => {
+      const entry = path.join(input.cwd, deps);
+      assert.match(input.prompt, /Linked dependencies are read-only/);
+      assert.equal(fs.lstatSync(entry).isSymbolicLink(), true);
+      assert.equal(fs.readFileSync(path.join(entry, 'marker'), 'utf8'), 'intact');
+      if (input.label === 'cancel') {
+        cancelReady = true;
+        await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), {once: true}));
+      } else if (input.label === 'tamper') fs.unlinkSync(entry);
+      else fs.writeFileSync(path.join(input.cwd, 'src/a.txt'), 'updated');
+      return {rawOutput: 'done', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: input.signal.aborted};
+    },
+    verifyRunner: async ({cwd, command, env}) => {
+      assert.equal(env?.npm_config_offline, 'true');
+      assert.equal(env?.NPM_CONFIG_AUDIT, 'false');
+      assert.ok(fs.lstatSync(path.join(cwd, deps)).isSymbolicLink());
+      verified.add(command);
+      if (command === 'swap') fs.unlinkSync(path.join(cwd, deps));
+      return {command, exitCode: command === 'fail' ? 1 : 0, exitSignal: null,
+        timedOut: false, aborted: false, durationMs: 1, stdout: '', stderr: ''};
+    },
+    removeWorktree: async params => {
+      if (params.worktreePath) detached.push(!fs.existsSync(path.join(params.worktreePath, deps)) &&
+        !fs.existsSync(path.join(path.dirname(params.worktreePath), 'worktree-links.json')));
+      return removeWorkerWorktree(params);
+    },
+  });
+  try {
+    h.cfg.workerPool!.allowedWorktreeLinkDirs = [deps];
+    fs.writeFileSync(path.join(h.repo, '.gitignore'), deps + '/\n');
+    fs.mkdirSync(path.join(h.repo, deps));
+    const marker = path.join(h.repo, deps, 'marker');
+    fs.writeFileSync(marker, 'intact');
+    const labels = ['pass', 'fail', 'tamper', 'swap', 'cancel'];
+    const started = await h.service.startBatch({conversationId: h.chat.id, request: {
+      key: 'deps-cycle', linkIgnoredDirs: [deps], workers: labels.map(label => ({
+        label, goal: 'Check worktree', allowedPaths: ['src/a.txt'], verifyCommand: label,
+      })),
+    }});
+    const id = (label: string) => started.workers.find(w => w.label === label)!.id;
+    await waitFor(() => cancelReady || !h.service.hasActiveWorkers(), 30_000);
+    assert.ok(cancelReady, JSON.stringify(h.service.listWorkersForBatch(started.batch.id).map(w => w.errorMessage)));
+    await h.service.cancelWorker({conversationId: h.chat.id, workerId: id('cancel')});
+    await waitFor(() => !h.service.hasActiveWorkers(), 30_000);
+    const runs = labels.map(label => h.service.getWorker(id(label))!);
+    assert.deepEqual(runs.map(w => w.status), ['completed', 'verify_failed', 'scope_violation', 'scope_violation', 'cancelled'],
+      JSON.stringify(runs.map(w => [w.status, w.errorMessage])));
+    assert.deepEqual(verified, new Set(['pass', 'fail', 'swap']));
+    assert.deepEqual(detached, labels.map(() => true));
+    assert.deepEqual(runs[0].changedFiles, ['src/a.txt']);
+    assert.deepEqual(runs[0].request.linkIgnoredDirs, [deps]);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'intact');
+
+    const scratchRoot = path.join(resolveWorkerPoolScratchBase(h.cfg), 'old', 'crash');
+    const worktreePath = path.join(scratchRoot, 'wt');
+    fs.mkdirSync(scratchRoot, {recursive: true});
+    execFileSync('git', ['worktree', 'add', '--detach', worktreePath, 'HEAD'], {cwd: h.repo, stdio: 'ignore'});
+    await attachWorktreeIgnoredDirLinks({repoRoot: h.repo, scratchRoot, worktreePath, dirs: [deps]});
+    h.store.db.prepare("UPDATE worker_runs SET status='running', worktree_path=? WHERE id=?").run(worktreePath, runs[0].id);
+    h.service.reconcileStaleOnStartup();
+    assert.equal(fs.existsSync(path.join(scratchRoot, 'worktree-links.json')), false);
+    assert.equal(fs.existsSync(worktreePath), false);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'intact');
   } finally { h.cleanup(); }
 });

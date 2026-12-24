@@ -13,6 +13,7 @@ import {killWorkerProcessTree} from './worker-pool-git.ts';
 export interface WorkerEngineExecInput {
   batchId: string;
   workerId: string;
+  linkIgnoredDirs?: string[];
   wslDistro?: string;
   label: string;
   engine: Engine;
@@ -67,6 +68,7 @@ export function buildIsolatedWorkerEnv(params: {
   engine: Engine;
   profilePath: string;
   tempDir: string;
+  linkIgnoredDirs?: string[];
   sqliteHome?: string;
 }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -90,6 +92,11 @@ export function buildIsolatedWorkerEnv(params: {
     ) {
       delete env[key];
     }
+  }
+  if (params.linkIgnoredDirs?.some(dir => dir.toLowerCase() === 'node_modules')) {
+    for (const key of Object.keys(env)) if (/^npm_config_(offline|audit)$/i.test(key)) delete env[key];
+    env.npm_config_offline = 'true';
+    env.NPM_CONFIG_AUDIT = 'false';
   }
   if (params.engine === 'codex') {
     env.CODEX_HOME = params.profilePath;
@@ -280,6 +287,7 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
     if (input.engine === 'codex') {
       const env = buildIsolatedWorkerEnv({
         engine: 'codex',
+        linkIgnoredDirs: input.linkIgnoredDirs,
         profilePath: input.profile.path,
         tempDir,
         sqliteHome,
@@ -338,6 +346,7 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
     if (input.engine === 'claude') {
       const env = buildIsolatedWorkerEnv({
         engine: 'claude',
+        linkIgnoredDirs: input.linkIgnoredDirs,
         profilePath: input.profile.path,
         tempDir,
       });
@@ -391,6 +400,7 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
     const binding = validateGeminiPrintProfileBinding(input.profile);
     const env = buildIsolatedWorkerEnv({
       engine: 'gemini',
+      linkIgnoredDirs: input.linkIgnoredDirs,
       profilePath: input.profile.path,
       tempDir,
     });

@@ -69,7 +69,14 @@ export interface HarnessSkillInput {
   expectedHash?: string;
 }
 
+export interface SharedKbTopicInfo {
+  topic: string;
+  path: string;
+  chars: number;
+}
+
 export interface HarnessPolicy {
+  sharedKbTopics?: string[];
   schemaVersion: 1;
   inheritGlobalRules: boolean;
   inheritProjectRules?: boolean;
@@ -82,6 +89,7 @@ export interface HarnessPolicy {
 }
 
 export interface HarnessPolicyInput {
+  sharedKbTopics?: string[];
   inheritGlobalRules?: boolean;
   inheritProjectRules?: boolean;
   inheritGlobalSkills?: boolean;
@@ -172,6 +180,12 @@ export interface HarnessPreviewResponse {
   appendHash: string;
   appliedHash: string | null;
   budget: HarnessBudget;
+  sharedKnowledgeIndex?: {
+    root: string;
+    topics: (SharedKbTopicInfo & {missing?: boolean; truncated?: boolean})[];
+    totalChars: number;
+    truncated: boolean;
+  };
   knowledgeIndex?: {path: string; chars: number; truncated: boolean};
   rules: ResolvedRuleItem[];
   skills: ResolvedSkillItem[];

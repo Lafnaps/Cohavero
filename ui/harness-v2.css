@@ -108,6 +108,20 @@
   flex: none;
   accent-color: var(--accent, #78a9f9);
 }
+.hv2-shared .hv2-switch-row > span,
+.hv2-shared-summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.hv2-shared .hv2-badge,
+.hv2-shared-summary .hv2-badge {
+  margin-inline-start: 8px;
+  color: var(--warning);
+}
+.hv2-shared-summary {
+  margin-block: 8px;
+  font-size: 13px;
+}
 .hv2-list {
   display: grid;
   gap: 8px;

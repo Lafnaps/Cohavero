@@ -12,6 +12,9 @@ import {
 } from 'yaml';
 import type {Config} from '../config.ts';
 import type {EntitySpec} from '../types.ts';
+import {assertNoReparseInChain} from '../storage-routing.ts';
+import {containsSensitiveText} from '../worker-context-input.ts';
+import {readText} from '../context-file.ts';
 import {requireProjectRoot} from '../harness-runtime/project-manifest.ts';
 import {
   HARNESS_ENGINES,
@@ -26,6 +29,7 @@ import {
   type HarnessSkill,
   type HarnessSkillFile,
   type HarnessSkillInput,
+  type SharedKbTopicInfo,
   type ScopeCollectionRead,
   type SkillCompanionFolder,
 } from './types.ts';
@@ -108,6 +112,46 @@ export function vaultHarnessRoot(cfg: Pick<Config, 'projects'>): string {
   const harnessRoot = path.join(vaultRoot, '.cohavero');
   assertNoSymlinkBelow(vaultRoot, harnessRoot);
   return harnessRoot;
+}
+
+export function vaultSharedKbRoot(cfg: Pick<Config, 'projects'>): string {
+  const vault = path.dirname(path.resolve(cfg.projects));
+  const root = path.join(vault, 'KB');
+  assertNoReparseInChain(root);
+  assertNoSymlinkBelow(vault, root);
+  return root;
+}
+
+export function validateSharedKbTopic(raw: string): string {
+  const topic = typeof raw === 'string' ? raw.trim() : '';
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(topic) || /[\x00-\x1f\x7f]/.test(raw) ||
+      topic.includes('..') || topic.endsWith('.') || WINDOWS_RESERVED_RE.test(topic) || containsSensitiveText(topic)) {
+    throw new HarnessStorageError('invalid_shared_kb_topic', 400, 'Invalid shared knowledge topic');
+  }
+  return topic;
+}
+
+export function readSharedKbIndex(root: string, topic: string) {
+  const dir = path.join(root, validateSharedKbTopic(topic));
+  assertNoReparseInChain(dir);
+  return readText(dir, 'INDEX.md', 32 * 1024).replace(/^\uFEFF/, '').trim();
+}
+
+export function listSharedKbTopics(cfg: Pick<Config, 'projects'>): SharedKbTopicInfo[] {
+  const topics: SharedKbTopicInfo[] = [];
+  try {
+    const root = vaultSharedKbRoot(cfg);
+    const dirs = fs.readdirSync(root, {withFileTypes: true}).filter(d => d.isDirectory() && !d.isSymbolicLink())
+      .sort((a, b) => a.name.localeCompare(b.name, 'en', {sensitivity: 'base'})).slice(0, 64);
+    for (const {name: topic} of dirs) {
+      try {
+        if (validateSharedKbTopic(topic) !== topic) continue;
+        const text = readSharedKbIndex(root, topic);
+        topics.push({topic, path: path.join(root, topic, 'INDEX.md'), chars: text.length});
+      } catch { /* Skip unavailable or unsafe indexes without disclosing their contents. */ }
+    }
+  } catch { /* The vault may not have a shared knowledge directory. */ }
+  return topics;
 }
 
 export function projectHarnessRoot(cfg: Pick<Config, 'projects'>, projectId: string): {projectRoot: string; harnessRoot: string} {
@@ -1657,11 +1701,31 @@ function normalizeStringList(value: unknown, fieldName: string): string[] {
   return [...out].sort();
 }
 
+function parseTopics(raw: unknown, strict: boolean) {
+  const seen = new Map<string, string>();
+  let warning: string | null = null;
+  function invalid() {
+    if (strict) throw new HarnessStorageError('invalid_policy', 400, 'Expected up to 16 unique shared knowledge topics');
+    warning = 'Ignored invalid, duplicate or excess shared knowledge topics in the project policy.';
+  }
+  if (!Array.isArray(raw)) invalid();
+  else for (const value of raw) {
+    if (seen.size >= 16) { invalid(); break; }
+    let topic: string;
+    try { topic = validateSharedKbTopic(value); } catch { invalid(); continue; }
+    const key = topic.toLowerCase();
+    if (seen.has(key)) invalid();
+    else seen.set(key, topic);
+  }
+  return {topics: [...seen.keys()].sort().map(k => seen.get(k)!), warning};
+}
+
 export function defaultPolicy(scope: 'project' | 'lane', scopeRoot: string): HarnessPolicy {
   const filePath = path.join(scopeRoot, 'harness-policy.json');
   return {
     schemaVersion: 1,
     inheritGlobalRules: true,
+    ...(scope === 'project' ? {sharedKbTopics: []} : {}),
     ...(scope === 'lane' ? {inheritProjectRules: true} : {}),
     inheritGlobalSkills: true,
     ...(scope === 'lane' ? {inheritProjectSkills: true} : {}),
@@ -1686,7 +1750,9 @@ export function readPolicy(
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return {policy: fallback, warning: `Invalid harness-policy.json (${scope}): expected a JSON object.`};
     }
+    const shared = scope === 'project' && parsed.sharedKbTopics !== undefined ? parseTopics(parsed.sharedKbTopics, false) : undefined;
     const policy: HarnessPolicy = {
+      ...(scope === 'project' ? {sharedKbTopics: shared?.topics ?? []} : {}),
       schemaVersion: 1,
       inheritGlobalRules: typeof parsed.inheritGlobalRules === 'boolean' ? parsed.inheritGlobalRules : true,
       ...(scope === 'lane'
@@ -1706,7 +1772,7 @@ export function readPolicy(
       hash: contentHash(raw),
       filePath,
     };
-    return {policy, warning: null};
+    return {policy, warning: shared?.warning ?? null};
   } catch (error) {
     return {
       policy: fallback,
@@ -1725,9 +1791,15 @@ export function savePolicy(
   }
   const filePath = path.join(scopeRoot, 'harness-policy.json');
   return withFileLock(scopeRoot, filePath, () => {
+    if (scope === 'lane' && Object.hasOwn(input, 'sharedKbTopics')) {
+      throw new HarnessStorageError('invalid_policy', 400, 'Shared knowledge is configured on the project');
+    }
     const current = readPolicy(scopeRoot, scope).policy;
     const nextDisk = {
       schemaVersion: 1 as const,
+      ...(scope === 'project' ? {
+        sharedKbTopics: input.sharedKbTopics === undefined ? current.sharedKbTopics : parseTopics(input.sharedKbTopics, true).topics,
+      } : {}),
       inheritGlobalRules: input.inheritGlobalRules !== undefined ? Boolean(input.inheritGlobalRules) : current.inheritGlobalRules,
       ...(scope === 'lane'
         ? {

@@ -1,3 +1,4 @@
+import {detachWorktreeIgnoredDirLinks, recoverableWorktreeLinks} from './worker-pool-links.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {Conversation} from './types.ts';
@@ -101,12 +102,13 @@ function alive(pid?: number | null) {
 
 // Cleanup is restricted to known leaves. Unknown directories, live processes,
 // indeterminate state, recently touched descendants and links are never removed.
-function idleTree(dir: string, cutoff: number, budget: {left: number}): boolean {
+function idleTree(dir: string, cutoff: number, budget: {left: number}, links?: ReadonlySet<string>): boolean {
   if (--budget.left < 0) return false;
   const st = fs.lstatSync(dir);
-  if (st.isSymbolicLink() || st.mtimeMs >= cutoff) return false;
+  if (st.mtimeMs >= cutoff) return false;
+  if (st.isSymbolicLink()) return links?.has(dir) === true;
   if (!st.isDirectory()) return st.isFile() && st.nlink === 1;
-  return fs.readdirSync(dir).every(name => idleTree(path.join(dir, name), cutoff, budget));
+  return fs.readdirSync(dir).every(name => idleTree(path.join(dir, name), cutoff, budget, links));
 }
 
 export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStoragePaths,
@@ -147,7 +149,8 @@ export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStorage
           const content = JSON.parse(fs.readFileSync(meta, 'utf8'));
           if (content.allocationId !== item.allocationId || content.state !== item.state) continue;
         }
-        if (!idleTree(item.path, cutoff, budget)) continue;
+        const links = item.childScratch === 'worker-pool' ? recoverableWorktreeLinks(item.path) : undefined;
+        if (!idleTree(item.path, cutoff, budget, links)) continue;
       }
       candidates.push({item, missing});
     } catch { /* Retry inaccessible or changing records later. */ }
@@ -163,7 +166,9 @@ export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStorage
         if (missing) {
           if (fs.lstatSync(rec.path, {throwIfNoEntry: false})) continue;
         } else {
-          if (alive(rec.childPid) || !idleTree(rec.path, cutoff, budget)) continue;
+          const links = rec.childScratch === 'worker-pool' ? recoverableWorktreeLinks(rec.path) : undefined;
+          if (alive(rec.childPid) || !idleTree(rec.path, cutoff, budget, links)) continue;
+          if (links) detachWorktreeIgnoredDirLinks(rec.path);
           fs.rmSync(rec.path, {recursive: true});
           if (rec.childScratch === 'worker-pool') {
             try { fs.rmdirSync(path.dirname(rec.path)); } catch { /* Other workers can still own the batch. */ }

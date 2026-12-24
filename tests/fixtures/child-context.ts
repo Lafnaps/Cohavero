@@ -25,3 +25,11 @@ export function makeChildContext(cfg: Config, cwd: string, projectId: string, en
   fs.writeFileSync(path.join(project, 'KB', 'selected.md'), 'KB_CONTENT');
   fs.writeFileSync(path.join(project, 'KB', 'INDEX.md'), 'HIDDEN_INDEX');
 }
+
+export function addSharedCard(cfg: Config) {
+  const dir = path.join(path.dirname(cfg.projects), 'KB', 'guide');
+  fs.mkdirSync(dir, {recursive: true});
+  fs.writeFileSync(path.join(dir, 'card.md'), 'SHARED_CONTENT');
+  fs.writeFileSync(path.join(cfg.projects, 'Sample', '.cohavero', 'harness-policy.json'),
+    JSON.stringify({schemaVersion: 1, sharedKbTopics: ['guide']}));
+}

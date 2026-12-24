@@ -6,6 +6,7 @@ import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from 'node:url';
 import {
   DEFAULT_WSL_CODEX_PATH,
+  parseWorktreeLinkDirs,
   isWslDistro,
   DEFAULT_SPAWN_JITTER_MAX_MS,
   DEFAULT_SPAWN_JITTER_MIN_MS,
@@ -33,6 +34,7 @@ export interface WorkerPoolProfileConfig {
 }
 export interface WorkerPoolConfig {
   useEphemeralScratch?: boolean;
+  allowedWorktreeLinkDirs?: string[];
   allowedWslDistros?: string[];
   wslCodexPath?: string;
   enabled: boolean;
@@ -162,6 +164,7 @@ export function validateAuditMaxConcurrentGlobal(value: unknown): number {
 const WORKER_POOL_ALLOWED_KEYS = new Set([
   'enabled',
   'useEphemeralScratch',
+  'allowedWorktreeLinkDirs',
   'allowedWslDistros',
   'wslCodexPath',
   'maxConcurrentGlobal',
@@ -343,6 +346,7 @@ export function validateWorkerPoolConfig(
   return {
     enabled: wp.enabled,
     useEphemeralScratch: wp.useEphemeralScratch ?? true,
+    allowedWorktreeLinkDirs: parseWorktreeLinkDirs(wp.allowedWorktreeLinkDirs),
     allowedWslDistros: [...distros],
     wslCodexPath: binary,
     ...(wp.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: wp.maxConcurrentGlobal } : {}),

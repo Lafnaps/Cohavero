@@ -36,6 +36,7 @@ import {
   isTerminalWorkerStatus,
   computeLegacyWorkerBatchHash,
   MAX_WORKER_TRANSCRIPT_BYTES,
+  assertLinksAllowed,
   normalizeStartWorkersRequest,
   redactWorkerSecrets,
   parseWorkerReport,
@@ -73,6 +74,12 @@ import {
   runWorkerVerifyCommand,
   type RemoveWorkerWorktreeResult,
 } from './worker-pool-git.ts';
+import {
+  attachWorktreeIgnoredDirLinks,
+  detachWorktreeIgnoredDirLinks,
+  verifyWorktreeIgnoredDirLinks,
+  type WorktreeLinks,
+} from './worker-pool-links.ts';
 import {
   buildIsolatedWorkerEnv,
   createDefaultWorkerExecutor,
@@ -277,6 +284,9 @@ function buildWorkerPrompt(item: NormalizedWorkerItemRequest, workspaceMode: Wor
     'Goal:',
     item.goal,
   ];
+  if (item.linkIgnoredDirs?.length) {
+    lines.push(`Linked dependencies are read-only: ${item.linkIgnoredDirs.join(', ')}. Do not install packages, change their contents or replace these links.`);
+  }
   if (item.wslDistro) lines.push('Run Linux commands in WSL. Put temporary build products in $TMPDIR.');
   if (item.prompt) {
     lines.push('', 'Additional instructions:', item.prompt);
@@ -762,8 +772,10 @@ export class WorkerPoolService {
     );
 
     const checkWsl = (distro: string) => assertWslAllowed(poolCfg, distro, this.deps.platform);
+    assertLinksAllowed(normalized.linkIgnoredDirs, poolCfg.allowedWorktreeLinkDirs, this.deps.platform);
     if (normalized.wslDistro) checkWsl(normalized.wslDistro);
     for (const worker of normalized.workers) {
+      assertLinksAllowed(worker.linkIgnoredDirs, poolCfg.allowedWorktreeLinkDirs, this.deps.platform);
       if (worker.wslDistro) checkWsl(worker.wslDistro);
     }
 
@@ -963,6 +975,7 @@ export class WorkerPoolService {
             baseRef: pw.normalized.baseRef,
             ...(pw.normalized.allowedPaths.length ? {allowedPaths: pw.normalized.allowedPaths} : {}),
             ...(pw.normalized.verifyCommand ? {verifyCommand: pw.normalized.verifyCommand} : {}),
+            ...(pw.normalized.linkIgnoredDirs && {linkIgnoredDirs: pw.normalized.linkIgnoredDirs}),
             ...(pw.normalized.wslDistro && {wslDistro: pw.normalized.wslDistro}),
             ...(pw.normalized.verifyTimeoutSeconds && {verifyTimeoutSeconds: pw.normalized.verifyTimeoutSeconds}),
             timeoutSeconds: pw.normalized.timeoutSeconds,
@@ -1389,6 +1402,22 @@ export class WorkerPoolService {
     let diffStat = '';
     let commitSha: string | null = null;
     let keepBranch = false;
+    let attached: WorktreeLinks | undefined;
+    const detachLinks = () => {
+      if (!attached) return;
+      detachWorktreeIgnoredDirLinks(attached);
+      attached = undefined;
+    };
+    const linksIntact = () => {
+      if (!attached) return true;
+      const result = verifyWorktreeIgnoredDirLinks(attached);
+      if (result.ok) return true;
+      scopeViolations = result.tampered;
+      finalStatus = 'scope_violation';
+      errorMessage = `Worker dependency links changed: ${scopeViolations.join(', ')}`;
+      keepBranch = false;
+      return false;
+    };
     let verifyResult: WorkerVerifyResult | null = null;
     let rawOutput = '';
     let rawStdout = '';
@@ -1457,7 +1486,15 @@ export class WorkerPoolService {
           this.deps.store.db
             .prepare('UPDATE worker_runs SET worktree_path = ? WHERE id = ?')
             .run(created.worktreePath, runtime.workerId);
-        } catch {}
+        } catch (error) {
+          if (item.normalized.linkIgnoredDirs?.length) throw error;
+        }
+        if (item.normalized.linkIgnoredDirs?.length) {
+          assertLinksAllowed(item.normalized.linkIgnoredDirs, this.deps.cfg.workerPool?.allowedWorktreeLinkDirs, this.deps.platform);
+          attached = await attachWorktreeIgnoredDirLinks({
+            repoRoot: runtime.repoRoot, worktreePath: execCwd, scratchRoot: runtime.scratchRoot, dirs: item.normalized.linkIgnoredDirs,
+          });
+        }
       }
 
       if (isCancelled() || this.isWorkerItemTaskOrStopStale(item)) {
@@ -1486,6 +1523,7 @@ export class WorkerPoolService {
       const execRes = await this.execWorker({
         batchId: runtime.batchId,
         workerId: runtime.workerId,
+        linkIgnoredDirs: item.normalized.linkIgnoredDirs,
         wslDistro: item.normalized.wslDistro,
         label: item.normalized.label,
         engine: target.engine,
@@ -1517,6 +1555,7 @@ export class WorkerPoolService {
         markCancelled();
         return;
       }
+      if (!linksIntact()) return;
       if (execRes.timedOut) {
         finalStatus = 'timeout';
         errorMessage = `Worker timed out after ${Math.round(timeoutMs / 1000)}s.`;
@@ -1532,6 +1571,7 @@ export class WorkerPoolService {
 
       if (item.normalized.workspace === 'worktree' && runtime.worktreePath && runtime.baseSha) {
         const inspection = await inspectWorktreeChanges({
+          verifiedLinks: attached?.links.map(link => link.relPath),
           worktreePath: runtime.worktreePath,
           baseSha: runtime.baseSha,
           allowedPaths: item.normalized.allowedPaths,
@@ -1557,12 +1597,17 @@ export class WorkerPoolService {
           return;
         }
 
-        if (item.normalized.verifyCommand) {
+        if (!linksIntact()) return;
+        if (!item.normalized.verifyCommand) {
+          detachLinks();
+        } else {
           let verifyEnv: NodeJS.ProcessEnv = {};
           if (!runtime.wsl) {
             const tempDir = path.join(runtime.scratchRoot, 'verify-tmp');
             fs.mkdirSync(tempDir, {recursive: true});
-            verifyEnv = buildIsolatedWorkerEnv({engine: target.engine, profilePath: target.profile.path, tempDir});
+            verifyEnv = buildIsolatedWorkerEnv({
+              engine: target.engine, profilePath: target.profile.path, tempDir, linkIgnoredDirs: item.normalized.linkIgnoredDirs,
+            });
           }
           verifyResult = await this.verifyRunner({
             cfg: this.deps.cfg,
@@ -1576,6 +1621,8 @@ export class WorkerPoolService {
             onChild: bindChild,
           });
 
+          if (!linksIntact()) return;
+          detachLinks();
           if (verifyResult.aborted || isCancelled()) {
             markCancelled('Cancelled during verification');
             return;
@@ -1667,13 +1714,28 @@ export class WorkerPoolService {
         markCancelled();
       }
 
+      let safeToRemove = true;
+      try {
+        if (attached) detachLinks();
+        else if (runtime.worktreePath && item.normalized.linkIgnoredDirs?.length)
+          detachWorktreeIgnoredDirLinks(runtime.scratchRoot);
+      } catch {
+        // Leave the checkout and recovery manifest together if unlinking fails.
+        safeToRemove = false;
+        if (!isCancelled()) {
+          finalStatus = 'failed';
+          errorMessage = 'Could not detach worker dependencies. Checkout retained for recovery.';
+        }
+        keepBranch = false;
+      }
+
       // P1-07 & F6: Only pass deleteBranch=true when THIS run confirmed creating the branch,
       // and track whether we already deleted it so late Stop/cancel during cleanup or transcript
       // publication can still delete the owned branch using expectedBranchShas!
       let branchAlreadyDeleted = false;
       const keepBranchBeforeCleanup = !isCancelled() && keepBranch;
       if (
-        runtime.repoRoot &&
+        safeToRemove && runtime.repoRoot &&
         (runtime.worktreePath || (!keepBranchBeforeCleanup && runtime.branchCreatedByRun && runtime.branchName))
       ) {
         const shouldDeleteNow = !keepBranchBeforeCleanup && runtime.branchCreatedByRun;
@@ -1709,7 +1771,7 @@ export class WorkerPoolService {
       // Clean up per-worker scratch dir (tmp + sqlite + empty parent)
       try {
         assertNoReparseInChain(runtime.scratchRoot);
-        if (fs.existsSync(runtime.scratchRoot)) {
+        if (safeToRemove && fs.existsSync(runtime.scratchRoot)) {
           fs.rmSync(runtime.scratchRoot, {recursive: true, force: true});
           // Remove the batch folder only when the last sibling is gone.
           fs.rmdirSync(path.dirname(runtime.scratchRoot));
@@ -2627,6 +2689,7 @@ export class WorkerPoolService {
 
         if (canClean) {
           try {
+            detachWorktreeIgnoredDirLinks(path.dirname(run.worktreePath));
             fs.rmSync(run.worktreePath, {recursive: true, force: true});
             cleanedPath = true;
             if (run.baseWorkdir) pruneDirs.add(run.baseWorkdir);

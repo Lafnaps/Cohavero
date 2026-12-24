@@ -617,9 +617,30 @@ test('SEQ107-5: Live manager HTTP CRUD API E2E + preview + legacy route 404 + ad
   assert.equal(badFile.status, 400);
 
   // 2. Project rule + policy
+  const topic = path.join(path.dirname(fx.cfg.projects), 'KB', 'guide');
+  fs.mkdirSync(topic, {recursive: true});
+  fs.writeFileSync(path.join(topic, 'INDEX.md'), 'Guide');
+  const globalView = await (await fetch(`${base}/api/harness/global`)).json() as any;
+  assert.equal(globalView.availableSharedKbTopics[0].topic, 'guide');
   const projGet = await fetch(`${base}/api/harness/projects/${fx.projectId}`);
   assert.equal(projGet.status, 200);
   const projJson: any = await projGet.json();
+  assert.deepEqual(projJson.availableSharedKbTopics, globalView.availableSharedKbTopics);
+  const putTopics = (url: string, patch: object) => fetch(`${base}/api/harness/${url}/policy`, {
+    method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify(patch),
+  });
+  const url = `projects/${fx.projectId}`;
+  const selection = {sharedKbTopics: ['guide'], expectedHash: projJson.policy.hash};
+  const subscribed = await putTopics(url, selection);
+  assert.equal(subscribed.status, 200);
+  const next = (await subscribed.json() as any).policy;
+  assert.deepEqual(next.sharedKbTopics, ['guide']);
+  assert.equal((await putTopics(url, selection)).status, 409);
+  const laneTopic = await putTopics(`entities/${fx.entityId}`, selection);
+  assert.equal(laneTopic.status, 400);
+  assert.equal((await laneTopic.json() as any).code, 'invalid_policy');
+  const cleared = await putTopics(url, {expectedHash: next.hash, sharedKbTopics: []});
+  assert.deepEqual((await cleared.json() as any).policy.sharedKbTopics, []);
   assert.equal(projJson.inheritedGlobal.rules.length, 1);
   assert.equal(projJson.inheritedGlobal.skills.length, 1);
 
@@ -2336,4 +2357,114 @@ test('G180 realistic documentation survives rule, skill and KB checks including 
   }
   fs.writeFileSync(path.join(kb, 'Overview.md'), 'Signature=' + 'nX25az'.repeat(4));
   assert.throws(() => collectWorkerContext(fx.cfg, chat, 'codex', {kbRefs: [file]}), /potential secret/);
+});
+
+test('Shared topics are project-only, deterministic and preserved on partial policy saves', async t => {
+  const {validateSharedKbTopic} = await import('../src/harness-v2/storage.ts');
+  const root = mkTemp('subscriptions-');
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const current = () => readPolicy(root, 'project');
+  assert.deepEqual(current().policy.sharedKbTopics, []);
+  for (const bad of ['.', 'a..b', 'x.', 'a/b', 'a\\b', 'a\t', '.hidden', 'com1', 'nul.md', 'a'.repeat(65)]) {
+    assert.throws(() => validateSharedKbTopic(bad), {code: 'invalid_shared_kb_topic', status: 400});
+  }
+  for (const bad of [false, null, [null], ['Mac', 'mac'], ['../x'], ['PRN'], Array.from({length: 17}, (_, i) => String(i))]) {
+    assert.throws(() => savePolicy(root, 'project', {sharedKbTopics: bad as any, expectedHash: ABSENT_HASH}),
+      {code: 'invalid_policy', status: 400});
+  }
+  const created = savePolicy(root, 'project', {sharedKbTopics: [' Zebra ', 'alpha'], expectedHash: ABSENT_HASH});
+  const patched = savePolicy(root, 'project', {inheritGlobalRules: false, expectedHash: created.hash});
+  assert.deepEqual(patched.sharedKbTopics, ['alpha', 'Zebra']);
+  assert.deepEqual(current().policy.sharedKbTopics, patched.sharedKbTopics);
+  fs.writeFileSync(patched.filePath, JSON.stringify({sharedKbTopics: ['guide', '../path', 'GUIDE', 3, 'tools']}));
+  assert.deepEqual(current().policy.sharedKbTopics, ['guide', 'tools']);
+  assert.match(current().warning!, /invalid/);
+});
+
+test('Shared index discovery and prompts enforce file safety, the total budget and empty hash stability', async t => {
+  const {listSharedKbTopics, vaultSharedKbRoot, contentHash} = await import('../src/harness-v2/storage.ts');
+  const dir = mkTemp('shared-index-');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const fx = createFixtureVault(dir);
+  const p = projectHarnessRoot(fx.cfg, fx.projectId).harnessRoot;
+  const chat: any = {project: fx.projectId, entityId: fx.entityId, entity: fx.spec.entity, engine: 'codex'};
+  const root = vaultSharedKbRoot(fx.cfg);
+  assert.equal(root, path.join(dir, 'KB'));
+  const preview = () => resolveHarnessPreview(fx.cfg, fx.spec, 'codex');
+  const prompt = () => prepareHarnessPromptContext(fx.cfg, chat, fx.spec)!;
+  const set = (...sharedKbTopics: string[]) => savePolicy(p, 'project', {sharedKbTopics, expectedHash: readPolicy(p, 'project').policy.hash});
+  const list = () => listSharedKbTopics(fx.cfg).map(i => i.topic);
+  assert.deepEqual(list(), []);
+  const kb = path.join(fx.projectDir, 'KB');
+  fs.mkdirSync(kb);
+  fs.writeFileSync(path.join(kb, 'INDEX.md'), 'local');
+  const initial = preview();
+  assert.equal(initial.sharedKnowledgeIndex, undefined);
+  const add = (topic: string, text: string | Buffer) => {
+    fs.mkdirSync(path.join(root, topic), {recursive: true});
+    fs.writeFileSync(path.join(root, topic, 'INDEX.md'), text);
+  };
+  add('Beta', 'Welcome');
+  add('alpha', 'First');
+  add('huge', 'x'.repeat(32 * 1024 + 1));
+  add('bad', Buffer.from([255]));
+  add('sensitive', 'token=' + 'X'.repeat(24));
+  fs.mkdirSync(path.join(root, 'hard'));
+  fs.linkSync(path.join(root, 'Beta', 'INDEX.md'), path.join(root, 'hard', 'INDEX.md'));
+  fs.symlinkSync(path.join(root, 'alpha'), path.join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(list(), ['alpha']);
+  fs.unlinkSync(path.join(root, 'hard', 'INDEX.md'));
+  assert.deepEqual(list(), ['alpha', 'Beta']);
+  set();
+  assert.equal(prompt().appendHash, contentHash(initial.appendText));
+  assert.deepEqual(preview().warnings, initial.warnings);
+  set('Beta', 'alpha', 'gone', 'alias', 'sensitive', 'bad', 'huge');
+  const snap = preview();
+  assert.match(snap.appendText, /<\/CohaveroKnowledgeIndex>\n\n<CohaveroSharedKnowledgeIndex [^\n]+\n## alpha \(KB\/alpha\/INDEX.md\)\nFirst\n\n## Beta/);
+  assert.doesNotMatch(snap.appendText, /alias|sensitive|token=|huge/);
+  assert.equal(snap.sharedKnowledgeIndex?.topics.find(i => i.topic === 'gone')?.missing, true);
+  assert.match(snap.warnings.join(' '), /gone.*not found/);
+  assert.equal(snap.budget.harnessChars, snap.appendText.length);
+  assert.equal(prompt().appendHash, snap.appendHash);
+  assert.notEqual(snap.appendHash, initial.appendHash);
+  add('alpha', '😀'.repeat(5000));
+  const clipped = preview();
+  assert.ok(clipped.sharedKnowledgeIndex!.totalChars <= 3000 && clipped.sharedKnowledgeIndex!.truncated);
+  assert.match(clipped.appendText, /\[truncated\]\n<\/CohaveroSharedKnowledgeIndex>/);
+  assert.match(clipped.warnings.join(' '), /truncated/);
+  assert.equal(Buffer.from(clipped.appendText).toString(), clipped.appendText);
+  fs.renameSync(root, root + '-old');
+  fs.symlinkSync(root + '-old', root, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(list(), []);
+  assert.equal(preview().appendHash, initial.appendHash);
+  assert.match(preview().warnings.join(' '), /KB root/);
+});
+
+test('Shared KB cards require a subscription and share local file, byte and safety limits', async t => {
+  const {collectWorkerContext} = await import('../src/worker-context-delivery.ts');
+  const dir = mkTemp('shared-cards-');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const fx = createFixtureVault(dir);
+  const p = projectHarnessRoot(fx.cfg, fx.projectId).harnessRoot;
+  const chat: any = {project: fx.projectId, entityId: fx.entityId, entity: fx.spec.entity};
+  const local = path.join(fx.projectDir, 'KB');
+  const root = path.join(dir, 'KB', 'guide');
+  fs.mkdirSync(root, {recursive: true});
+  fs.mkdirSync(local);
+  fs.writeFileSync(path.join(local, 'local.md'), 'local content');
+  fs.writeFileSync(path.join(root, 'ok.md'), 'shared content');
+  fs.writeFileSync(path.join(root, 'unsafe.md'), 'Bearer ' + 'X'.repeat(30));
+  fs.writeFileSync(path.join(root, 'large.md'), 'x'.repeat(16_384));
+  fs.symlinkSync(local, path.join(root, 'outside'), process.platform === 'win32' ? 'junction' : 'dir');
+  const get = (...kbRefs: string[]) => collectWorkerContext(fx.cfg, chat, 'codex', {kbRefs});
+  const card = '@shared/guide/ok.md';
+  assert.throws(() => get(card), /not enabled/);
+  savePolicy(p, 'project', {sharedKbTopics: ['guide'], expectedHash: ABSENT_HASH});
+  assert.equal(get('local.md', card).trim(), '## KB/local.md\nlocal content\n\n## Shared KB (@shared/guide/ok.md)\nshared content');
+  if (process.platform === 'win32') assert.match(get('@shared/Guide/OK.md'), /shared content/);
+  for (const refs of [['@shared/foo.md'], ['@shared/'], ['@shared/guide/../ok.md'], ['@shared/guide/outside/local.md'],
+      ['@shared/guide/unsafe.md'], [card, card.toUpperCase()], [card, 'local.md', 'a.md', 'b.md', 'c.md', 'd.md'],
+      ['local.md', '@shared/guide/large.md']]) {
+    assert.throws(() => get(...refs), {status: 400, code: 'INVALID_WORKER_CONTEXT'});
+  }
 });

@@ -353,16 +353,17 @@ test('three-way merge keeps host-only WSL changes out of editable fields and the
   const initial = makeSnapshot();
   const base = buildDraftFromSettings(initial.workerPool, initial.auditMaxConcurrentGlobal, initial.discoveredProfiles);
   const remote = makeSnapshot({configSha256: 'host-update', workerPool: {
-    ...initial.workerPool, allowedWslDistros: ['dev'], wslCodexPath: '/opt/dev/codex',
+    ...initial.workerPool, allowedWorktreeLinkDirs: ['deps'], allowedWslDistros: ['dev'], wslCodexPath: '/opt/dev/codex',
   }});
   const merged = applyFetchedSnapshot(base, {...base, auditMaxConcurrentGlobal: '6'}, remote, true);
   assert.deepEqual(merged.conflicts, []);
   assert.equal(merged.draft.auditMaxConcurrentGlobal, '6');
+  assert.deepEqual(merged.snapshot.workerPool.allowedWorktreeLinkDirs, ['deps']);
   assert.deepEqual(merged.snapshot.workerPool.allowedWslDistros, ['dev']);
   const result = buildSavePayloadFromDraft(merged.draft, merged.snapshot.configSha256);
   assert.ok(result.ok);
   assert.equal(result.payload.expectedConfigSha256, 'host-update');
-  for (const key of ['allowedWslDistros', 'wslCodexPath']) {
+  for (const key of ['allowedWorktreeLinkDirs', 'allowedWslDistros', 'wslCodexPath']) {
     assert.equal(Object.hasOwn(merged.draft, key), false);
     assert.equal(Object.hasOwn(result.payload.workerPool, key), false);
   }

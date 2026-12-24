@@ -46,6 +46,7 @@ export interface DiscoveredWorkerProfile {
 export interface NormalizedWorkerPoolSettings {
   enabled: boolean;
   useEphemeralScratch: boolean;
+  allowedWorktreeLinkDirs?: string[];
   allowedWslDistros?: string[];
   wslCodexPath?: string;
   maxConcurrentGlobal: number;
@@ -159,6 +160,7 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
   return {
     enabled: Boolean(raw?.enabled),
     useEphemeralScratch: raw?.useEphemeralScratch ?? true,
+    allowedWorktreeLinkDirs: [...(raw?.allowedWorktreeLinkDirs ?? [])],
     allowedWslDistros: [...(raw?.allowedWslDistros ?? [])],
     wslCodexPath: raw?.wslCodexPath ?? DEFAULT_WSL_CODEX_PATH,
     maxConcurrentGlobal: raw?.maxConcurrentGlobal ?? DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL,
@@ -473,9 +475,11 @@ export async function applyWorkerPoolSettingsUpdate(
 
   // Tools edits only visible fields. Merge against the CAS-checked source,
   // including an empty allowlist or a removed workerPool section on disk.
-  function preserveWslSettings(current: WorkerPoolConfig | undefined) {
+  function preserveHostSettings(current: WorkerPoolConfig | undefined) {
     const requested = req.workerPool as WorkerPoolConfig;
     const source = normalizeEffectiveWorkerPool(current);
+    // A settings client cannot grant new links to directories on the host.
+    normalizedWorkerPool.allowedWorktreeLinkDirs = source.allowedWorktreeLinkDirs;
     if (requested.allowedWslDistros === undefined) normalizedWorkerPool.allowedWslDistros = source.allowedWslDistros;
     if (requested.wslCodexPath === undefined) normalizedWorkerPool.wslCodexPath = source.wslCodexPath;
   }
@@ -583,7 +587,7 @@ export async function applyWorkerPoolSettingsUpdate(
               );
             }
 
-            preserveWslSettings(liveObj.workerPool);
+            preserveHostSettings(liveObj.workerPool);
             liveObj.auditMaxConcurrentGlobal = validatedAuditMax;
             liveObj.workerPool = normalizedWorkerPool;
 
@@ -686,7 +690,7 @@ export async function applyWorkerPoolSettingsUpdate(
           },
         );
       }
-      preserveWslSettings(deps.cfg.workerPool);
+      preserveHostSettings(deps.cfg.workerPool);
       deps.cfg.workerPool = structuredClone(normalizedWorkerPool);
       deps.cfg.auditMaxConcurrentGlobal = validatedAuditMax;
       deps.sidecarAudit?.setMaxConcurrentGlobal(validatedAuditMax);

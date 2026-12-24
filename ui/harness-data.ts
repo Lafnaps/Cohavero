@@ -11,6 +11,7 @@ import type {
   HarnessSkillFile,
   NativeDiskDiscoveryItem,
   ResolvedRuleItem,
+  SharedKbTopicInfo,
   ResolvedSkillItem,
 } from '../src/harness-v2/types';
 
@@ -40,6 +41,7 @@ export type {
 };
 
 export interface GlobalHarnessResponse {
+  availableSharedKbTopics?: SharedKbTopicInfo[];
   scope: 'global';
   storageDir: string;
   rules: HarnessRule[];
@@ -48,6 +50,7 @@ export interface GlobalHarnessResponse {
 }
 
 export interface ProjectHarnessResponse {
+  availableSharedKbTopics?: SharedKbTopicInfo[];
   scope: 'project';
   projectId: string;
   storageDir: string;

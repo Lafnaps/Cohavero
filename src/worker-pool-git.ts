@@ -326,10 +326,14 @@ export async function inspectWorktreeChanges(params: {
   worktreePath: string;
   baseSha: string;
   allowedPaths: readonly string[];
+  verifiedLinks?: readonly string[];
 }): Promise<WorktreeInspectionResult> {
   const {worktreePath, baseSha, allowedPaths} = params;
   const [statusRes, diffTreeRes, diffCachedRes, headRes] = await Promise.all([
-    runGit(worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+    // Git on Windows can descend into junctions even with a directory-only
+    // ignore rule. Limit untracked discovery, but keep every diff unrestricted.
+    runGit(worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.',
+      ...(params.verifiedLinks ?? []).map(name => `:(exclude,top,literal)${name}`)]),
     runGit(worktreePath, ['diff', '--name-only', '-z', baseSha]),
     runGit(worktreePath, ['diff', '--cached', '--name-only', '-z', baseSha]),
     runGit(worktreePath, ['rev-parse', 'HEAD']),
@@ -352,6 +356,13 @@ export async function inspectWorktreeChanges(params: {
   ).sort();
 
   const violations = new Set<string>();
+  for (const linked of params.verifiedLinks ?? []) {
+    const key = process.platform === 'win32' ? linked.toLowerCase() : linked;
+    if (allChanged.some(rel => {
+      const file = process.platform === 'win32' ? rel.toLowerCase() : rel;
+      return file === key || file.startsWith(key + '/');
+    })) violations.add(linked);
+  }
   for (const rel of allChanged) {
     if (!matchesAllowedPaths(rel, allowedPaths)) {
       violations.add(rel);

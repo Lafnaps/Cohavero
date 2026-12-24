@@ -6,12 +6,15 @@ import {buildEntityBootstrap} from '../entity-session.ts';
 import {assertNoReparseInChain, renderStorageContextBlock} from '../storage-routing.ts';
 import {taskInstructions} from '../task.ts';
 import {
+  ABSENT_HASH,
   contentHash,
   defaultPolicy,
   laneHarnessRoot,
   projectHarnessRoot,
   readPolicy,
   readScopeCollection,
+  vaultSharedKbRoot,
+  readSharedKbIndex,
   vaultHarnessRoot,
 } from './storage.ts';
 import type {
@@ -63,6 +66,52 @@ function readIndex(projectRoot: string, warnings: string[] = []): {text: string;
   }
 }
 
+export const MAX_SHARED_KNOWLEDGE_INDEX_CHARS = 3_000;
+
+function readSharedIndex(cfg: Config, policy: HarnessPolicy, warnings: string[]):
+    {text: string; meta?: HarnessPreviewResponse['sharedKnowledgeIndex']} {
+  if (!policy.sharedKbTopics?.length) return {text: ''};
+  let root: string;
+  try { root = vaultSharedKbRoot(cfg); } catch {
+    warnings.push('Shared knowledge was skipped because the KB root is unsafe or unavailable.');
+    return {text: ''};
+  }
+  const escaped = root.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const start = `<CohaveroSharedKnowledgeIndex root="${escaped}">\n`;
+  const end = '\n</CohaveroSharedKnowledgeIndex>';
+  const limit = MAX_SHARED_KNOWLEDGE_INDEX_CHARS - start.length - end.length;
+  const topics: NonNullable<HarnessPreviewResponse['sharedKnowledgeIndex']>['topics'] = [];
+  const ends = new Map<string, number>();
+  let body = '';
+  for (const topic of policy.sharedKbTopics) {
+    const file = path.join(root, topic, 'INDEX.md');
+    try {
+      const source = readSharedKbIndex(root, topic);
+      const header = `${body ? '\n\n' : ''}## ${topic} (KB/${topic}/INDEX.md)\n`;
+      body += header + source;
+      ends.set(topic, body.length);
+      topics.push({topic, path: file, chars: source.length});
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') {
+        warnings.push(`Shared KB topic "${topic}" was skipped because KB/${topic}/INDEX.md was not found.`);
+        topics.push({topic, path: file, chars: 0, missing: true});
+      } else {
+        warnings.push(`Shared KB topic "${topic}" was skipped. Check file safety, encoding and size.`);
+      }
+    }
+  }
+  const truncated = body.length > 0 && body.length > limit;
+  if (truncated) {
+    warnings.push('The shared knowledge index was truncated. Open the topic indexes for details.');
+    body = limit > '\n[truncated]'.length ? clip(body, limit) : '';
+    for (const item of topics) {
+      if ((ends.get(item.topic) ?? 0) > Math.max(0, body.length - '\n[truncated]'.length)) item.truncated = true;
+    }
+  }
+  const text = body ? start + body + end : '';
+  return {text, meta: {root, topics, totalChars: text.length, truncated}};
+}
+
 // No bootstrap, permanent lane rules, skill inventory or implicit KB index here.
 export function resolveWorkerHarness(cfg: Config, spec: EntitySpec, engine: HarnessEngine, names: readonly string[]) {
   const {projectRoot, harnessRoot} = projectHarnessRoot(cfg, spec.project);
@@ -75,7 +124,7 @@ export function resolveWorkerHarness(cfg: Config, spec: EntitySpec, engine: Harn
   const global = readScopeCollection(globalRoot, 'global', {skills: names});
   const project = readScopeCollection(harnessRoot, 'project', {skills: names});
   const policy = readPolicy(harnessRoot, 'project');
-  if (policy.warning) throw Error('Cannot resolve project policy for worker context');
+  if (policy.warning && policy.policy.hash === ABSENT_HASH) throw Error('Cannot resolve project policy for worker context');
   const neutral = defaultPolicy('lane', laneRoot);
   const active = [...global.rules, ...project.rules].filter(r => r.applyToWorkers &&
     evaluateRule(r, engine, policy.policy, neutral).status === 'active');
@@ -93,7 +142,7 @@ export function resolveWorkerHarness(cfg: Config, spec: EntitySpec, engine: Harn
       skills.push(match.skill);
     }
   }
-  return {projectRoot, rules, skills};
+  return {projectRoot, rules, skills, sharedKbTopics: policy.policy.sharedKbTopics ?? []};
 }
 
 const WARN_HARNESS_CHARS = 8_000;
@@ -543,7 +592,8 @@ export function resolveHarnessPreview(
     spec,
   );
   const index = readIndex(projectRoot, warnings);
-  const appendText = [renderHarnessAppend(activeRules, activeSkills), index.text, storageBlock].filter(Boolean).join('\n\n');
+  const shared = readSharedIndex(cfg, projectPolicyRead.policy, warnings);
+  const appendText = [renderHarnessAppend(activeRules, activeSkills), index.text, shared.text, storageBlock].filter(Boolean).join('\n\n');
   const appendHash = contentHash(appendText);
 
   const sameEngineConversation = conversation && conversation.engine === engine ? conversation : undefined;
@@ -585,6 +635,7 @@ export function resolveHarnessPreview(
     appendHash,
     appliedHash: sameEngineConversation?.harnessContext?.appendHash ?? null,
     budget,
+    sharedKnowledgeIndex: shared.meta,
     knowledgeIndex: index.meta,
     rules: resolvedRules,
     skills: resolvedSkills,
@@ -649,8 +700,9 @@ export function prepareHarnessPromptContext(
   );
   const indexWarnings: string[] = [];
   const index = readIndex(projectRoot, indexWarnings);
+  const shared = readSharedIndex(cfg, projectPolicy, indexWarnings);
   for (const warning of indexWarnings) console.warn(warning);
-  const appendText = [renderHarnessAppend(activeRules, activeSkills), index.text, storageBlock].filter(Boolean).join('\n\n');
+  const appendText = [renderHarnessAppend(activeRules, activeSkills), index.text, shared.text, storageBlock].filter(Boolean).join('\n\n');
   const appendHash = contentHash(appendText);
 
   return {

@@ -6,6 +6,34 @@ import {redactAuditSecrets} from './sidecar-audit-schema.ts';
 
 export const DEFAULT_WSL_CODEX_PATH = '/usr/local/bin/codex';
 
+function invalidLinks(message: string): never {
+  throw Object.assign(new Error(message), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+}
+
+export function validateWorktreeLinkDirName(name: unknown): string {
+  if (typeof name !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(name) || name.endsWith('.') ||
+      /^(?:\.git|\.hg|\.svn|\.env|\.ssh|\.cohavero)$/i.test(name) ||
+      /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) {
+    invalidLinks('Expected a safe, single directory name for a worktree link');
+  }
+  return name;
+}
+
+export function parseWorktreeLinkDirs(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 8) invalidLinks('Expected at most 8 worktree link directories');
+  const dirs = Array.from(raw, validateWorktreeLinkDirName);
+  if (new Set(dirs.map(d => d.toLowerCase())).size !== dirs.length) invalidLinks('Duplicate worktree link directory');
+  return dirs;
+}
+
+export function assertLinksAllowed(dirs?: string[], allowed: string[] = [], platform = process.platform) {
+  for (const dir of dirs ?? []) {
+    if (!allowed.some(a => platform === 'win32' ? a.toLowerCase() === dir.toLowerCase() : a === dir))
+      invalidLinks('Worktree link directory is not allowed by the host');
+  }
+}
+
 export function isWslDistro(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
 }
@@ -39,6 +67,7 @@ export type WorkerWakeMode = 'all' | 'each';
 export type WorkerWakeState = 'none' | 'pending' | 'delivered' | 'skipped';
 
 export interface StartWorkerItemRequest extends WorkerContextInput {
+  linkIgnoredDirs?: string[];
   wslDistro?: string;
   verifyTimeoutSeconds?: number;
   label?: string;
@@ -57,6 +86,7 @@ export interface StartWorkerItemRequest extends WorkerContextInput {
 }
 
 export interface StartWorkersBatchRequest {
+  linkIgnoredDirs?: string[];
   wslDistro?: string;
   key?: string;
   wakeOn?: WorkerWakeMode;
@@ -361,6 +391,7 @@ export function installWorkerPoolSchema(db: DatabaseSync): void {
 }
 
 export interface NormalizedWorkerItemRequest extends WorkerContextInput {
+  linkIgnoredDirs?: string[];
   wslDistro?: string;
   verifyTimeoutSeconds?: number;
   label: string;
@@ -380,6 +411,7 @@ export interface NormalizedWorkerItemRequest extends WorkerContextInput {
 }
 
 export interface NormalizedWorkersBatchRequest {
+  linkIgnoredDirs?: string[];
   wslDistro?: string;
   intentKey: string;
   requestHash: string;
@@ -447,6 +479,7 @@ export function normalizeStartWorkersRequest(
       {status: 400, code: 'WORKER_REQUEST_INVALID'},
     );
   }
+  const batchLinks = parseWorktreeLinkDirs(raw.linkIgnoredDirs);
   const batchDistro = parseDistro(raw.wslDistro);
   const wakeOn: WorkerWakeMode = raw.wakeOn === undefined ? 'all' : raw.wakeOn;
   if (wakeOn !== 'all' && wakeOn !== 'each') {
@@ -506,6 +539,9 @@ export function normalizeStartWorkersRequest(
         code: 'WORKER_REQUEST_INVALID',
       });
     }
+    const linkIgnoredDirs = item.linkIgnoredDirs === undefined ? batchLinks : parseWorktreeLinkDirs(item.linkIgnoredDirs);
+    if (linkIgnoredDirs.length && workspace !== 'worktree') invalidLinks('linkIgnoredDirs requires a worktree');
+    if (linkIgnoredDirs.length && wslDistro) invalidLinks('linkIgnoredDirs cannot be combined with wslDistro');
     const workdir = typeof item.workdir === 'string' && item.workdir.trim() ? item.workdir.trim() : batchWorkdir;
     const baseRef = item.baseRef !== undefined ? validateBaseRefFormat(item.baseRef) : batchBaseRef;
 
@@ -595,6 +631,7 @@ export function normalizeStartWorkersRequest(
       baseRef,
       allowedPaths,
       verifyCommand,
+      ...(linkIgnoredDirs.length && {linkIgnoredDirs}),
       ...(wslDistro && {wslDistro}),
       ...(verifyTimeout !== undefined && {verifyTimeoutSeconds: verifyTimeout}),
       timeoutSeconds,
@@ -630,6 +667,7 @@ export function normalizeStartWorkersRequest(
       baseRef: w.baseRef,
       allowedPaths: w.allowedPaths,
       verifyCommand: w.verifyCommand,
+      ...(w.linkIgnoredDirs?.length && {linkIgnoredDirs: w.linkIgnoredDirs}),
       wslDistro: w.wslDistro,
       verifyTimeoutSeconds: w.verifyTimeoutSeconds,
       ...normalizeWorkerContext(w),
@@ -641,6 +679,7 @@ export function normalizeStartWorkersRequest(
   return {
     intentKey,
     requestHash,
+    ...(batchLinks.length && {linkIgnoredDirs: batchLinks}),
     ...(batchDistro && {wslDistro: batchDistro}),
     wakeOn,
     workdir: batchWorkdir,
@@ -657,7 +696,7 @@ export function computeLegacyWorkerBatchHash(
   normalized: NormalizedWorkersBatchRequest,
   storedTimeouts: readonly number[],
 ): string | null {
-  if (normalized.workers.some(w => w.wslDistro || w.verifyTimeoutSeconds !== undefined)) return null;
+  if (normalized.workers.some(w => w.linkIgnoredDirs?.length || w.wslDistro || w.verifyTimeoutSeconds !== undefined)) return null;
   if (storedTimeouts.length !== normalized.workers.length) return null;
   const legacyWorkers = normalized.workers.map((w, idx) => ({
     label: w.label,

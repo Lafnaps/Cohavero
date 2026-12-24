@@ -15,6 +15,7 @@ import {
   deleteSkillCompanionFile,
   laneHarnessRoot,
   projectHarnessRoot,
+  listSharedKbTopics,
   readPolicy,
   readScopeCollection,
   readSkillCompanionFile,
@@ -174,6 +175,7 @@ export async function handleHarnessRoute(
         const col = readScopeCollection(globalRoot, 'global');
         json(res, 200, {
           scope: 'global',
+          availableSharedKbTopics: listSharedKbTopics(deps.cfg),
           storageDir: globalRoot,
           rules: col.rules,
           skills: col.skills,
@@ -204,6 +206,7 @@ export async function handleHarnessRoute(
         json(res, 200, {
           scope: 'project',
           projectId,
+          availableSharedKbTopics: listSharedKbTopics(deps.cfg),
           storageDir: projRoot,
           policy: policyRead.policy,
           rules: projectCol.rules,
