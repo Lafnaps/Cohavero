@@ -165,6 +165,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000, stepMs = 25
 }
 
 function createHarness(options: {
+  identity?: {project: string; entityId: string};
   execWorker: WorkerEngineExecutor;
   cfgOverride?: Partial<Config>;
   hasPendingRequests?: (cid: string) => boolean;
@@ -188,6 +189,7 @@ function createHarness(options: {
     project: 'DemoProject',
     entity: 'Lead',
     entityId: 'demo-project-lead-id',
+    ...options.identity,
     cwd: repo,
     engine: 'codex',
     profile: '.codex-primary',
@@ -576,7 +578,7 @@ test('WorkerPoolService runs batch in parallel worktrees, enforces allowedPaths 
         fs.writeFileSync(path.join(input.cwd, 'src', 'c.txt'), 'broken-code\n', 'utf8');
         return {rawOutput: 'Wrote src/c.txt', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
       }
-      return {rawOutput: 'Analyzed repository without writes', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
+      return {rawOutput: 'Analyzed repository without writes\n## Learned Pitfalls\n- Check the selected branch.', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
     },
   });
 
@@ -661,6 +663,9 @@ test('WorkerPoolService runs batch in parallel worktrees, enforces allowedPaths 
 
     const ro = byLabel.get('readonly-analyst')!;
     assert.equal(ro.status, 'completed');
+    assert.deepEqual(ro.learnedPitfalls, ['Check the selected branch.']);
+    assert.deepEqual(h.service.formatBatchView(batch, [ro]).workers[0].learnedPitfalls, ro.learnedPitfalls);
+    assert.doesNotMatch(ro.summary, /Learned Pitfalls/);
     assert.equal(ro.branchName, null);
 
     assert.equal(fs.readFileSync(path.join(h.repo, 'src', 'a.txt'), 'utf8').trim(), 'init-a');
@@ -669,6 +674,7 @@ test('WorkerPoolService runs batch in parallel worktrees, enforces allowedPaths 
 
     const wakeMsgs = h.store.queuedMessages(h.chat.id).filter((m) => m.selfContinue?.kind === 'worker_resume');
     assert.equal(wakeMsgs.length, 1);
+    assert.match(JSON.stringify(wakeMsgs[0]), /Check the selected branch/);
     assert.equal(wakeMsgs[0].sender, SYSTEM_SENDER_WORKERS);
     assert.equal(resolveMessageOriginCode(wakeMsgs[0], h.store.db), 'worker_continuation');
     assert.equal(isExplicitlyAdmittedManualInput(h.store, wakeMsgs[0]), true);
@@ -2301,4 +2307,68 @@ test('R2-F6 (P2): late Stop/cancel during worktree removal or pendingFinalizatio
   } finally {
     hC.cleanup();
   }
+});
+
+test('G180 context selection, request identity and safe report extraction', async () => {
+  const {normalizeWorkerContext, containsSensitiveText, checkContextPath} = await import('../src/worker-context-input.ts');
+  const {normalizeStartWorkersRequest, parseWorkerReport, installWorkerPoolSchema} = await import('../src/worker-pool-schema.ts');
+  const {validateWorkerPoolConfig} = await import('../src/config.ts');
+  assert.equal(validateWorkerPoolConfig({enabled: true}).useEphemeralScratch, true);
+  assert.throws(() => validateWorkerPoolConfig({enabled: true, useEphemeralScratch: 'false'}));
+  const hash = (extra: object) => normalizeStartWorkersRequest({key: 'wave', workers: [{goal: 'Review files', ...extra}]}).requestHash;
+  assert.equal(hash({skills: []}), hash({}));
+  assert.notEqual(hash({kbRefs: ['one.md']}), hash({}));
+  assert.notEqual(hash({skills: ['a']}), hash({skills: ['b']}));
+  for (const bad of ['../oops.md', '/a.md', 'a:note.md', 'a\\b.md', 'dir/CON.md', 'NUL.md', 'dir//b.md',
+    'dir/./b.md', 'bad.txt', 'ok.md ', 'a.md:alt', '.env.md', 'dir/COM1.md']) {
+    assert.throws(() => normalizeWorkerContext({kbRefs: [bad]}));
+  }
+  for (const bad of ['.env', '.ENv.local', 'auth.json', '.credentials.json', 'Options.xml', 'BASE.xml',
+    'CryptoKeys.xml', 'a.pem', 'b.KEY', 'id_rsa.pub', 'id_ed25519']) assert.throws(() => checkContextPath('scripts/' + bad));
+  for (const bad of ['AK' + 'IA' + 'X'.repeat(16), 'BEGIN ' + 'PRIVATE KEY', 'Signature' + '=', 'apikey' + '=',
+    'gh' + 'p_', 's' + 'k-', 'AI' + 'za', 'Bearer ' + 'value', ...['secret','token','password','api_key','private_key']
+      .map(k => k + ': ' + 'a1B2'.repeat(6))]) assert.equal(containsSensitiveText(bad), true);
+  assert.throws(() => normalizeWorkerContext({skills: Array.from({length: 9}, (_, i) => 'skill-' + i)}));
+  assert.throws(() => normalizeWorkerContext({kbRefs: Array.from({length: 6}, (_, i) => i + '.md')}));
+  assert.throws(() => normalizeWorkerContext({kbRefs: []}));
+  assert.deepEqual(parseWorkerReport('Legacy'), {summary: 'Legacy', learnedPitfalls: []});
+  const parsed = parseWorkerReport(['Summary', '## Learned Pitfalls', '- token=' + 'X'.repeat(18),
+    '- /home/example/file', '- One', '- Two', '- ' + 'x'.repeat(300), '- Four'].join('\n'));
+  assert.deepEqual(parsed, {summary: 'Summary', learnedPitfalls: ['One', 'Two', 'x'.repeat(240)]});
+  const {DatabaseSync} = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  try {
+    installWorkerPoolSchema(db);
+    db.exec('ALTER TABLE worker_runs DROP COLUMN learned_pitfalls_json');
+    installWorkerPoolSchema(db);
+    installWorkerPoolSchema(db);
+    assert.equal(db.prepare("SELECT dflt_value FROM pragma_table_info('worker_runs') WHERE name = 'learned_pitfalls_json'").get()?.dflt_value, "'[]'");
+  } finally { db.close(); }
+});
+
+test('G180 worker service delivers only explicit context and rejects selections outside the KB', async () => {
+  const {randomUUID} = await import('node:crypto');
+  const {makeChildContext} = await import('./fixtures/child-context.ts');
+  const identity = {project: randomUUID(), entityId: randomUUID()};
+  const seen: string[] = [];
+  const h = createHarness({identity, execWorker: async input => {
+    seen.push(input.prompt);
+    return {rawOutput: 'Checked', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
+  }});
+  try {
+    makeChildContext(h.cfg, h.repo, identity.project, identity.entityId, 'Lead');
+    const start = (file: string) => h.service.startBatch({
+      conversationId: h.chat.id,
+      request: {key: 'context', workers: [{goal: 'Read selected notes', engine: 'codex', workspace: 'read_only',
+        skills: ['sample'], kbRefs: [file]}]},
+    });
+    await assert.rejects(() => start('missing.md'), /context rejected/);
+    assert.equal(seen.length, 0);
+    const started = await start('selected.md');
+    await waitFor(() => h.service.getBatch(started.batch.id)?.status === 'completed');
+    assert.equal(seen.length, 1);
+    assert.match(seen[0], /VISIBLE_RULE[\s\S]*CODEX_RULE[\s\S]*KB_CONTENT[\s\S]*SKILL_CONTENT/);
+    assert.doesNotMatch(seen[0], /LOCAL_RULE|HIDDEN_SKILL|HIDDEN_INDEX|CohaveroSkills/);
+    await assert.rejects(() => start('other.md'), (e: any) => e.status === 409);
+  } finally { h.cleanup(); }
 });

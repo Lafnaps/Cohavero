@@ -911,6 +911,10 @@ export function observeToolFileWrites(
   const allowedRoots: string[] = [];
   if (conversation.cwd && path.isAbsolute(conversation.cwd)) allowedRoots.push(path.resolve(conversation.cwd));
   allowedRoots.push(path.join(storage.work, proj.projectKey));
+  if (storage.ephemeralScratch) {
+    allowedRoots.push(path.join(storage.ephemeralScratch, proj.projectKey));
+    allowedRoots.push(path.join(storage.ephemeralScratch, compactProjectCacheSegment(proj.projectKey)));
+  }
   allowedRoots.push(path.join(storage.cache, proj.projectKey));
   allowedRoots.push(path.join(storage.cache, compactProjectCacheSegment(proj.projectKey)));
   allowedRoots.push(path.join(storage.archives, proj.projectKey));

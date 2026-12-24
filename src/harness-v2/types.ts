@@ -17,6 +17,7 @@ export interface HarnessRule {
   enabled: boolean;
   engines: HarnessEngineFilter;
   locked: boolean;
+  applyToWorkers?: boolean;
   order: number;
   body: string;
   filePath: string;
@@ -30,6 +31,7 @@ export interface HarnessRuleInput {
   enabled?: boolean;
   engines?: HarnessEngineFilter;
   locked?: boolean;
+  applyToWorkers?: boolean;
   order?: number;
   body: string;
   expectedHash?: string;
@@ -85,6 +87,7 @@ export interface HarnessPolicyInput {
   inheritGlobalSkills?: boolean;
   inheritProjectSkills?: boolean;
   disabledRuleIds?: string[];
+  disabledGlobalRuleIds?: string[];
   disabledSkillNames?: string[];
   expectedHash?: string;
 }
@@ -169,6 +172,7 @@ export interface HarnessPreviewResponse {
   appendHash: string;
   appliedHash: string | null;
   budget: HarnessBudget;
+  knowledgeIndex?: {path: string; chars: number; truncated: boolean};
   rules: ResolvedRuleItem[];
   skills: ResolvedSkillItem[];
   nativeDiskFiles: NativeDiskDiscoveryItem[];

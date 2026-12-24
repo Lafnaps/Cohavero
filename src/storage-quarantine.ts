@@ -1229,6 +1229,10 @@ export async function evaluateAllocationCandidate(
   if (rec.state !== 'closed' && rec.state !== 'closed_error') {
     return {candidate: {...baseCandidate, blockedReason: `state_${rec.state}`}, inspection: null};
   }
+  // A separate volume has its own lifecycle. Never attempt cross-device quarantine.
+  if (storage.ephemeralScratch && isWithinStorageRoot(storage.ephemeralScratch, rec.path)) {
+    return {candidate: {...baseCandidate, blockedReason: 'ephemeral_scratch'}, inspection: null};
+  }
   if (!isStrictManagedCacheLeaf(storage.cache, rec.projectKey, rec.laneKey, rec.dataClass, rec.path)) {
     return {candidate: {...baseCandidate, blockedReason: 'path_outside_managed_cache'}, inspection: null};
   }

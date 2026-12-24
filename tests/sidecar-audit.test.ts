@@ -412,6 +412,8 @@ test('G152-4: SidecarAuditService full lifecycle (waiting_children admission, id
   try {
     const projId = randomUUID();
     const entId = randomUUID();
+    const {makeChildContext} = await import('./fixtures/child-context.ts');
+    makeChildContext(f.cfg, f.repoDir, projId, entId, 'AuditLane');
     f.mail.sync([
       {
         id: entId,
@@ -452,7 +454,7 @@ test('G152-4: SidecarAuditService full lifecycle (waiting_children admission, id
     const start1 = await svc.start({
       conversationId: conv.id,
       initiator: 'agent',
-      request: {key: 'round-1', model: 'GPT-6.2-Astra', goal: 'Review implementation of X', focusFiles: ['app.ts']},
+      request: {key: 'round-1', model: 'GPT-6.2-Astra', goal: 'Review implementation of X', focusFiles: ['app.ts'], skills: ['sample'], kbRefs: ['selected.md']},
     });
     assert.equal(start1.duplicate, false);
     assert.equal(start1.record.status, 'running');
@@ -466,10 +468,13 @@ test('G152-4: SidecarAuditService full lifecycle (waiting_children admission, id
     const dup1 = await svc.start({
       conversationId: conv.id,
       initiator: 'agent',
-      request: {key: 'round-1', model: 'GPT-6.2-Astra', goal: 'Review implementation of X', focusFiles: ['app.ts']},
+      request: {key: 'round-1', model: 'GPT-6.2-Astra', goal: 'Review implementation of X', focusFiles: ['app.ts'], skills: ['sample'], kbRefs: ['selected.md']},
     });
     assert.equal(dup1.duplicate, true);
     assert.equal(dup1.record.id, start1.record.id);
+    await assert.rejects(() => svc.start({conversationId: conv.id, initiator: 'agent',
+      request: {key: 'round-1', model: 'GPT-6.2-Astra', goal: 'Review implementation of X', focusFiles: ['app.ts']}}),
+      (e: any) => e.code === 'AUDIT_IDEMPOTENCY_CONFLICT');
 
     await assert.rejects(
       () =>
@@ -510,6 +515,8 @@ test('G152-4: SidecarAuditService full lifecycle (waiting_children admission, id
     assert.equal(done1.countP1, 1);
     assert.ok(done1.transcriptAttachmentId, 'Transcript attachment must be published');
     assert.ok(f.store.attachment(done1.transcriptAttachmentId!), 'Transcript attachment must exist in Store');
+    assert.match(capturedPrompt, /VISIBLE_RULE[\s\S]*CODEX_RULE[\s\S]*KB_CONTENT[\s\S]*SKILL_CONTENT/);
+    assert.doesNotMatch(capturedPrompt, /LOCAL_RULE|HIDDEN_SKILL|HIDDEN_INDEX|CohaveroSkills/);
     assert.ok(capturedPrompt.includes('Implement X, review with GPT-6.2-Astra'), 'Server must include original owner prompt independently');
 
     // AuditCard message updated cleanly with verdict + attachment

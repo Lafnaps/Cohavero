@@ -6,7 +6,7 @@ import type {Engine, Profile} from './types.ts';
 import type {WorkerWorkspaceMode} from './worker-pool-schema.ts';
 import {buildAgyReadOnlySettings} from './sidecar-audit.ts';
 import {validateGeminiPrintProfileBinding} from './sidecar-audit-context.ts';
-import {isStrictStorageConfigured, loadValidatedStoragePaths} from './storage-routing.ts';
+import {childScratchBase} from './ephemeral-scratch.ts';
 import {killWorkerProcessTree} from './worker-pool-git.ts';
 
 export interface WorkerEngineExecInput {
@@ -50,17 +50,7 @@ function appendBounded(current: string, chunk: string, limit: number): string {
  * when strict storage policy is configured and cannot be validated.
  */
 export function resolveWorkerPoolScratchBase(cfg: Config): string {
-  if (isStrictStorageConfigured(cfg)) {
-    const loaded = loadValidatedStoragePaths(cfg);
-    if (!loaded.ok) {
-      throw Object.assign(
-        new Error(`Strict storage policy check failed before worker launch: ${loaded.reason}`),
-        {status: 409, code: 'STRICT_STORAGE_POLICY_FAILED'},
-      );
-    }
-    return path.join(loaded.paths.cache || cfg.cache || cfg.runtime, 'worker-pool');
-  }
-  return path.join(cfg.cache || cfg.runtime, 'worker-pool');
+  return childScratchBase(cfg, 'worker-pool');
 }
 
 /**

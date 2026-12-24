@@ -520,6 +520,16 @@ export function WorkerPoolSettingsModal({
                   />
                 </label>
 
+                <label className="wp-settings-toggle-row">
+                  <strong>{t('workerPoolSettings.ephemeral')}</strong>
+                  <input type="checkbox" role="switch" checked={draft.useEphemeralScratch}
+                    disabled={controlsDisabled} onChange={(e) => {
+                      const useEphemeralScratch = e.target.checked;
+                      setFeedback(null);
+                      setDraft(prev => prev ? {...prev, useEphemeralScratch} : prev);
+                    }} />
+                </label>
+
                 <div className="wp-settings-grid">
                   <label className="wp-settings-field">
                     <span>{t('workerPoolSettings.maxConcurrentGlobal')}</span>

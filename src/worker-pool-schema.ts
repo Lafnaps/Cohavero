@@ -1,3 +1,4 @@
+import {containsSensitiveText, normalizeWorkerContext, type WorkerContextInput} from './worker-context-input.ts';
 import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import type {Engine} from './types.ts';
@@ -26,7 +27,7 @@ export type WorkerWorkspaceMode = 'worktree' | 'read_only';
 export type WorkerWakeMode = 'all' | 'each';
 export type WorkerWakeState = 'none' | 'pending' | 'delivered' | 'skipped';
 
-export interface StartWorkerItemRequest {
+export interface StartWorkerItemRequest extends WorkerContextInput {
   label?: string;
   goal: string;
   prompt?: string;
@@ -86,6 +87,7 @@ export interface WorkerRunRecord {
   verifyCommand: string | null;
   verifyResult: WorkerVerifyResult | null;
   summary: string;
+  learnedPitfalls?: string[];
   errorMessage: string | null;
   transcriptAttachmentId: string | null;
   request: StartWorkerItemRequest;
@@ -193,6 +195,23 @@ export function redactWorkerSecrets(text: string): string {
   return redactAuditSecrets(text);
 }
 
+export function parseWorkerReport(raw: string) {
+  const match = /^##[ \t]+Learned Pitfalls[ \t]*\r?$/im.exec(raw);
+  const summary = match ? raw.slice(0, match.index) : raw;
+  const learnedPitfalls: string[] = [];
+  if (match) {
+    for (const line of raw.slice(match.index + match[0].length).split(/\r?\n/)) {
+      if (/^#/.test(line)) break;
+      const bullet = /^\s*[-*+]\s+(.+)$/.exec(line)?.[1]?.trim();
+      if (!bullet || containsSensitiveText(bullet) || /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root)\/|%USERPROFILE%)/i.test(bullet)) continue;
+      const clean = redactWorkerSecrets(bullet).slice(0, 240).replace(/[\uD800-\uDBFF]$/, '').trim();
+      if (clean) learnedPitfalls.push(clean);
+      if (learnedPitfalls.length === 3) break;
+    }
+  }
+  return {summary: redactWorkerSecrets(summary.trim()).slice(0, MAX_WORKER_SUMMARY_CHARS), learnedPitfalls};
+}
+
 export function installWorkerPoolSchema(db: DatabaseSync): void {
   const hasBatches = !!db
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_batches'")
@@ -268,9 +287,12 @@ export function installWorkerPoolSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_worker_runs_conv
       ON worker_runs(conversation_id, created_at DESC);
   `);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name = 'learned_pitfalls_json'").get()) {
+    db.exec("ALTER TABLE worker_runs ADD COLUMN learned_pitfalls_json TEXT NOT NULL DEFAULT '[]'");
+  }
 }
 
-export interface NormalizedWorkerItemRequest {
+export interface NormalizedWorkerItemRequest extends WorkerContextInput {
   label: string;
   goal: string;
   prompt: string;
@@ -477,6 +499,7 @@ export function normalizeStartWorkersRequest(
     }
 
     return {
+      ...normalizeWorkerContext(item),
       label: sanitizeLabel(item.label, idx),
       goal,
       prompt,
@@ -522,6 +545,7 @@ export function normalizeStartWorkersRequest(
       baseRef: w.baseRef,
       allowedPaths: w.allowedPaths,
       verifyCommand: w.verifyCommand,
+      ...normalizeWorkerContext(w),
       timeoutSeconds: w.timeoutSecondsExplicit ? w.timeoutSeconds : null,
     })),
   };
@@ -559,6 +583,7 @@ export function computeLegacyWorkerBatchHash(
     baseRef: w.baseRef,
     allowedPaths: w.allowedPaths,
     verifyCommand: w.verifyCommand,
+    ...normalizeWorkerContext(w),
     timeoutSeconds: w.timeoutSecondsExplicit ? w.timeoutSeconds : storedTimeouts[idx],
   }));
   const legacyPayload = {

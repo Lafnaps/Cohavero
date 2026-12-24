@@ -9,6 +9,7 @@ import {
   loadValidatedStoragePaths,
   resolveLaneStorageProfile,
   validateDurableStorageIndex,
+  resolveEffectiveEphemeralRoot,
   type DurableStorageIndex,
   type StorageAllocationRecord,
   type StoragePathsLoadResult,
@@ -82,6 +83,7 @@ export interface HygieneDriftReport {
   truncated: boolean;
   visitedObjects: number;
   storage: StoragePathsLoadResult;
+  ephemeralScratch?: ReturnType<typeof resolveEffectiveEphemeralRoot>;
   zones: {
     userTemp: ZoneMetadataSummary;
     cTemp: ZoneMetadataSummary;
@@ -839,6 +841,7 @@ export async function collectHygieneDriftReportAsync(
       truncated: budget.truncated,
       visitedObjects: budget.visited,
       storage,
+      ephemeralScratch: storage.ok ? resolveEffectiveEphemeralRoot(storage.paths, {ensureDir: false}) : undefined,
       zones: {
         userTemp,
         cTemp,

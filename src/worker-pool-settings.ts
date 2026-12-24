@@ -44,6 +44,7 @@ export interface DiscoveredWorkerProfile {
 
 export interface NormalizedWorkerPoolSettings {
   enabled: boolean;
+  useEphemeralScratch: boolean;
   maxConcurrentGlobal: number;
   defaultTimeoutSeconds: number;
   spawnJitterMinMs: number;
@@ -154,6 +155,7 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
 
   return {
     enabled: Boolean(raw?.enabled),
+    useEphemeralScratch: raw?.useEphemeralScratch ?? true,
     maxConcurrentGlobal: raw?.maxConcurrentGlobal ?? DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL,
     defaultTimeoutSeconds: raw?.defaultTimeoutSeconds ?? DEFAULT_WORKER_TIMEOUT_SECONDS,
     spawnJitterMinMs: raw?.spawnJitterMinMs ?? DEFAULT_SPAWN_JITTER_MIN_MS,

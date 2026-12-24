@@ -283,6 +283,7 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
     assert.equal(startedLabels.length, 1);
 
     const snapBefore = readWorkerPoolSettingsSnapshot(deps);
+    assert.equal(snapBefore.workerPool.useEphemeralScratch, true);
     assert.equal(snapBefore.writable, true);
     assert.equal(snapBefore.persistedToFile, true);
     assert.equal(snapBefore.runtime.activeGlobalCount, 1);
@@ -369,10 +370,13 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
       auditMaxConcurrentGlobal: 4,
       workerPool: {
         ...snapMid.workerPool,
+        useEphemeralScratch: false,
         enabled: false,
       },
     });
     assert.equal(disabledRes.settings.workerPool.enabled, false);
+    assert.equal(disabledRes.settings.workerPool.useEphemeralScratch, false);
+    assert.equal(loadConfigFromPath(configPath).workerPool?.useEphemeralScratch, false);
     assert.equal(sidecarAudit.getMaxConcurrentGlobal(), 4);
     assert.equal(loadConfigFromPath(configPath).workerPool?.enabled, false);
 

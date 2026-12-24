@@ -34,6 +34,7 @@ export interface ApprovedHostStorageSpec {
   root: string;
   work: string;
   cache: string;
+  ephemeralScratch?: string;
   runtime: string;
   archives: string;
   helper: string;
@@ -84,6 +85,7 @@ export interface ValidatedStoragePaths {
   root: string;
   work: string;
   cache: string;
+  ephemeralScratch?: string;
   runtime: string;
   archives: string;
   knowledge: string;
@@ -123,6 +125,7 @@ export interface LaneRunTempAllocation {
   conversationId: string;
   runTempDir: string;
   runScratchDir: string;
+  fallbackReason?: string;
   metaPath: string;
   scratchMetaPath: string;
   createdAtUtc: string;
@@ -200,6 +203,9 @@ export interface StorageAllocationRecord {
   quarantineId?: string | null;
   quarantinedAtUtc?: string | null;
   purgedAtUtc?: string | null;
+  childScratch?: 'worker-pool' | 'sidecar-audit';
+  scratchOwnerPid?: number;
+  purgeReason?: 'ephemeral_volume_reset' | 'ephemeral_expired';
 }
 
 export interface DurableStorageIndex {
@@ -518,6 +524,38 @@ function verifyDirectoryWritable(dirPath: string): void {
   fs.unlinkSync(probe);
 }
 
+export function resolveEffectiveEphemeralRoot(
+  storage: Pick<ValidatedStoragePaths, 'cache' | 'ephemeralScratch'>,
+  options: {minFreeBytes?: number; ensureDir?: boolean} = {},
+): {root: string; fallbackReason?: string} {
+  const root = storage.ephemeralScratch;
+  if (!root) return {root: storage.cache};
+  let reason = 'volume_unavailable';
+  try {
+    if (!fs.statSync(path.parse(root).root).isDirectory()) throw Error();
+    reason = 'unsafe_path';
+    assertNoReparseInChain(root);
+    reason = 'directory_unavailable';
+    if (options.ensureDir !== false) fs.mkdirSync(root, {recursive: true});
+    assertNoReparseInChain(root);
+    if (!fs.lstatSync(root).isDirectory()) throw Error();
+    reason = 'insufficient_space';
+    const stats = fs.statfsSync(root);
+    if (stats.bavail * stats.bsize < (options.minFreeBytes ?? 20 * 1024 ** 3)) throw Error();
+    reason = 'not_writable';
+    if (options.ensureDir !== false) verifyDirectoryWritable(root);
+    else fs.accessSync(root, fs.constants.W_OK);
+    return {root};
+  } catch {
+    if (options.ensureDir !== false) console.warn(`Ephemeral scratch unavailable (${reason}). Using Cache.`);
+    return {root: storage.cache, fallbackReason: reason};
+  }
+}
+
+function withinScratch(storage: Pick<ValidatedStoragePaths, 'cache' | 'ephemeralScratch'>, file: string) {
+  return isWithinRoot(storage.cache, file) || !!(storage.ephemeralScratch && isWithinRoot(storage.ephemeralScratch, file));
+}
+
 function discoverStorageTrustFile(cfg: Config, explicitTrustFile?: string): string | null {
   if (typeof explicitTrustFile === 'string' && explicitTrustFile.trim()) {
     return path.resolve(explicitTrustFile.trim());
@@ -634,6 +672,7 @@ export function loadStoragePolicyDocument(
       !s ||
       typeof s !== 'object' ||
       Array.isArray(s) ||
+      (s.ephemeralScratch !== undefined && (typeof s.ephemeralScratch !== 'string' || !path.isAbsolute(s.ephemeralScratch.trim()))) ||
       !['root', 'work', 'cache', 'runtime', 'archives', 'helper'].every(
         (k) => typeof s[k] === 'string' && s[k].trim().length > 0 && path.isAbsolute(s[k].trim()),
       )
@@ -644,6 +683,7 @@ export function loadStoragePolicyDocument(
       root: path.resolve(s.root.trim()),
       work: path.resolve(s.work.trim()),
       cache: path.resolve(s.cache.trim()),
+      ...(s.ephemeralScratch ? {ephemeralScratch: path.resolve(s.ephemeralScratch.trim())} : {}),
       runtime: path.resolve(s.runtime.trim()),
       archives: path.resolve(s.archives.trim()),
       helper: path.resolve(s.helper.trim()),
@@ -1094,7 +1134,7 @@ export function loadValidatedStoragePaths(
   }
 
   const requiredFields = ['Root', 'Work', 'Cache', 'Runtime', 'Archives', 'Knowledge', 'Helper'] as const;
-  for (const field of requiredFields) {
+  for (const field of [...requiredFields, ...(raw.EphemeralScratch === undefined ? [] : ['EphemeralScratch'])]) {
     if (typeof raw[field] !== 'string' || !raw[field].trim() || !path.isAbsolute(raw[field].trim())) {
       return {
         ok: false,
@@ -1118,6 +1158,7 @@ export function loadValidatedStoragePaths(
     root: path.resolve(raw.Root.trim()),
     work: path.resolve(raw.Work.trim()),
     cache: path.resolve(raw.Cache.trim()),
+    ...(raw.EphemeralScratch ? {ephemeralScratch: path.resolve(raw.EphemeralScratch.trim())} : {}),
     runtime: path.resolve(raw.Runtime.trim()),
     archives: path.resolve(raw.Archives.trim()),
     knowledge: path.resolve(raw.Knowledge.trim()),
@@ -1126,6 +1167,19 @@ export function loadValidatedStoragePaths(
     policy: loadedPolicy,
   };
 
+  // The host approves a separate directory. Availability is checked only when using it.
+  const optionalRoot = resolved.ephemeralScratch;
+  const approvedHost = loadedPolicy?.hosts[declaredHost];
+  if (approvedHost && (optionalRoot && normPath(optionalRoot)) !== (approvedHost.ephemeralScratch && normPath(approvedHost.ephemeralScratch))) {
+    return {ok: false, mode: 'strict', strictFailed: true, reason: 'ephemeral_policy_mismatch',
+      warning: 'EphemeralScratch differs from the approved host policy', configPath};
+  }
+  if (optionalRoot && (path.parse(optionalRoot).root === optionalRoot ||
+      [resolved.root, resolved.work, resolved.cache, resolved.runtime, resolved.archives, resolved.knowledge,
+        resolved.helper, approvedHost?.backups].some(p => p && pathsOverlap(p, optionalRoot)))) {
+    return {ok: false, mode: 'strict', strictFailed: true, reason: 'ephemeral_role_overlap',
+      warning: 'EphemeralScratch must be outside all permanent roles', configPath};
+  }
   if (!allowCustomRoots && loadedPolicy) {
     const approved = loadedPolicy.hosts[declaredHost];
     if (!approved) {
@@ -1878,7 +1932,7 @@ function compactRunParent(
  */
 export function findActiveTaskScratchAllocation(
   cfg: Pick<Config, 'runtime'>,
-  storage: Pick<ValidatedStoragePaths, 'hostName' | 'cache'>,
+  storage: Pick<ValidatedStoragePaths, 'hostName' | 'cache' | 'ephemeralScratch'>,
   projectId: string,
   entityId: string,
   taskKey: string | null | undefined,
@@ -1903,7 +1957,7 @@ export function findActiveTaskScratchAllocation(
         r.entityId.toLowerCase() === eidLow &&
         r.taskKey === taskKey &&
         (!runId || r.runId === runId) &&
-        isWithinRoot(storage.cache, r.path) &&
+        withinScratch(storage, r.path) &&
         fs.existsSync(r.path),
     )
     .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc));
@@ -1942,10 +1996,11 @@ export function allocateTaskScratchDir(
   conversationId: string,
   taskKey: string | null,
   runId: string,
+  scratchRoot = resolveEffectiveEphemeralRoot(storage).root,
 ): {scratchDir: string; allocationId: string; metaPath: string} {
-  const scratchParent = compactRunParent(storage.cache, '_scratch', proj.projectKey, laneKey, 20);
+  const scratchParent = compactRunParent(scratchRoot, '_scratch', proj.projectKey, laneKey, 20);
   const taskTag = taskKey ? `${shortHash(taskKey, 6)}-${runId}` : runId;
-  const {dirPath: scratchDir} = createExclusiveDirectory(storage.cache, scratchParent, taskTag);
+  const {dirPath: scratchDir} = createExclusiveDirectory(scratchRoot, scratchParent, taskTag);
   const createdAtUtc = new Date().toISOString();
   const allocationId = `alloc-${randomBytes(6).toString('hex')}`;
   const metaPath = path.join(scratchDir, 'workspace-meta.json');
@@ -2020,6 +2075,7 @@ export function allocateLaneRunTemp(
     allowCustomRoots?: boolean;
     minFreeBytes?: number;
     runIdOverride?: string;
+    cacheRetry?: boolean;
   } = {},
 ): {ok: true; allocation: LaneRunTempAllocation} | {ok: false; strictFailed?: boolean; reason: string; warning: string | null} {
   const loaded = loadValidatedStoragePaths(cfg, options);
@@ -2048,18 +2104,26 @@ export function allocateLaneRunTemp(
   const allocationId = `alloc-${randomBytes(6).toString('hex')}`;
   const projectWorkRoot = path.join(storage.work, proj.projectKey);
   const projectCacheRoot = path.join(storage.cache, proj.projectKey);
+  const effective = options.cacheRetry
+    ? {root: storage.cache, fallbackReason: 'allocation_failed'}
+    : resolveEffectiveEphemeralRoot(storage, options);
+  const retryCache = () => {
+    console.warn('Ephemeral scratch allocation failed. Retrying in Cache.');
+    return allocateLaneRunTemp(cfg, conversation, spec, {...options, cacheRetry: true});
+  };
   const projectArchivesRoot = path.join(storage.archives, proj.projectKey);
 
   // G164-16: Exclusive non-recursive leaf allocation with EEXIST retry (handles forced runId collisions!)
   let runTempDir: string;
   let runId: string;
   try {
-    const tempParent = compactRunParent(storage.cache, '_runs', proj.projectKey, laneKey, 16);
-    const created = createExclusiveDirectory(storage.cache, tempParent, initialRunId);
+    const tempParent = compactRunParent(effective.root, '_runs', proj.projectKey, laneKey, 16);
+    const created = createExclusiveDirectory(effective.root, tempParent, initialRunId);
     runTempDir = created.dirPath;
     runId = created.leaf;
     verifyDirectoryWritable(runTempDir);
   } catch (err: any) {
+    if (effective.root !== storage.cache) return retryCache();
     return {
       ok: false,
       strictFailed: storage.mode === 'strict',
@@ -2071,11 +2135,12 @@ export function allocateLaneRunTemp(
   // G164-12: Also verify, create, and write-probe runScratchDir BEFORE exposing AI_LANE_SCRATCH!
   let scratch: {scratchDir: string; allocationId: string; metaPath: string};
   try {
-    scratch = allocateTaskScratchDir(cfg, storage, proj, entityId, entityName, laneKey, conversation.id, null, runId);
+    scratch = allocateTaskScratchDir(cfg, storage, proj, entityId, entityName, laneKey, conversation.id, null, runId, effective.root);
   } catch (err: any) {
     try {
       fs.rmdirSync(runTempDir);
     } catch {}
+    if (effective.root !== storage.cache) return retryCache();
     return {
       ok: false,
       strictFailed: storage.mode === 'strict',
@@ -2158,6 +2223,7 @@ export function allocateLaneRunTemp(
     try {
       fs.rmdirSync(scratch.scratchDir);
     } catch {}
+    if (effective.root !== storage.cache) return retryCache();
     return {
       ok: false,
       strictFailed: storage.mode === 'strict',
@@ -2180,6 +2246,7 @@ export function allocateLaneRunTemp(
     AI_LANE_RUN_ID: runId,
     AI_LANE_RUN_TEMP: runTempDir,
     AI_LANE_SCRATCH: scratch.scratchDir,
+    AI_EPHEMERAL_SCRATCH: effective.root,
     AI_PROJECT_WORK: projectWorkRoot,
     AI_PROJECT_CACHE: projectCacheRoot,
     AI_PROJECT_ARCHIVES: projectArchivesRoot,
@@ -2200,6 +2267,7 @@ export function allocateLaneRunTemp(
       conversationId: conversation.id,
       runTempDir,
       runScratchDir: scratch.scratchDir,
+      fallbackReason: effective.fallbackReason,
       metaPath,
       scratchMetaPath: scratch.metaPath,
       createdAtUtc,
@@ -2317,7 +2385,7 @@ export function closeLaneRunTemp(
           rec.runId === allocation.runId &&
           rec.conversationId === allocation.conversationId &&
           (rec.state === 'active' || rec.state === 'uncertain_reconcile') &&
-          isWithinRoot(allocation.storage.cache, rec.path)
+          withinScratch(allocation.storage, rec.path)
         ) {
           const mp = path.join(rec.path, 'workspace-meta.json');
           try {
@@ -2779,7 +2847,7 @@ export function finalizeTaskWorkDir(
         rec.host === loaded.paths.hostName &&
         rec.projectId.toLowerCase() === pidLow &&
         rec.taskKey === taskKey &&
-        isWithinRoot(loaded.paths.cache, rec.path)
+        withinScratch(loaded.paths, rec.path)
       ) {
         const mp = path.join(rec.path, 'workspace-meta.json');
         try {
@@ -2890,7 +2958,7 @@ export function renderStorageContextBlock(
     policy: storage.policy,
   });
   const workRoot = path.join(storage.work, proj.projectKey);
-  const scratchRoot = path.join(storage.cache, proj.projectKey, '_scratch', laneKey);
+  const scratchRoot = path.join(resolveEffectiveEphemeralRoot(storage, {...options, ensureDir: false}).root, proj.projectKey, '_scratch', laneKey);
   const archivesRoot = path.join(storage.archives, proj.projectKey);
   const codeDir = spec?.cwd || conversation.cwd || '';
 
@@ -2975,7 +3043,12 @@ export function renderDynamicTurnStorageNote(
   const tempLine = params.activeRun
     ? `TEMP/TMP=${params.activeRun.runTempDir} (isolated, runId=${params.activeRun.runId}); AI_LANE_SCRATCH=${effectiveScratchDir}`
     : `TEMP/TMP=fallback shared Cache (${params.routingFallbackReason || 'not isolated'})${effectiveScratchDir ? `; AI_LANE_SCRATCH=${effectiveScratchDir}` : ''}`;
-  return `<CohaveroTurnStorage host="${loaded.paths.hostName}">${workLine}; ${tempLine}</CohaveroTurnStorage>`;
+  const active = params.activeRun;
+  const ephemeral = active?.env?.AI_EPHEMERAL_SCRATCH
+    ? {root: active.env.AI_EPHEMERAL_SCRATCH, fallbackReason: active.fallbackReason}
+    : resolveEffectiveEphemeralRoot(loaded.paths, {...options, ensureDir: false});
+  const detail = `AI_EPHEMERAL_SCRATCH=${ephemeral.root}${ephemeral.fallbackReason ? ` (fallbackReason=${ephemeral.fallbackReason})` : ''}`;
+  return `<CohaveroTurnStorage host="${loaded.paths.hostName}">${workLine}; ${tempLine}; ${detail}</CohaveroTurnStorage>`;
 }
 
 /**

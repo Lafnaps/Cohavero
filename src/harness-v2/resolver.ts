@@ -3,10 +3,11 @@ import path from 'node:path';
 import type {Config} from '../config.ts';
 import type {Conversation, EntitySpec} from '../types.ts';
 import {buildEntityBootstrap} from '../entity-session.ts';
-import {renderStorageContextBlock} from '../storage-routing.ts';
+import {assertNoReparseInChain, renderStorageContextBlock} from '../storage-routing.ts';
 import {taskInstructions} from '../task.ts';
 import {
   contentHash,
+  defaultPolicy,
   laneHarnessRoot,
   projectHarnessRoot,
   readPolicy,
@@ -27,6 +28,73 @@ import type {
   ResolvedRuleItem,
   ResolvedSkillItem,
 } from './types.ts';
+
+export const MAX_KNOWLEDGE_INDEX_CHARS = 2_000;
+export const MAX_WORKER_RULES_CHARS = 4_000;
+
+function clip(text: string, limit: number) {
+  const marker = '\n[truncated]';
+  return text.length <= limit ? text : text.slice(0, limit - marker.length).replace(/[\uD800-\uDBFF]$/, '') + marker;
+}
+
+function readIndex(projectRoot: string, warnings: string[] = []): {text: string; meta?: HarnessPreviewResponse['knowledgeIndex']} {
+  const file = path.join(projectRoot, 'KB', 'INDEX.md');
+  const start = '<CohaveroKnowledgeIndex path="KB/INDEX.md">\n';
+  const end = '\n</CohaveroKnowledgeIndex>';
+  const max = MAX_KNOWLEDGE_INDEX_CHARS - start.length - end.length;
+  try {
+    assertNoReparseInChain(file);
+    const stat = fs.lstatSync(file, {throwIfNoEntry: false});
+    if (!stat) return {text: ''};
+    if (!stat.isFile() || stat.nlink !== 1) throw Error();
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(max * 4 + 4);
+    let source: string;
+    try {
+      source = buf.subarray(0, fs.readSync(fd, buf)).toString('utf8');
+    } finally { fs.closeSync(fd); }
+    const truncated = source.length > max;
+    if (truncated) warnings.push('KB/INDEX.md was truncated. Open the file to read the full index.');
+    const text = start + clip(source, max) + end;
+    return {text, meta: {path: file, chars: text.length, truncated}};
+  } catch {
+    warnings.push('KB/INDEX.md was skipped. Expected a readable regular file without links or reparse points.');
+    return {text: ''};
+  }
+}
+
+// No bootstrap, permanent lane rules, skill inventory or implicit KB index here.
+export function resolveWorkerHarness(cfg: Config, spec: EntitySpec, engine: HarnessEngine, names: readonly string[]) {
+  const {projectRoot, harnessRoot} = projectHarnessRoot(cfg, spec.project);
+  const globalRoot = vaultHarnessRoot(cfg);
+  const laneRoot = laneHarnessRoot(cfg, spec);
+  for (const root of [globalRoot, harnessRoot, laneRoot]) {
+    assertNoReparseInChain(root);
+    for (const name of names) assertNoReparseInChain(path.join(root, 'skills', name, 'SKILL.md'));
+  }
+  const global = readScopeCollection(globalRoot, 'global', {skills: names});
+  const project = readScopeCollection(harnessRoot, 'project', {skills: names});
+  const policy = readPolicy(harnessRoot, 'project');
+  if (policy.warning) throw Error('Cannot resolve project policy for worker context');
+  const neutral = defaultPolicy('lane', laneRoot);
+  const active = [...global.rules, ...project.rules].filter(r => r.applyToWorkers &&
+    evaluateRule(r, engine, policy.policy, neutral).status === 'active');
+  const rules = clip(active.map(r => `## ${r.title}\n${r.body}`).join('\n\n'), MAX_WORKER_RULES_CHARS);
+  const skills: HarnessSkill[] = [];
+  if (names.length) {
+    const lane = readScopeCollection(laneRoot, 'lane', {skills: names, skipRules: true});
+    const local = readPolicy(laneRoot, 'lane');
+    if (local.warning) throw Error('Cannot resolve lane skill policy');
+    const resolved = resolveSkillCollisions([...global.skills, ...project.skills, ...lane.skills]
+      .map(s => evaluateSkillBase(s, engine, policy.policy, local.policy)), []);
+    for (const name of names) {
+      const match = resolved.find(s => s.status === 'active' && s.skill.name === name);
+      if (!match) throw Error('A requested skill is unavailable for this engine or policy');
+      skills.push(match.skill);
+    }
+  }
+  return {projectRoot, rules, skills};
+}
 
 const WARN_HARNESS_CHARS = 8_000;
 const HIGH_HARNESS_CHARS = 16_000;
@@ -437,7 +505,7 @@ export function resolveHarnessPreview(
 ): HarnessPreviewResponse {
   const warnings: string[] = [];
   const globalRoot = vaultHarnessRoot(cfg);
-  const {harnessRoot: projRoot} = projectHarnessRoot(cfg, spec.project);
+  const {projectRoot, harnessRoot: projRoot} = projectHarnessRoot(cfg, spec.project);
   const laneRoot = laneHarnessRoot(cfg, spec);
 
   const globalCol = readScopeCollection(globalRoot, 'global');
@@ -474,7 +542,8 @@ export function resolveHarnessPreview(
     },
     spec,
   );
-  const appendText = [renderHarnessAppend(activeRules, activeSkills), storageBlock].filter(Boolean).join('\n\n');
+  const index = readIndex(projectRoot, warnings);
+  const appendText = [renderHarnessAppend(activeRules, activeSkills), index.text, storageBlock].filter(Boolean).join('\n\n');
   const appendHash = contentHash(appendText);
 
   const sameEngineConversation = conversation && conversation.engine === engine ? conversation : undefined;
@@ -516,6 +585,7 @@ export function resolveHarnessPreview(
     appendHash,
     appliedHash: sameEngineConversation?.harnessContext?.appendHash ?? null,
     budget,
+    knowledgeIndex: index.meta,
     rules: resolvedRules,
     skills: resolvedSkills,
     nativeDiskFiles,
@@ -532,10 +602,11 @@ export function prepareHarnessPromptContext(
   if (engine !== 'codex' && engine !== 'claude' && engine !== 'gemini') return null;
 
   const globalRoot = vaultHarnessRoot(cfg);
+  let projectRoot: string;
   let projRoot: string;
   let laneRoot: string;
   try {
-    projRoot = projectHarnessRoot(cfg, spec.project).harnessRoot;
+    ({projectRoot, harnessRoot: projRoot} = projectHarnessRoot(cfg, spec.project));
     laneRoot = laneHarnessRoot(cfg, spec);
   } catch {
     return null;
@@ -576,7 +647,10 @@ export function prepareHarnessPromptContext(
     },
     spec,
   );
-  const appendText = [renderHarnessAppend(activeRules, activeSkills), storageBlock].filter(Boolean).join('\n\n');
+  const indexWarnings: string[] = [];
+  const index = readIndex(projectRoot, indexWarnings);
+  for (const warning of indexWarnings) console.warn(warning);
+  const appendText = [renderHarnessAppend(activeRules, activeSkills), index.text, storageBlock].filter(Boolean).join('\n\n');
   const appendHash = contentHash(appendText);
 
   return {

@@ -64,6 +64,7 @@ import { handleManagerWorkspaceRoute } from "./manager-workspace-routes.ts";
 import { handleManagerChatRoute } from "./manager-chat-routes.ts";
 import { SidecarAuditService } from "./sidecar-audit.ts";
 import { WorkerPoolService } from "./worker-pool.ts";
+import { maintainEphemeralScratch } from "./ephemeral-scratch.ts";
 import { startHygieneDriftObserver } from "./hygiene-audit.ts";
 import { recordNativeWriterHold, type RunConflictErrorInput } from "./progress-events.ts";
 
@@ -674,6 +675,8 @@ ctx.reconciler = createReconciler(ctx);
 ctx.reconciler.reconcileOnStartup();
 sidecarAudit.reconcileStaleOnStartup();
 workerPool.reconcileStaleOnStartup();
+maintainEphemeralScratch(cfg);
+setInterval(() => { if (!state.shuttingDown) maintainEphemeralScratch(cfg); }, 6 * 3600_000).unref();
 const engineAutomation = attachManagerEngineAutomation(ctx);
 
 const harnessDeps = {

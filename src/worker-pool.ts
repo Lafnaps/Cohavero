@@ -1,3 +1,5 @@
+import {workerScratchBases, trackChildScratch} from './ephemeral-scratch.ts';
+import {collectWorkerContext} from './worker-context-delivery.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {Readable} from 'node:stream';
@@ -30,11 +32,11 @@ import {
   deriveBatchStatus,
   installWorkerPoolSchema,
   isTerminalWorkerStatus,
-  MAX_WORKER_SUMMARY_CHARS,
   computeLegacyWorkerBatchHash,
   MAX_WORKER_TRANSCRIPT_BYTES,
   normalizeStartWorkersRequest,
   redactWorkerSecrets,
+  parseWorkerReport,
   type ActiveWorkerPoolSummary,
   type NormalizedWorkerItemRequest,
   type NormalizedWorkersBatchRequest,
@@ -158,6 +160,7 @@ interface PendingWorkerFinalization {
   diffStat: string;
   verifyResult: WorkerVerifyResult | null;
   summary: string;
+  learnedPitfalls: string[];
   errorMessage: string | null;
   transcriptAttachmentId: string | null;
   finishedAt: string;
@@ -247,6 +250,7 @@ function rowToWorker(row: any): WorkerRunRecord {
     verifyCommand: row.verify_command ?? null,
     verifyResult,
     summary: String(row.summary || ''),
+    learnedPitfalls: JSON.parse(String(row.learned_pitfalls_json || '[]')),
     errorMessage: row.error_message ?? null,
     transcriptAttachmentId: row.transcript_attachment_id ?? null,
     request,
@@ -292,6 +296,8 @@ function buildWorkerPrompt(item: NormalizedWorkerItemRequest, workspaceMode: Wor
     '- Work strictly inside your current working directory. Do not leave unrelated temp files in the repository.',
     '- Do not push to git remotes, do not run long background daemons, and do not modify files outside your assigned scope.',
     '- End with a concise plain-text summary of what you changed and checked.',
+    '- Optionally append ## Learned Pitfalls with up to 3 short bullets.',
+    '- Never include credentials, tokens or personal paths. Do not write to the Vault.',
   );
   return lines.join('\n');
 }
@@ -326,6 +332,7 @@ function serializePublicWorker(w: WorkerRunRecord) {
         }
       : null,
     summary: w.summary,
+    ...(w.learnedPitfalls?.length ? {learnedPitfalls: w.learnedPitfalls} : {}),
     errorMessage: w.errorMessage,
     transcriptAttachmentId: w.transcriptAttachmentId,
     createdAt: w.createdAt,
@@ -355,6 +362,7 @@ function buildWakeText(batch: WorkerBatchRecord, workers: readonly WorkerRunReco
           ]
         : []),
       ...(w.diffStat ? [`  diffStat: ${w.diffStat.replace(/\s+/g, ' ').slice(0, 400)}`] : []),
+      ...(w.learnedPitfalls ?? []).slice(0, 3).map(p => '  pitfall: ' + redactWorkerSecrets(p).slice(0, 180)),
       ...(w.summary ? [`  summary: ${w.summary.slice(0, 600)}`] : []),
       ...(w.errorMessage ? [`  error: ${w.errorMessage}`] : []),
       ...(w.transcriptAttachmentId ? [`  transcriptAttachmentId: ${w.transcriptAttachmentId}`] : []),
@@ -831,6 +839,10 @@ export class WorkerPoolService {
         throw Object.assign(new Error(elig.reason), {status: elig.status, code: elig.code});
       }
 
+      if (item.kbRefs || (item.skills && item.engine !== 'auto')) {
+        collectWorkerContext(this.deps.cfg, chat, item.engine === 'auto' ? chat.engine : item.engine,
+          item.engine === 'auto' ? {kbRefs: item.kbRefs} : item);
+      }
       const effectiveWorkdir = resolveAuditWorkdir({
         requestedWorkdir: item.workdir || undefined,
         parentCwd: chat.cwd,
@@ -1357,6 +1369,8 @@ export class WorkerPoolService {
 
     let finalStatus: WorkerRunStatus = 'failed';
     let summary = '';
+    let learnedPitfalls: string[] = [];
+    let closeScratch: (() => void) | undefined;
     let errorMessage: string | null = null;
     let changedFiles: string[] = [];
     let scopeViolations: string[] = [];
@@ -1398,15 +1412,19 @@ export class WorkerPoolService {
         return;
       }
 
+      assertNoReparseInChain(runtime.scratchRoot);
       fs.mkdirSync(runtime.scratchRoot, {recursive: true});
+      assertNoReparseInChain(runtime.scratchRoot);
 
+      closeScratch = trackChildScratch(this.deps.cfg, this.deps.store.get(item.conversationId),
+        runtime.scratchRoot, runtime.workerId, 'worker-pool');
       // Prepare git worktree BEFORE spawn jitter so jitter regulates actual provider CLI launches (P2-01).
       let execCwd = item.baseWorkdir || item.normalized.workdir || '';
       if (item.normalized.workspace === 'worktree') {
         if (!runtime.repoRoot || !runtime.baseSha || !runtime.branchName) {
           throw new Error('Missing Git repository context for worktree worker.');
         }
-        const scratchBase = resolveWorkerPoolScratchBase(this.deps.cfg);
+        const scratchBase = path.dirname(path.dirname(runtime.scratchRoot));
         const wtPath = path.join(runtime.scratchRoot, 'wt');
         const created = await this.createWorktreeFn({
           repoRoot: runtime.repoRoot,
@@ -1448,7 +1466,8 @@ export class WorkerPoolService {
       }
 
       const timeoutMs = this.explicitTimeoutMs ?? item.normalized.timeoutSeconds * 1000;
-      const prompt = buildWorkerPrompt(item.normalized, item.normalized.workspace);
+      const prompt = buildWorkerPrompt(item.normalized, item.normalized.workspace) +
+        collectWorkerContext(this.deps.cfg, this.deps.store.get(item.conversationId), target.engine, item.normalized, runtime.scratchRoot);
       const execRes = await this.execWorker({
         batchId: runtime.batchId,
         workerId: runtime.workerId,
@@ -1471,7 +1490,13 @@ export class WorkerPoolService {
       rawStderr = execRes.stderr;
       exitCode = execRes.exitCode;
       exitSignal = execRes.exitSignal;
-      summary = redactWorkerSecrets(rawOutput.trim()).slice(0, MAX_WORKER_SUMMARY_CHARS);
+      ({summary, learnedPitfalls} = parseWorkerReport(rawOutput));
+      if (/^##[ \t]+Learned Pitfalls[ \t]*\r?$/im.test(rawOutput)) {
+        // Keep rejected bullets out of the transcript as well as the wake and summary.
+        rawOutput = rawOutput.split(/^##[ \t]+Learned Pitfalls[ \t]*\r?$/im, 1)[0].trimEnd() +
+          (learnedPitfalls.length ? '\n## Learned Pitfalls\n- ' + learnedPitfalls.join('\n- ') : '');
+        rawStdout = '';
+      }
 
       if (execRes.aborted || isCancelled()) {
         markCancelled();
@@ -1667,11 +1692,15 @@ export class WorkerPoolService {
 
       // Clean up per-worker scratch dir (tmp + sqlite + empty parent)
       try {
+        assertNoReparseInChain(runtime.scratchRoot);
         if (fs.existsSync(runtime.scratchRoot)) {
           fs.rmSync(runtime.scratchRoot, {recursive: true, force: true});
+          // Remove the batch folder only when the last sibling is gone.
+          fs.rmdirSync(path.dirname(runtime.scratchRoot));
         }
       } catch {}
 
+      closeScratch?.();
       // Publish full transcript attachment (secrets redacted, bounded)
       let transcriptAttachmentId: string | null = null;
       try {
@@ -1768,7 +1797,7 @@ export class WorkerPoolService {
         scopeViolations,
         diffStat,
         verifyResult,
-        summary,
+        summary, learnedPitfalls,
         errorMessage: isCancelled() ? runtime.cancelReason || 'Cancelled' : errorMessage,
         transcriptAttachmentId,
         finishedAt: new Date().toISOString(),
@@ -1843,7 +1872,7 @@ export class WorkerPoolService {
             `UPDATE worker_runs
              SET status = ?, worktree_path = NULL, branch_name = ?, commit_sha = ?,
                  changed_files_json = ?, scope_violations_json = ?, diff_stat = ?,
-                 verify_result_json = ?, summary = ?, error_message = ?,
+                 verify_result_json = ?, summary = ?, learned_pitfalls_json = ?, error_message = ?,
                  transcript_attachment_id = ?, finished_at = ?
              WHERE id = ?`,
           )
@@ -1855,7 +1884,7 @@ export class WorkerPoolService {
             JSON.stringify(pf.scopeViolations),
             pf.diffStat,
             pf.verifyResult ? JSON.stringify(pf.verifyResult) : null,
-            pf.summary,
+            pf.summary, JSON.stringify(pf.learnedPitfalls),
             committedAsCancelled ? pf.errorMessage || 'Cancelled' : pf.errorMessage,
             pf.transcriptAttachmentId,
             pf.finishedAt,
@@ -2545,16 +2574,15 @@ export class WorkerPoolService {
       .all()
       .map(rowToWorker);
 
-    let resolvedScratchBase: string | null = null;
+    const roots: string[] = [];
     try {
-      const base = resolveWorkerPoolScratchBase(this.deps.cfg);
-      if (fs.existsSync(base)) {
-        assertNoReparseInChain(base);
-        resolvedScratchBase = fs.realpathSync(base);
+      for (const base of workerScratchBases(this.deps.cfg)) {
+        try {
+          assertNoReparseInChain(base);
+          roots.push(fs.realpathSync(base));
+        } catch { /* Missing or unsafe volumes are never cleanup candidates. */ }
       }
-    } catch {
-      resolvedScratchBase = null;
-    }
+    } catch { /* No approved roots. */ }
 
     const affectedBatches = new Set<string>();
     const pruneDirs = new Set<string>();
@@ -2565,12 +2593,12 @@ export class WorkerPoolService {
       let cleanedPath = false;
       if (run.worktreePath) {
         const canClean = (() => {
-          if (!resolvedScratchBase) return false;
+          if (!roots.length) return false;
           try {
             if (!fs.existsSync(run.worktreePath!)) return false;
             assertNoReparseInChain(run.worktreePath!);
             const realTarget = fs.realpathSync(run.worktreePath!);
-            if (!isWithinStorageRoot(resolvedScratchBase, realTarget) || realTarget === resolvedScratchBase) {
+            if (!roots.some(root => isWithinStorageRoot(root, realTarget) && root !== realTarget)) {
               return false;
             }
             // Confirm it is an actual git worktree (regular `.git` pointer file) owned by this scratch root

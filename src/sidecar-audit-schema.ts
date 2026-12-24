@@ -127,6 +127,8 @@ export interface StartSidecarAuditRequest {
   scope?: string;
   criteria?: string[];
   focusFiles?: string[];
+  skills?: string[];
+  kbRefs?: string[];
   maxRounds?: number;
   workdir?: string;
   timeoutSeconds?: number;

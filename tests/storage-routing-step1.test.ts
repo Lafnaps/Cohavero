@@ -721,3 +721,101 @@ test('Step 1.7: HTTP routes allocate_work_dir, publish_result (from routed Work)
     fs.rmSync(fx.root, {recursive: true, force: true});
   }
 });
+
+test('Ephemeral role keeps strict storage available and separate across volume failure and recovery', async t => {
+  const {createHash} = await import('node:crypto');
+  const {resolveEffectiveEphemeralRoot, renderDynamicTurnStorageNote} = await import('../src/storage-routing.ts');
+  const {resolveWorkerPoolScratchBase} = await import('../src/worker-pool-exec.ts');
+  const {resolveAuditScratchRoot} = await import('../src/ephemeral-scratch.ts');
+  const fx = makeFixture();
+  t.after(() => fs.rmSync(fx.root, {recursive: true, force: true}));
+  const chat = {id: 'turn', project: fx.projectUuid, entity: fx.spec.entity, entityId: fx.spec.id, cwd: fx.orchVaultDir};
+  const raw = JSON.parse(fs.readFileSync(fx.storagePathsFile, 'utf8'));
+  const root = path.join(fx.root, 'transient');
+  const setRoot = (value: string) => fs.writeFileSync(fx.storagePathsFile, JSON.stringify({...raw, EphemeralScratch: value}));
+  for (const bad of [fx.work, fx.cache, fx.aiRoot, fx.archives, fx.runtime, fx.knowledge, fx.root, raw.Helper]) {
+    setRoot(bad);
+    assert.equal(loadValidatedStoragePaths(fx.cfg).ok, false);
+  }
+  const spec = {root: fx.aiRoot, cache: fx.cache, work: fx.work, runtime: fx.runtime, archives: fx.archives,
+    helper: raw.Helper, ephemeralScratch: root};
+  const policy = JSON.stringify({version: 1, hosts: {[fx.hostName]: spec}});
+  fx.cfg.storagePolicyFile = path.join(fx.root, 'policy.json');
+  fs.writeFileSync(fx.cfg.storagePolicyFile, policy);
+  fx.cfg.storagePolicySha256 = createHash('sha256').update(policy).digest('hex');
+  setRoot(root + '-other');
+  const mismatch = loadValidatedStoragePaths(fx.cfg);
+  assert.ok(!mismatch.ok && mismatch.reason === 'ephemeral_policy_mismatch');
+  setRoot(root);
+  const loaded = loadValidatedStoragePaths(fx.cfg);
+  assert.ok(loaded.ok && loaded.mode === 'strict', JSON.stringify(loaded));
+  assert.equal(fs.existsSync(root), false);
+  const storage = loaded.paths;
+  assert.equal(resolveEffectiveEphemeralRoot(storage, {minFreeBytes: 0}).root, root);
+  assert.deepEqual(fs.readdirSync(root), []);
+  assert.equal(resolveEffectiveEphemeralRoot(storage, {minFreeBytes: Number.MAX_SAFE_INTEGER}).fallbackReason, 'insufficient_space');
+  const turn = allocateLaneRunTemp(fx.cfg, chat, fx.spec, {minFreeBytes: 0});
+  assert.ok(turn.ok);
+  assert.equal(turn.allocation.env.AI_EPHEMERAL_SCRATCH, root);
+  for (const key of ['TEMP','TMP','AI_LANE_SCRATCH']) assert.ok(turn.allocation.env[key].startsWith(root + path.sep));
+  assert.ok(turn.allocation.env.AI_PROJECT_CACHE.startsWith(fx.cache));
+  assert.match(renderDynamicTurnStorageNote(fx.cfg, chat, {activeRun: turn.allocation}, fx.spec), /AI_EPHEMERAL_SCRATCH=/);
+  closeLaneRunTemp(fx.cfg, turn.allocation);
+  const actual = resolveEffectiveEphemeralRoot(storage).root;
+  assert.equal(resolveWorkerPoolScratchBase(fx.cfg), path.join(actual, 'worker-pool'));
+  assert.equal(resolveAuditScratchRoot(fx.cfg, 'audit'), path.join(actual, 'sidecar-audit', 'audit'));
+  fx.cfg.workerPool = {enabled: true, useEphemeralScratch: false};
+  assert.equal(resolveWorkerPoolScratchBase(fx.cfg), path.join(fx.cache, 'worker-pool'));
+  fs.renameSync(root, root + '-old');
+  fs.symlinkSync(fx.work, root, process.platform === 'win32' ? 'junction' : 'dir');
+  const drift = await collectHygieneDriftReportAsync(fx.cfg, {userTempDir: fx.cache, cTempDir: fx.cache});
+  assert.ok(drift.storage.ok && drift.storage.mode === 'strict');
+  assert.equal(drift.ephemeralScratch?.fallbackReason, 'unsafe_path');
+  const fallback = allocateLaneRunTemp(fx.cfg, chat, fx.spec);
+  assert.ok(fallback.ok);
+  assert.equal(fallback.allocation.env.AI_EPHEMERAL_SCRATCH, fx.cache);
+  assert.match(renderDynamicTurnStorageNote(fx.cfg, chat, {activeRun: fallback.allocation}, fx.spec), /fallbackReason=unsafe_path/);
+  closeLaneRunTemp(fx.cfg, fallback.allocation);
+  assert.deepEqual(fs.readdirSync(fx.work), []);
+});
+
+test('Ephemeral maintenance retires reset records, skips active and linked leaves, and expires only owned idle data', async t => {
+  const {randomUUID} = await import('node:crypto');
+  const {readDurableStorageIndexStrict} = await import('../src/storage-routing.ts');
+  const {reconcileEphemeralScratch, trackChildScratch} = await import('../src/ephemeral-scratch.ts');
+  const fx = makeFixture();
+  t.after(() => fs.rmSync(fx.root, {recursive: true, force: true}));
+  const root = path.join(fx.root, 'volatile');
+  const raw = JSON.parse(fs.readFileSync(fx.storagePathsFile, 'utf8'));
+  fs.writeFileSync(fx.storagePathsFile, JSON.stringify({...raw, EphemeralScratch: root}));
+  const chat: any = {id: 'turn', project: fx.projectUuid, entity: fx.spec.entity, entityId: fx.spec.id, cwd: fx.orchVaultDir};
+  const launch = () => {
+    const run = allocateLaneRunTemp(fx.cfg, chat, fx.spec, {minFreeBytes: 0});
+    assert.ok(run.ok);
+    return run.allocation;
+  };
+  const closed = launch(), live = launch();
+  const storage = closed.storage;
+  closeLaneRunTemp(fx.cfg, closed);
+  const id = randomUUID();
+  const audit = path.join(root, 'sidecar-audit', id);
+  const workerId = randomUUID();
+  const worker = path.join(root, 'worker-pool', randomUUID().slice(0,12), workerId.slice(0,12));
+  fs.mkdirSync(audit, {recursive: true});
+  fs.mkdirSync(worker, {recursive: true});
+  trackChildScratch(fx.cfg, chat, audit, id, 'sidecar-audit');
+  trackChildScratch(fx.cfg, chat, worker, workerId, 'worker-pool');
+  fs.mkdirSync(path.join(root, 'unowned'));
+  fs.symlinkSync(fx.work, path.join(closed.runScratchDir, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(reconcileEphemeralScratch(fx.cfg, storage), 0);
+  assert.equal(reconcileEphemeralScratch(fx.cfg, storage, Date.now() + 90_000_000), 1);
+  assert.ok(!fs.existsSync(closed.runTempDir));
+  for (const leaf of [live.runTempDir, live.runScratchDir, closed.runScratchDir, audit, worker, path.join(root,'unowned')])
+    assert.ok(fs.existsSync(leaf));
+  fs.renameSync(root, root + '-old');
+  assert.equal(reconcileEphemeralScratch(fx.cfg, storage), 5);
+  assert.equal(reconcileEphemeralScratch(fx.cfg, storage), 0);
+  const rows = Object.values(readDurableStorageIndexStrict(fx.cfg).allocations);
+  assert.ok(rows.every(r => r.state === 'purged'));
+  assert.equal(rows.filter(r => r.purgeReason === 'ephemeral_volume_reset').length, 5);
+});

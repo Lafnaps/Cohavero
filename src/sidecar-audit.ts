@@ -1,3 +1,6 @@
+import {normalizeWorkerContext} from './worker-context-input.ts';
+import {collectWorkerContext} from './worker-context-delivery.ts';
+import {resolveAuditScratchRoot, trackChildScratch} from './ephemeral-scratch.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
@@ -53,6 +56,7 @@ import {
 } from './sidecar-audit-context.ts';
 
 export interface SidecarEngineExecInput {
+  scratchRoot?: string;
   auditId: string;
   engine: Engine;
   profile: Profile;
@@ -189,6 +193,7 @@ function hashRequestVersions(
     goal: (req.goal || '').trim(),
     scope: (req.scope || '').trim(),
     criteria: (req.criteria || []).map((c) => c.trim()).filter(Boolean),
+    ...normalizeWorkerContext(req),
     focusFiles: (req.focusFiles || []).map((f) => f.trim()).filter(Boolean),
   };
   const v1Hash = createHash('sha256').update(JSON.stringify(base)).digest('hex');
@@ -560,7 +565,7 @@ export function buildAgyReadOnlySettings(
 
 function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
   return async (input) => {
-    const scratchRoot = path.join(cfg.cache || cfg.runtime, 'sidecar-audit', input.auditId);
+    const scratchRoot = input.scratchRoot ?? resolveAuditScratchRoot(cfg, input.auditId);
     fs.mkdirSync(scratchRoot, {recursive: true});
     const schemaFile = path.join(scratchRoot, 'verdict-schema.json');
     const outputFile = path.join(scratchRoot, 'last-message.json');
@@ -569,6 +574,7 @@ function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
     try {
       if (input.engine === 'codex') {
         const env = sanitizedAuditEnv(cfg, input.profile.path, 'codex');
+        Object.assign(env, {TEMP: scratchRoot, TMP: scratchRoot, CODEX_SQLITE_HOME: scratchRoot});
         const args = [
           'exec',
           '--ephemeral',
@@ -626,6 +632,7 @@ function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
 
       if (input.engine === 'claude') {
         const env = sanitizedAuditEnv(cfg, input.profile.path, 'claude');
+        Object.assign(env, {TEMP: scratchRoot, TMP: scratchRoot});
         delete env.CLAUDE_CODE_FORCE_SESSION_PERSISTENCE;
         const emptyMcpFile = path.join(scratchRoot, 'empty-mcp.json');
         fs.writeFileSync(emptyMcpFile, JSON.stringify({mcpServers: {}}), 'utf8');
@@ -683,6 +690,7 @@ function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
       }
       const binding = validateGeminiPrintProfileBinding(input.profile);
       const env = sanitizedAuditEnv(cfg);
+      Object.assign(env, {TEMP: scratchRoot, TMP: scratchRoot});
       env.USERPROFILE = binding.profileHome;
       env.HOME = binding.profileHome;
       if (binding.homedrive) env.HOMEDRIVE = binding.homedrive;
@@ -1608,6 +1616,7 @@ export class SidecarAuditService {
     }
 
     const cleanRequest: StartSidecarAuditRequest = {
+      ...normalizeWorkerContext(request),
       ...(request.key ? {key: String(request.key).trim()} : {}),
       ...(request.engine ? {engine: request.engine} : {}),
       ...(request.profile ? {profile: String(request.profile).trim()} : {}),
@@ -1848,6 +1857,9 @@ export class SidecarAuditService {
         requested: cleanRequest,
       });
 
+      if (cleanRequest.kbRefs || cleanRequest.skills) {
+        collectWorkerContext(this.deps.cfg, c, target.engine, cleanRequest);
+      }
       // Validate Gemini CLI profile/appDataDir binding fail-closed BEFORE persisting or passing context (G152-P1-08)
       if (target.engine === 'gemini') {
         validateGeminiPrintProfileBinding(target.profile);
@@ -2531,6 +2543,8 @@ export class SidecarAuditService {
     previousAuditSummary: string | undefined,
     activeRun: ActiveRun,
   ): Promise<void> {
+    let auditScratch: string | undefined;
+    let closeScratch: (() => void) | undefined;
     let gitBefore: GitAuditSnapshot = {
       isGitRepo: false,
       branch: '',
@@ -2568,6 +2582,9 @@ export class SidecarAuditService {
         promptOwnerId,
         parentChat.task || '',
       );
+      auditScratch = resolveAuditScratchRoot(this.deps.cfg, rec.id);
+      fs.mkdirSync(auditScratch, {recursive: true});
+      closeScratch = trackChildScratch(this.deps.cfg, parentChat, auditScratch, rec.id, 'sidecar-audit');
       const prompt = buildSidecarAuditPrompt({
         ownerPromptText: ownerPrompt.baseText,
         ownerSteers: ownerPrompt.steers,
@@ -2580,13 +2597,14 @@ export class SidecarAuditService {
         maxRounds: rec.maxRounds,
         git: gitBefore,
         previousAuditSummary,
-      });
+      }) + collectWorkerContext(this.deps.cfg, parentChat, target.engine, rec.request, auditScratch);
 
       if (activeRun.controller.signal.aborted || activeRun.cancelReason || this.shuttingDown) {
         finalStatus = 'cancelled';
         errorMessage = activeRun.cancelReason || 'Cancelled';
       } else {
         const execOut = await this.execEngine({
+          scratchRoot: auditScratch,
           auditId: rec.id,
           engine: target.engine,
           profile: target.profile,
@@ -2646,6 +2664,11 @@ export class SidecarAuditService {
         finalStatus = 'failed';
         errorMessage = String(err?.message || err || 'Failed to start auditor').slice(0, 600);
       }
+    } finally {
+      if (auditScratch) {
+        try { fs.rmSync(auditScratch, {recursive: true, force: true}); } catch { /* Retry during maintenance. */ }
+      }
+      closeScratch?.();
     }
 
     // Sanitize errorMessage BEFORE any persistence (G152-P1-10)

@@ -550,6 +550,7 @@ test('SEQ107-5: Live manager HTTP CRUD API E2E + preview + legacy route 404 + ad
     body: JSON.stringify({
       id: 'global-tone',
       title: 'Concise tone',
+      applyToWorkers: true,
       engines: ['codex', 'claude'],
       locked: false,
       order: 10,
@@ -559,6 +560,7 @@ test('SEQ107-5: Live manager HTTP CRUD API E2E + preview + legacy route 404 + ad
   assert.equal(createGRule.status, 201);
   const gRuleData: any = await createGRule.json();
   assert.equal(gRuleData.rule.id, 'global-tone');
+  assert.equal(gRuleData.rule.applyToWorkers, true);
 
   // CAS conflict on global rule update
   const badUpdate = await fetch(`${base}/api/harness/global/rules/global-tone`, {
@@ -2164,4 +2166,126 @@ test('SEQ107-9 (107-P1-03 & 107-P2-02): Rule edit during active Turn A delivers 
   assert.match(injects[0].params.items[0].content[0].text, /MIDTURN_RULE_REV1_MARKER/);
   assert.doesNotMatch(injects[0].params.items[0].content[0].text, /MIDTURN_RULE_REV2_MARKER/);
   assert.match(injects[1].params.items[0].content[0].text, /MIDTURN_RULE_REV2_MARKER/);
+});
+
+test('Worker context uses opt-in rules, engine filters, locked inheritance and a bounded permanent-only index', async t => {
+  const {collectWorkerContext} = await import('../src/worker-context-delivery.ts');
+  const dir = mkTemp('context-');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const fx = createFixtureVault(dir);
+  const g = vaultHarnessRoot(fx.cfg);
+  const p = projectHarnessRoot(fx.cfg, fx.projectId).harnessRoot;
+  const lane = laneHarnessRoot(fx.cfg, fx.spec);
+  const chat: any = {project: fx.projectId, entityId: fx.entityId, entity: fx.spec.entity, engine: 'codex'};
+  const deliver = (engine: 'codex' | 'gemini') => collectWorkerContext(fx.cfg, chat, engine, {});
+  const legacy = createRule(g, 'global', {id: 'legacy', title: 'Legacy', body: 'old body'});
+  const src = fs.readFileSync(legacy.filePath, 'utf8').replace('---\n', '---\nextra: keep # preserve\n');
+  fs.writeFileSync(legacy.filePath, src);
+  const read = readScopeCollection(g, 'global').rules[0];
+  assert.equal(read.applyToWorkers, false);
+  updateRule(g, 'global', read.id, {...read, expectedHash: read.hash});
+  assert.equal(fs.readFileSync(read.filePath, 'utf8'), src);
+  const on = updateRule(g, 'global', read.id, {...read, applyToWorkers: true, expectedHash: read.hash});
+  assert.equal(on.applyToWorkers, true);
+  assert.match(fs.readFileSync(on.filePath, 'utf8'), /extra: keep # preserve/);
+  const off = updateRule(g, 'global', on.id, {...on, applyToWorkers: false, expectedHash: on.hash});
+  assert.equal(off.applyToWorkers, false);
+  createRule(g, 'global', {id: 'knowledge-tree-kb', title: 'KB', body: 'permanent only', applyToWorkers: false});
+  createRule(g, 'global', {id: 'locked', title: 'Always', body: 'locked body', locked: true, applyToWorkers: true});
+  createRule(g, 'global', {id: 'optional', title: 'Optional', body: 'optional body', applyToWorkers: true});
+  createRule(p, 'project', {id: 'specific', title: 'Engine', body: 'specific body', engines: ['codex'], applyToWorkers: true});
+  createRule(p, 'project', {id: 'off', title: 'Inactive', body: 'disabled', enabled: false, applyToWorkers: true});
+  assert.throws(() => createRule(lane, 'lane', {id: 'one', title: 'Lane', body: 'lane', applyToWorkers: true}));
+  assert.throws(() => createRule(g, 'global', {id: 'bad', title: 'Bad', body: 'bad', applyToWorkers: 'true' as any}));
+  createRule(lane, 'lane', {id: 'lane', title: 'Lane', body: 'lane-only'});
+  savePolicy(p, 'project', {disabledGlobalRuleIds: ['optional', 'locked'], expectedHash: readPolicy(p, 'project').policy.hash});
+  assert.equal(deliver('gemini').trim(), '## Always\nlocked body');
+  savePolicy(p, 'project', {inheritGlobalRules: false, disabledRuleIds: [], expectedHash: readPolicy(p, 'project').policy.hash});
+  assert.equal(deliver('gemini').trim(), '## Always\nlocked body');
+  assert.equal(deliver('codex').trim(), '## Always\nlocked body\n\n## Engine\nspecific body');
+  const absent = resolveHarnessPreview(fx.cfg, fx.spec, 'codex');
+  assert.equal(absent.knowledgeIndex, undefined);
+  assert.doesNotMatch(absent.appendText, /CohaveroKnowledgeIndex/);
+  const kb = path.join(fx.projectDir, 'KB');
+  fs.mkdirSync(kb);
+  fs.writeFileSync(path.join(kb, 'INDEX.md'), 'index marker ' + '😀'.repeat(2000));
+  const preview = resolveHarnessPreview(fx.cfg, fx.spec, 'codex');
+  assert.ok(preview.knowledgeIndex?.truncated);
+  assert.ok(preview.knowledgeIndex.chars <= 2000);
+  assert.match(preview.appendText, /index marker.*\n\[truncated\]\n<\/CohaveroKnowledgeIndex>/);
+  assert.equal(Buffer.from(preview.appendText).toString(), preview.appendText);
+  assert.equal(preview.budget.harnessChars, preview.appendText.length);
+  assert.match(preview.warnings.join(' '), /INDEX.md.*truncated/);
+  assert.match(prepareHarnessPromptContext(fx.cfg, chat, fx.spec)!.appendText, /index marker/);
+  assert.doesNotMatch(deliver('codex'), /index marker|permanent only|optional body|lane-only|disabled/);
+  createRule(p, 'project', {id: 'big', order: 999, title: 'Big', body: '😀'.repeat(4000), applyToWorkers: true});
+  const clipped = deliver('codex').trim();
+  assert.ok(clipped.length <= 4000 && Buffer.from(clipped).toString() === clipped);
+  assert.match(clipped, /\[truncated\]$/);
+  fs.renameSync(kb, kb + '-other');
+  fs.symlinkSync(kb + '-other', kb, process.platform === 'win32' ? 'junction' : 'dir');
+  const linked = resolveHarnessPreview(fx.cfg, fx.spec, 'codex');
+  assert.deepEqual(linked.appendText.includes('index marker'), false);
+  assert.match(linked.warnings.join(' '), /INDEX.md was skipped/);
+});
+
+test('Explicit skill and KB selection is bounded, read-only and scanned before staging', async t => {
+  const {collectWorkerContext} = await import('../src/worker-context-delivery.ts');
+  const dir = mkTemp('delivery-');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const fx = createFixtureVault(dir);
+  const chat: any = {project: fx.projectId, entityId: fx.entityId, entity: fx.spec.entity};
+  const kb = path.join(fx.projectDir, 'KB');
+  fs.mkdirSync(kb);
+  const scratch = path.join(dir, 'scratch');
+  fs.mkdirSync(scratch);
+  const kbFile = path.join(kb, 'one.md');
+  fs.writeFileSync(kbFile, 'kb selection');
+  const global = vaultHarnessRoot(fx.cfg);
+  const project = projectHarnessRoot(fx.cfg, fx.projectId).harnessRoot;
+  const lane = laneHarnessRoot(fx.cfg, fx.spec);
+  createSkill(global, 'global', {name: 'build', description: 'build', body: 'global body'});
+  createSkill(project, 'project', {name: 'build', description: 'build', body: 'project body'});
+  const skill = createSkill(lane, 'lane', {name: 'build', description: 'build', body: 'lane body', engines: ['codex']});
+  createSkill(global, 'global', {name: 'shared', description: 'shared', body: 'locked body', locked: true});
+  createSkill(lane, 'lane', {name: 'shared', description: 'override', body: 'blocked body'});
+  const refs = path.join(skill.skillDir, 'references');
+  fs.mkdirSync(refs, {recursive: true});
+  fs.writeFileSync(path.join(refs, 'note.md'), 'companion');
+  fs.mkdirSync(path.join(skill.skillDir, 'scripts'), {recursive: true});
+  fs.writeFileSync(path.join(skill.skillDir, 'scripts', 'read.py'), 'print(1)');
+  const request = {skills: ['build', 'shared'], kbRefs: ['one.md']};
+  const send = () => collectWorkerContext(fx.cfg, chat, 'codex', request, scratch);
+  assert.equal(collectWorkerContext(fx.cfg, chat, 'gemini', {}), '');
+  const other = collectWorkerContext(fx.cfg, chat, 'gemini', request);
+  assert.match(other, /project body/);
+  assert.match(other, /locked body/);
+  assert.doesNotMatch(other, /blocked body|lane body|global body/);
+  const hidden = 'token=' + 'sample123456789';
+  fs.writeFileSync(path.join(refs, 'bad.md'), hidden);
+  assert.throws(send, e => /potential secret/.test(String(e)) && !String(e).includes(hidden));
+  assert.equal(fs.existsSync(path.join(scratch, 'staged-skills')), false);
+  fs.unlinkSync(path.join(refs, 'bad.md'));
+  fs.writeFileSync(path.join(refs, 'Options.xml'), 'innocuous');
+  assert.throws(send, /restricted path/);
+  fs.unlinkSync(path.join(refs, 'Options.xml'));
+  fs.symlinkSync(kb, path.join(refs, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(send, /unsafe link/);
+  fs.unlinkSync(path.join(refs, 'linked'));
+  fs.writeFileSync(kbFile, '界'.repeat(5500));
+  assert.throws(send, /byte limit/);
+  fs.writeFileSync(kbFile, hidden);
+  assert.throws(send, /potential secret/);
+  fs.writeFileSync(kbFile, 'kb selection');
+  const text = send();
+  assert.match(text, /lane body/);
+  assert.match(text, /companion/);
+  assert.match(text, /kb selection/);
+  assert.doesNotMatch(text, /CohaveroSkills|global body|blocked body/);
+  const staged = path.join(scratch, 'staged-skills', 'build');
+  assert.equal(fs.statSync(path.join(staged, 'references', 'note.md')).mode & 0o222, 0);
+  assert.equal(fs.readFileSync(path.join(staged, 'scripts', 'read.py'), 'utf8'), 'print(1)');
+  createSkill(lane, 'lane', {name: 'large', description: 'large', body: '界'.repeat(4100)});
+  assert.throws(() => collectWorkerContext(fx.cfg, chat, 'codex', {skills: ['large']}), /12288/);
+  assert.throws(() => collectWorkerContext(fx.cfg, chat, 'codex', {kbRefs: ['missing.md']}), /rejected/);
 });

@@ -408,6 +408,7 @@ export function parseRuleMarkdown(
   let enabled = true;
   let engines: HarnessEngineFilter = 'all';
   let locked = false;
+  let applyToWorkers = false;
   let order = 100;
 
   if (hasFrontmatter && fmRaw.trim()) {
@@ -421,7 +422,8 @@ export function parseRuleMarkdown(
           if (js.has('enabled')) enabled = parseBoolValue(js.get('enabled'), true);
           if (js.has('engines')) engines = parseEnginesValue(js.get('engines'));
           if (js.has('locked')) locked = parseBoolValue(js.get('locked'), false);
-          if (js.has('order')) {
+          applyToWorkers = scope !== 'lane' && js.get('applyToWorkers') === true;
+        if (js.has('order')) {
             const parsedOrder = Number(js.get('order'));
             if (Number.isFinite(parsedOrder)) order = Math.max(-9999, Math.min(99999, Math.trunc(parsedOrder)));
           }
@@ -439,6 +441,7 @@ export function parseRuleMarkdown(
     enabled,
     engines,
     locked,
+    applyToWorkers,
     order,
     body: body.replace(/^\r?\n/, '').trimEnd(),
     filePath,
@@ -453,6 +456,7 @@ export function serializeRuleMarkdown(rule: {
   enabled: boolean;
   engines: HarnessEngineFilter;
   locked: boolean;
+  applyToWorkers?: boolean;
   order: number;
   body: string;
 }): string {
@@ -463,6 +467,7 @@ export function serializeRuleMarkdown(rule: {
     `enabled: ${rule.enabled ? 'true' : 'false'}`,
     `engines: ${formatYamlEngines(rule.engines)}`,
     `locked: ${rule.locked ? 'true' : 'false'}`,
+    ...(rule.applyToWorkers === undefined ? [] : [`applyToWorkers: ${rule.applyToWorkers}`]),
     `order: ${Math.trunc(rule.order)}`,
     '---',
     '',
@@ -1208,7 +1213,11 @@ function listSkillCompanionFiles(skillDir: string): HarnessSkillFile[] {
   return result.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 }
 
-export function readScopeCollection(scopeRoot: string, scope: HarnessScope): ScopeCollectionRead {
+export function readScopeCollection(
+  scopeRoot: string,
+  scope: HarnessScope,
+  selection?: {skills: readonly string[]; skipRules?: boolean},
+): ScopeCollectionRead {
   const rules: HarnessRule[] = [];
   const skills: HarnessSkill[] = [];
   const warnings: string[] = [];
@@ -1221,7 +1230,7 @@ export function readScopeCollection(scopeRoot: string, scope: HarnessScope): Sco
 
   // 1. Rules (<scopeRoot>/rules/*.md)
   const rulesDir = path.join(scopeRoot, 'rules');
-  if (fs.existsSync(rulesDir)) {
+  if (!selection?.skipRules && fs.existsSync(rulesDir)) {
     const rStat = fs.lstatSync(rulesDir);
     if (rStat.isDirectory() && !rStat.isSymbolicLink()) {
       for (const entry of fs.readdirSync(rulesDir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1252,12 +1261,13 @@ export function readScopeCollection(scopeRoot: string, scope: HarnessScope): Sco
 
   // 2. Skills (<scopeRoot>/skills/<name>/SKILL.md)
   const skillsDir = path.join(scopeRoot, 'skills');
-  if (fs.existsSync(skillsDir)) {
+  if ((!selection || selection.skills.length) && fs.existsSync(skillsDir)) {
     const sStat = fs.lstatSync(skillsDir);
     if (sStat.isDirectory() && !sStat.isSymbolicLink()) {
       for (const entry of fs.readdirSync(skillsDir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         const name = entry.name;
+        if (selection && !selection.skills.includes(name)) continue;
         if (!SKILL_NAME_RE.test(name) || name.includes('--') || WINDOWS_RESERVED_RE.test(name)) {
           warnings.push(`Skill directory "${name}" (${scope}) does not match agentskills.io naming rules and was skipped.`);
           continue;
@@ -1276,7 +1286,7 @@ export function readScopeCollection(scopeRoot: string, scope: HarnessScope): Sco
             continue;
           }
           const raw = fs.readFileSync(skillFilePath);
-          const files = listSkillCompanionFiles(skillDir);
+          const files = selection ? [] : listSkillCompanionFiles(skillDir);
           const parsed = parseSkillMarkdown(raw, skillFilePath, skillDir, scope, name, files, lstat.mtime.toISOString());
           skills.push(parsed.skill);
         } catch (error) {
@@ -1295,11 +1305,12 @@ export function readScopeCollection(scopeRoot: string, scope: HarnessScope): Sco
 
 // --- Rule CRUD ---
 
-function validateRuleInput(input: HarnessRuleInput): {
+function validateRuleInput(input: HarnessRuleInput, scope: HarnessScope): {
   title: string;
   enabled: boolean;
   engines: HarnessEngineFilter;
   locked: boolean;
+  applyToWorkers?: boolean;
   order: number;
   body: string;
 } {
@@ -1322,11 +1333,14 @@ function validateRuleInput(input: HarnessRuleInput): {
     throw new HarnessStorageError('invalid_rule_order', 400, 'order must be a finite number');
   }
   const order = Math.max(-9999, Math.min(99999, Math.trunc(orderRaw)));
-  return {title, enabled, engines, locked, order, body};
+  if (input.applyToWorkers !== undefined && (typeof input.applyToWorkers !== 'boolean' || (scope === 'lane' && input.applyToWorkers))) {
+    throw new HarnessStorageError('invalid_rule', 400, 'Only global and project rules can apply to workers.');
+  }
+  return {title, enabled, engines, locked, order, body, applyToWorkers: scope === 'lane' ? undefined : input.applyToWorkers};
 }
 
 export function createRule(scopeRoot: string, scope: HarnessScope, input: HarnessRuleInput): HarnessRule {
-  const valid = validateRuleInput(input);
+  const valid = validateRuleInput(input, scope);
   const id = validateRuleId(input.id?.trim() || slugifyRuleId(valid.title));
   const filePath = path.join(scopeRoot, 'rules', `${id}.md`);
   const markdown = serializeRuleMarkdown({id, ...valid});
@@ -1342,17 +1356,57 @@ export function createRule(scopeRoot: string, scope: HarnessScope, input: Harnes
   });
 }
 
+// Keep unrelated frontmatter, including fields added by other tools. Leave an
+// unchanged header byte-for-byte intact, even if an old client omits the flag.
+function mergeRule(raw: Buffer, scope: HarnessScope, id: string, next: ReturnType<typeof validateRuleInput>) {
+  const prior = parseRuleMarkdown(raw, '', scope, id, null);
+  const source = raw.toString('utf8');
+  const {hasFrontmatter, unclosedFrontmatter, fmRaw, body} = splitFrontmatter(source);
+  const invalid = () => new HarnessStorageError('invalid_rule', 400, 'Cannot safely update rule frontmatter');
+  if (unclosedFrontmatter) throw invalid();
+  if (!hasFrontmatter || !fmRaw.trim()) return Buffer.from(serializeRuleMarkdown({id, ...next}));
+  const doc = parseDocument(fmRaw, YAML_PARSE_OPTIONS);
+  if (doc.errors.length || !isMap(doc.contents)) throw invalid();
+  let changed = false;
+  let flagOnly = true;
+  for (const key of ['title','enabled','engines','locked','order','applyToWorkers'] as const) {
+    if (next[key] === undefined || JSON.stringify(next[key]) === JSON.stringify(prior[key])) continue;
+    if (key !== 'applyToWorkers') flagOnly = false;
+    doc.set(key, next[key]);
+    changed = true;
+  }
+  const nl = source.includes('\r\n') ? '\r\n' : '\n';
+  const head = source.slice(0, source.length - body.length);
+  let header = head;
+  if (changed) {
+    // When just opting in or out, splice the scalar instead of normalizing a
+    // hand-authored YAML document (comments, quotes, custom keys and spacing).
+    let updated = doc.toString({lineWidth: 0}).replace(/\r?\n/g, nl);
+    if (flagOnly && !doc.contents.flow) {
+      const original = parseDocument(fmRaw, YAML_PARSE_OPTIONS);
+      const flag = original.get('applyToWorkers', true);
+      if (!original.has('applyToWorkers')) updated = 'applyToWorkers: ' + next.applyToWorkers + nl + fmRaw;
+      else if (isScalar(flag) && flag.range && !flag.anchor) {
+        updated = fmRaw.slice(0, flag.range[0]) + next.applyToWorkers + fmRaw.slice(flag.range[1]);
+      }
+    }
+    header = head.replace(fmRaw, () => updated);
+  }
+  const result = Buffer.from(header + (prior.body === next.body.trimEnd() ? body : nl + next.body.trimEnd().replace(/\r?\n/g, nl) + nl));
+  const checked = parseRuleMarkdown(result, '', scope, id, null);
+  if (checked.applyToWorkers !== (next.applyToWorkers ?? prior.applyToWorkers)) throw invalid();
+  return result;
+}
+
 export function updateRule(scopeRoot: string, scope: HarnessScope, ruleId: string, input: HarnessRuleInput): HarnessRule {
   const id = validateRuleId(ruleId);
-  const valid = validateRuleInput(input);
+  const valid = validateRuleInput(input, scope);
   const filePath = path.join(scopeRoot, 'rules', `${id}.md`);
-  const markdown = serializeRuleMarkdown({id, ...valid});
-  const bytes = Buffer.from(markdown, 'utf8');
-
   return withFileLock(scopeRoot, filePath, () => {
     if (!fs.existsSync(filePath)) {
       throw new HarnessStorageError('rule_not_found', 404, `Rule "${id}" not found`);
     }
+    const bytes = mergeRule(fs.readFileSync(filePath), scope, id, valid);
     writeAtomicLocked(filePath, bytes, input.expectedHash);
     const stat = fs.statSync(filePath);
     return parseRuleMarkdown(bytes, filePath, scope, id, stat.mtime.toISOString());
@@ -1642,9 +1696,10 @@ export function readPolicy(
       ...(scope === 'lane'
         ? {inheritProjectSkills: typeof parsed.inheritProjectSkills === 'boolean' ? parsed.inheritProjectSkills : true}
         : {}),
-      disabledRuleIds: Array.isArray(parsed.disabledRuleIds)
-        ? [...new Set<string>(parsed.disabledRuleIds.filter((v: unknown): v is string => typeof v === 'string' && !!v.trim()).map((s: string) => s.trim()))].sort()
-        : [],
+      disabledRuleIds: [...new Set<string>([
+        ...(Array.isArray(parsed.disabledRuleIds) ? parsed.disabledRuleIds : []),
+        ...(scope === 'project' && Array.isArray(parsed.disabledGlobalRuleIds) ? parsed.disabledGlobalRuleIds : []),
+      ].filter((v): v is string => typeof v === 'string' && !!v.trim()).map(s => s.trim()))].sort(),
       disabledSkillNames: Array.isArray(parsed.disabledSkillNames)
         ? [...new Set<string>(parsed.disabledSkillNames.filter((v: unknown): v is string => typeof v === 'string' && !!v.trim()).map((s: string) => s.trim()))].sort()
         : [],
@@ -1692,8 +1747,8 @@ export function savePolicy(
           }
         : {}),
       disabledRuleIds:
-        input.disabledRuleIds !== undefined
-          ? normalizeStringList(input.disabledRuleIds, 'disabledRuleIds')
+        input.disabledRuleIds !== undefined || (scope === 'project' && input.disabledGlobalRuleIds !== undefined)
+          ? normalizeStringList(input.disabledRuleIds ?? input.disabledGlobalRuleIds, 'disabledRuleIds')
           : current.disabledRuleIds,
       disabledSkillNames:
         input.disabledSkillNames !== undefined

@@ -30,6 +30,7 @@ export interface WorkerPoolProfileConfig {
   effort?: string;
 }
 export interface WorkerPoolConfig {
+  useEphemeralScratch?: boolean;
   enabled: boolean;
   maxConcurrentGlobal?: number;
   defaultTimeoutSeconds?: number;
@@ -156,6 +157,7 @@ export function validateAuditMaxConcurrentGlobal(value: unknown): number {
 
 const WORKER_POOL_ALLOWED_KEYS = new Set([
   'enabled',
+  'useEphemeralScratch',
   'maxConcurrentGlobal',
   'defaultTimeoutSeconds',
   'spawnJitterMinMs',
@@ -191,6 +193,9 @@ export function validateWorkerPoolConfig(
         throw Error(`Unknown workerPool setting: ${key}`);
       }
     }
+  }
+  if (wp.useEphemeralScratch !== undefined && typeof wp.useEphemeralScratch !== 'boolean') {
+    throw Error('workerPool.useEphemeralScratch must be boolean');
   }
   if (typeof wp.enabled !== 'boolean') {
     throw Error('workerPool.enabled must be boolean');
@@ -321,6 +326,7 @@ export function validateWorkerPoolConfig(
 
   return {
     enabled: wp.enabled,
+    useEphemeralScratch: wp.useEphemeralScratch ?? true,
     ...(wp.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: wp.maxConcurrentGlobal } : {}),
     ...(wp.defaultTimeoutSeconds !== undefined ? { defaultTimeoutSeconds: wp.defaultTimeoutSeconds } : {}),
     ...(wp.spawnJitterMinMs !== undefined ? { spawnJitterMinMs: wp.spawnJitterMinMs } : {}),

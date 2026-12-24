@@ -29,6 +29,7 @@ export interface DraftProfileRow {
 
 export interface DraftState {
   enabled: boolean;
+  useEphemeralScratch: boolean;
   maxConcurrentGlobal: string;
   defaultTimeoutSeconds: string;
   spawnJitterMinMs: string;
@@ -38,7 +39,7 @@ export interface DraftState {
 }
 
 export type GlobalMergeField =
-  | 'enabled'
+  | 'enabled' | 'useEphemeralScratch'
   | 'maxConcurrentGlobal'
   | 'defaultTimeoutSeconds'
   | 'spawnJitterMinMs'
@@ -163,6 +164,7 @@ export function buildDraftFromSettings(
 
   return {
     enabled: Boolean(workerPool.enabled),
+    useEphemeralScratch: workerPool.useEphemeralScratch ?? true,
     maxConcurrentGlobal: String(workerPool.maxConcurrentGlobal),
     defaultTimeoutSeconds: String(workerPool.defaultTimeoutSeconds),
     spawnJitterMinMs: String(workerPool.spawnJitterMinMs),
@@ -229,7 +231,7 @@ function samePersistedRow(a: DraftProfileRow | null | undefined, b: DraftProfile
 }
 
 function normalizeGlobalValue(field: GlobalMergeField, draft: DraftState): boolean | string {
-  if (field === 'enabled') return draft.enabled;
+  if (field === 'enabled' || field === 'useEphemeralScratch') return draft[field];
   return draft[field].trim();
 }
 
@@ -268,7 +270,7 @@ export function threeWayMergeDraft(
 
   const mergedGlobals: Pick<
     DraftState,
-    | 'enabled'
+    | 'enabled' | 'useEphemeralScratch'
     | 'maxConcurrentGlobal'
     | 'defaultTimeoutSeconds'
     | 'spawnJitterMinMs'
@@ -276,6 +278,7 @@ export function threeWayMergeDraft(
     | 'auditMaxConcurrentGlobal'
   > = {
     enabled: remoteDraft.enabled,
+    useEphemeralScratch: remoteDraft.useEphemeralScratch,
     maxConcurrentGlobal: remoteDraft.maxConcurrentGlobal,
     defaultTimeoutSeconds: remoteDraft.defaultTimeoutSeconds,
     spawnJitterMinMs: remoteDraft.spawnJitterMinMs,
@@ -284,7 +287,7 @@ export function threeWayMergeDraft(
   };
 
   const globalFields: GlobalMergeField[] = [
-    'enabled',
+    'enabled', 'useEphemeralScratch',
     'maxConcurrentGlobal',
     'defaultTimeoutSeconds',
     'spawnJitterMinMs',
@@ -457,6 +460,7 @@ export function resolveMergeConflicts(
 export function serializeDraftComparable(draft: DraftState): string {
   return JSON.stringify({
     enabled: draft.enabled,
+    useEphemeralScratch: draft.useEphemeralScratch,
     maxConcurrentGlobal: draft.maxConcurrentGlobal.trim(),
     defaultTimeoutSeconds: draft.defaultTimeoutSeconds.trim(),
     spawnJitterMinMs: draft.spawnJitterMinMs.trim(),
@@ -625,6 +629,7 @@ export function buildSavePayloadFromDraft(
       auditMaxConcurrentGlobal,
       workerPool: {
         enabled: draft.enabled,
+    useEphemeralScratch: draft.useEphemeralScratch,
         maxConcurrentGlobal,
         defaultTimeoutSeconds,
         spawnJitterMinMs,

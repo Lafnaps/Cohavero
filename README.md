@@ -105,6 +105,38 @@ Press **Ctrl+C** in the terminal to perform an ordered graceful shutdown (`web` 
 
 By default, entity bootstrap prompts use neutral English (`Reply in the owner language.`). To hint a preferred reply language for agent turns (independent of the UI language selector), pass `--owner-language ru` (or any BCP-47 tag / language name) during `npm run init` or set `"ownerLanguage"` in `config.json`.
 
+## Context for workers and audits
+
+Global and project rules can opt in with `applyToWorkers: true`. The default is off.
+The manager filters these rules by engine and project policy, then includes up to
+4,000 characters in global and project order. Lane rules stay with the lane.
+Permanent lanes also receive up to 2,000 characters from `KB/INDEX.md` when present.
+
+Each item in `start_workers`, a single `start_worker` request and `start_audit` can
+select `skills` (up to 8 names) and `kbRefs` (up to 5 Markdown paths relative to `KB/`).
+For example, `{"skills":["review"],"kbRefs":["design/overview.md"]}` selects one
+skill and one note. Skill bodies share a 12,288-byte limit. Notes share a 16,384-byte
+limit. Read-only companion files from `references/` and `scripts/` are staged outside
+the checkout and included as text, with a separate 16,384-byte limit. Linked files,
+restricted filenames, secret-like values and oversized selections stop delivery.
+Worker reports can end with `## Learned Pitfalls` and up to three short bullets.
+These notes appear in the worker result and the parent notification.
+
+## Optional ephemeral storage
+
+In strict mode, set `ephemeralScratch` on the host in the storage policy and
+`EphemeralScratch` in the paths document to the same dedicated absolute directory.
+Keep it separate from every permanent storage role. Update the policy digest when
+changing a pinned policy. An available volume needs 20 GiB free by default.
+The manager recreates the directory as needed and falls back to Cache if the volume
+is unavailable. See `driftReport.ephemeralScratch` in `GET /api/hygiene/status`.
+
+Turn temp files, scratch, audits and worker worktrees can use this directory. To
+keep worker files in Cache, turn off `workerPool.useEphemeralScratch` in Tools.
+This setting defaults to true. Work, archives, runtime state and backups stay on
+their configured volumes. Startup and periodic maintenance retire missing records
+and remove only managed, idle scratch directories older than 24 hours.
+
 ## Verification and Development
 
 ```bash

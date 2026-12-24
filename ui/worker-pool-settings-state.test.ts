@@ -22,6 +22,7 @@ function makeSnapshot(overrides: Partial<WorkerPoolSettingsSnapshot> = {}): Work
   return {
     workerPool: {
       enabled: true,
+      useEphemeralScratch: true,
       maxConcurrentGlobal: 12,
       defaultTimeoutSeconds: 300,
       spawnJitterMinMs: 1000,
@@ -128,6 +129,7 @@ test('F9 & F11: audit-only save preserves blocked profile custom metadata and co
   assert.equal(built.ok, true);
   if (!built.ok) throw new Error('expected valid payload');
 
+  assert.equal(built.payload.workerPool.useEphemeralScratch, true);
   assert.deepEqual(Object.keys(built.payload.workerPool.profiles || {}), [
     '.codex-zeta',
     '.codex-alpha',
@@ -217,6 +219,7 @@ test('R2-01 & F7: two-tab three-way merge preserves local edits, adopts concurre
     workerPool: {
       ...snapBase.workerPool,
       enabled: false,
+      useEphemeralScratch: false,
       profiles: {
         ...snapBase.workerPool.profiles,
         '.codex-alpha': {
@@ -240,6 +243,7 @@ test('R2-01 & F7: two-tab three-way merge preserves local edits, adopts concurre
   assert.equal(mergedA.conflicts.length, 0, 'Disjoint edits must merge cleanly with 0 conflicts');
   assert.equal(mergedA.snapshot.configSha256, 'sha-v2-tab-b');
   assert.equal(mergedA.draft.auditMaxConcurrentGlobal, '6', 'Tab A local audit edit MUST be preserved');
+  assert.equal(mergedA.draft.useEphemeralScratch, false);
   assert.equal(mergedA.draft.enabled, false, 'Tab B concurrent pool disable MUST be adopted, never silently undone');
   const mergedAlpha = mergedA.draft.profiles.find((p) => p.id === '.codex-alpha');
   assert.equal(mergedAlpha?.mode, 'blocked', 'Tab B concurrent blocklist change MUST be adopted');
@@ -285,6 +289,7 @@ test('R2-02: stored configured engine is never overwritten by host discovery for
   const snap = makeSnapshot({
     workerPool: {
       enabled: true,
+      useEphemeralScratch: true,
       maxConcurrentGlobal: 12,
       defaultTimeoutSeconds: 300,
       spawnJitterMinMs: 1000,

@@ -104,6 +104,7 @@ interface RuleDraft {
   enabled: boolean;
   engines: HarnessEngineFilter;
   locked: boolean;
+  applyToWorkers?: boolean;
   order: number;
   body: string;
   expectedHash?: string;
@@ -300,7 +301,7 @@ export function HarnessScopePanel({
           title: rule.title,
           enabled: !rule.enabled,
           engines: rule.engines,
-          locked: rule.locked,
+          locked: rule.locked, applyToWorkers: rule.applyToWorkers,
           order: rule.order,
           body: rule.body,
           expectedHash: rule.hash,
@@ -331,7 +332,7 @@ export function HarnessScopePanel({
             title: ruleDraft.title.trim(),
             enabled: ruleDraft.enabled,
             engines: ruleDraft.engines,
-            locked: ruleDraft.locked,
+            locked: ruleDraft.locked, applyToWorkers: ruleDraft.applyToWorkers,
             order: ruleDraft.order,
             body: ruleDraft.body,
           }),
@@ -345,7 +346,7 @@ export function HarnessScopePanel({
             title: ruleDraft.title.trim(),
             enabled: ruleDraft.enabled,
             engines: ruleDraft.engines,
-            locked: ruleDraft.locked,
+            locked: ruleDraft.locked, applyToWorkers: ruleDraft.applyToWorkers,
             order: ruleDraft.order,
             body: ruleDraft.body,
             expectedHash: ruleDraft.expectedHash,
@@ -714,6 +715,7 @@ export function HarnessScopePanel({
                               <div className="hv2-card-title">
                                 <strong>{rule.title}</strong>
                                 <span className="hv2-badge hv2-badge-scope">{scopeLabel(rule.scope, t)}</span>
+                                {rule.applyToWorkers && <span className="hv2-badge">{t('harness.applyToWorkers')}</span>}
                                 {rule.locked && <span className="hv2-badge hv2-badge-locked">{t('harness.mandatoryBadge')}</span>}
                                 {!rule.enabled && <span className="hv2-badge hv2-badge-off">{t('harness.offInSource')}</span>}
                                 {upstreamDisabledReason && <span className="hv2-badge hv2-badge-off">{upstreamDisabledReason}</span>}
@@ -844,14 +846,18 @@ export function HarnessScopePanel({
                     <span>{t('harness.enabledLabel')}</span>
                   </label>
                   {scope !== 'lane' && (
-                    <label className="hv2-inline-check">
-                      <input
-                        type="checkbox"
-                        checked={ruleDraft.locked}
-                        onChange={(e) => setRuleDraft({...ruleDraft, locked: e.target.checked})}
-                      />
-                      <span>{t('harness.lockedRuleOption')}</span>
-                    </label>
+                    <>
+                      <label className="hv2-inline-check">
+                        <input type="checkbox" checked={!!ruleDraft.applyToWorkers}
+                          onChange={(e) => setRuleDraft({...ruleDraft, applyToWorkers: e.target.checked})} />
+                        <span>{t('harness.applyToWorkers')}</span>
+                      </label>
+                      <label className="hv2-inline-check">
+                        <input type="checkbox" checked={ruleDraft.locked}
+                          onChange={(e) => setRuleDraft({...ruleDraft, locked: e.target.checked})} />
+                        <span>{t('harness.lockedRuleOption')}</span>
+                      </label>
+                    </>
                   )}
                 </div>
 
@@ -886,6 +892,7 @@ export function HarnessScopePanel({
                       <div>
                         <div className="hv2-card-title">
                           <strong>{rule.title}</strong>
+                          {rule.applyToWorkers && <span className="hv2-badge">{t('harness.applyToWorkers')}</span>}
                           {rule.locked && <span className="hv2-badge hv2-badge-locked">{t('harness.mandatoryBadge')}</span>}
                           {!rule.enabled && <span className="hv2-badge hv2-badge-off">{t('harness.offBadge')}</span>}
                         </div>
@@ -914,7 +921,7 @@ export function HarnessScopePanel({
                               title: rule.title,
                               enabled: rule.enabled,
                               engines: rule.engines,
-                              locked: rule.locked,
+                              locked: rule.locked, applyToWorkers: rule.applyToWorkers,
                               order: rule.order,
                               body: rule.body,
                               expectedHash: rule.hash,
