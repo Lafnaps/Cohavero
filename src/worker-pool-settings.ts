@@ -1,6 +1,6 @@
 /**
  * Live worker pool & sidecar audit concurrency settings service.
- * Persists updates atomically to config.json (UTF-8 without BOM, exclusive config.json.lock,
+ * Persists updates atomically to config.json (UTF-8 without BOM, shared withConfigLock,
  * SHA-256 CAS, transition guard) and hot-applies them into the running manager without restart.
  */
 import fs from 'node:fs';
@@ -10,10 +10,12 @@ import {
   getLoadedConfigFile,
   validateAuditMaxConcurrentGlobal,
   validateWorkerPoolConfig,
+  withConfigLock,
   type Config,
   type WorkerPoolConfig,
   type WorkerPoolProfileConfig,
 } from './config.ts';
+import { profileCanAttempt } from './gemini-profiles.ts';
 import type { Engine, Profile } from './types.ts';
 import type { SidecarAuditService } from './sidecar-audit.ts';
 import { assertNoReparseInChain } from './storage-routing.ts';
@@ -25,10 +27,14 @@ import {
   DEFAULT_WORKER_TIMEOUT_SECONDS,
 } from './worker-pool-schema.ts';
 
+export type ProfileAuthStatus = 'authenticated' | 'unauthenticated' | 'unknown';
+
 export interface DiscoveredWorkerProfile {
   id: string;
   engine: Engine;
   hasLogin: boolean;
+  authStatus: ProfileAuthStatus;
+  canAttempt: boolean;
   local: boolean;
   label: string | null;
   model: string;
@@ -79,6 +85,8 @@ export interface WorkerPoolSettingsDeps {
   sidecarAudit?: SidecarAuditService;
   notify?: (id: string, list?: boolean, catalog?: boolean) => void;
   shuttingDown?: () => boolean;
+  renameFn?: typeof fs.renameSync;
+  retryDelayMs?: number;
 }
 
 export interface WorkerPoolSettingsUpdateRequest {
@@ -92,6 +100,7 @@ export interface WorkerPoolSettingsUpdateResult {
   appliedLive: true;
   persisted: boolean;
   restartRequired: false;
+  warnings?: string[];
   settings: WorkerPoolSettingsSnapshot;
 }
 
@@ -106,10 +115,22 @@ function stripUtf8Bom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
+function makeShutdownError(): Error {
+  return Object.assign(new Error('Manager is shutting down; settings cannot be modified.'), {
+    status: 503,
+    code: 'MANAGER_SHUTTING_DOWN',
+    notAccepted: true,
+  });
+}
+
+/**
+ * Normalizes effective worker pool settings while strictly preserving configured profile
+ * insertion order (used by worker-pool-scheduler as final tie-break order) and disallowed order.
+ */
 function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): NormalizedWorkerPoolSettings {
   const profiles: Record<string, WorkerPoolProfileConfig> = {};
   if (raw?.profiles) {
-    for (const key of Object.keys(raw.profiles).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))) {
+    for (const key of Object.keys(raw.profiles)) {
       const p = raw.profiles[key];
       profiles[key] = {
         enabled: Boolean(p.enabled),
@@ -121,9 +142,14 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
       };
     }
   }
-  const disallowedProfiles = Array.from(
-    new Set((raw?.disallowedProfiles || []).map((x) => x.trim()).filter(Boolean)),
-  ).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+  const seenDisallowed = new Set<string>();
+  const disallowedProfiles: string[] = [];
+  for (const item of raw?.disallowedProfiles || []) {
+    const trimmed = item.trim();
+    if (!trimmed || seenDisallowed.has(trimmed)) continue;
+    seenDisallowed.add(trimmed);
+    disallowedProfiles.push(trimmed);
+  }
 
   return {
     enabled: Boolean(raw?.enabled),
@@ -220,53 +246,13 @@ function serializeForPath<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-async function acquireExclusiveConfigLock(configFile: string): Promise<{ release: () => void }> {
-  const target = path.resolve(configFile);
-  const lockPath = `${target}.lock`;
-  let fd: number | null = null;
-  for (let attempt = 0; attempt < 6; attempt++) {
-    try {
-      fd = fs.openSync(lockPath, 'wx');
-      break;
-    } catch (err: any) {
-      if (err?.code === 'EEXIST' || err?.code === 'EPERM' || err?.code === 'EBUSY') {
-        if (attempt < 5) {
-          await new Promise((r) => setTimeout(r, 50));
-          continue;
-        }
-        throw Object.assign(
-          new Error('config.json is currently locked by another update. Retry in a moment.'),
-          { status: 409, code: 'CONFIG_LOCK_BUSY', notAccepted: true },
-        );
-      }
-      throw err;
-    }
-  }
-  if (fd === null) {
-    throw Object.assign(
-      new Error('Could not acquire config.json lock.'),
-      { status: 409, code: 'CONFIG_LOCK_BUSY', notAccepted: true },
-    );
-  }
-  let released = false;
-  return {
-    release: () => {
-      if (released) return;
-      released = true;
-      try {
-        fs.closeSync(fd!);
-      } catch {}
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {}
-    },
-  };
-}
-
-async function writeAtomicUtf8NoBom(targetFile: string, content: string): Promise<void> {
+function writeTempUtf8NoBomSync(targetFile: string, content: string): string {
   const target = path.resolve(targetFile);
-  const tempPath = `${target}.${randomUUID().replace(/-/g, '')}.next`;
+  const tempPath = `${target}.${process.pid}.${randomUUID().replace(/-/g, '').slice(0, 12)}.next`;
   const bytes = Buffer.from(content, 'utf8');
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    throw new Error('Unexpected UTF-8 BOM while saving config.json');
+  }
   let ownedTemp = false;
   let fd: number | null = null;
   try {
@@ -281,24 +267,8 @@ async function writeAtomicUtf8NoBom(targetFile: string, content: string): Promis
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
-
-    let lastRenameErr: unknown = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        fs.renameSync(tempPath, target);
-        ownedTemp = false;
-        lastRenameErr = null;
-        break;
-      } catch (err: any) {
-        lastRenameErr = err;
-        if ((err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < 3) {
-          await new Promise((r) => setTimeout(r, 35 * (attempt + 1)));
-          continue;
-        }
-        throw err;
-      }
-    }
-    if (lastRenameErr) throw lastRenameErr;
+    ownedTemp = false;
+    return tempPath;
   } finally {
     if (fd !== null) {
       try {
@@ -342,14 +312,19 @@ export function readWorkerPoolSettingsSnapshot(deps: WorkerPoolSettingsDeps): Wo
           writable = false;
           writableReason = 'config.json root must be a JSON object.';
         } else {
-          writable = true;
-          persistedToFile = true;
           const diskWp = parsed.workerPool !== undefined
-            ? normalizeEffectiveWorkerPool(validateWorkerPoolConfig(parsed.workerPool))
+            ? normalizeEffectiveWorkerPool(
+                validateWorkerPoolConfig(parsed.workerPool, {
+                  strictUnknownKeys: true,
+                  rejectOverlap: true,
+                }),
+              )
             : normalizeEffectiveWorkerPool(undefined);
           const diskAuditMax = parsed.auditMaxConcurrentGlobal !== undefined
             ? validateAuditMaxConcurrentGlobal(parsed.auditMaxConcurrentGlobal)
             : DEFAULT_AUDIT_MAX_CONCURRENT_GLOBAL;
+          writable = true;
+          persistedToFile = true;
           const liveDigest = canonicalSettingsDigest(effectiveWorkerPool, effectiveAuditMax);
           const diskDigest = canonicalSettingsDigest(diskWp, diskAuditMax);
           if (liveDigest !== diskDigest) {
@@ -377,15 +352,25 @@ export function readWorkerPoolSettingsSnapshot(deps: WorkerPoolSettingsDeps): Wo
   try {
     discoveredProfiles = deps
       .allProfiles()
-      .map((p) => ({
-        id: p.id,
-        engine: p.engine,
-        hasLogin: Boolean(p.hasLogin),
-        local: Boolean(p.local),
-        label: p.label ?? null,
-        model: p.model || '',
-        effort: p.effort || '',
-      }))
+      .map((p) => {
+        const authStatus: ProfileAuthStatus =
+          p.authStatus === 'unknown'
+            ? 'unknown'
+            : p.hasLogin
+              ? 'authenticated'
+              : 'unauthenticated';
+        return {
+          id: p.id,
+          engine: p.engine,
+          hasLogin: Boolean(p.hasLogin),
+          authStatus,
+          canAttempt: profileCanAttempt(p),
+          local: Boolean(p.local),
+          label: p.label ?? null,
+          model: p.model || '',
+          effort: p.effort || '',
+        };
+      })
       .sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
   } catch {
     discoveredProfiles = [];
@@ -423,11 +408,7 @@ export async function applyWorkerPoolSettingsUpdate(
   payload: unknown,
 ): Promise<WorkerPoolSettingsUpdateResult> {
   if (deps.shuttingDown?.()) {
-    throw Object.assign(new Error('Manager is shutting down; settings cannot be modified.'), {
-      status: 503,
-      code: 'MANAGER_SHUTTING_DOWN',
-      notAccepted: true,
-    });
+    throw makeShutdownError();
   }
 
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -459,12 +440,19 @@ export async function applyWorkerPoolSettingsUpdate(
 
   let validatedWorkerPool: WorkerPoolConfig;
   let validatedAuditMax: number;
+  let normalizedWorkerPool: NormalizedWorkerPoolSettings;
   try {
     validatedWorkerPool = validateWorkerPoolConfig(req.workerPool, {
       strictUnknownKeys: true,
       rejectOverlap: true,
     });
     validatedAuditMax = validateAuditMaxConcurrentGlobal(req.auditMaxConcurrentGlobal);
+    normalizedWorkerPool = normalizeEffectiveWorkerPool(validatedWorkerPool);
+    // Validate the complete materialized configuration (with defaults applied) before persisting or hot-applying.
+    validateWorkerPoolConfig(normalizedWorkerPool, {
+      strictUnknownKeys: true,
+      rejectOverlap: true,
+    });
   } catch (err: any) {
     throw Object.assign(new Error(String(err?.message || err)), {
       status: 400,
@@ -473,87 +461,197 @@ export async function applyWorkerPoolSettingsUpdate(
     });
   }
 
-  const normalizedWorkerPool = normalizeEffectiveWorkerPool(validatedWorkerPool);
   const configFile = getLoadedConfigFile(deps.cfg);
   const lockKey = configFile ? path.resolve(configFile).toLowerCase() : '__inmem__';
 
   return serializeForPath(lockKey, async () => {
     if (deps.shuttingDown?.()) {
-      throw Object.assign(new Error('Manager is shutting down; settings cannot be modified.'), {
-        status: 503,
-        code: 'MANAGER_SHUTTING_DOWN',
-        notAccepted: true,
-      });
+      throw makeShutdownError();
     }
 
     let persisted = false;
 
     if (configFile) {
-      const preCheck = checkRegularConfigFile(configFile);
-      if (!preCheck.ok) {
-        throw Object.assign(new Error(preCheck.reason), {
-          status: preCheck.status,
-          code: preCheck.code,
-          notAccepted: true,
-        });
-      }
+      const renameFn = typeof deps.renameFn === 'function' ? deps.renameFn : fs.renameSync;
+      const maxLockAttempts = 6;
+      const maxRenameAttempts = 4;
+      let lockAttempt = 0;
+      let renameAttempt = 0;
+      let committed = false;
 
-      const lock = await acquireExclusiveConfigLock(configFile);
-      try {
-        const insideCheck = checkRegularConfigFile(configFile);
-        if (!insideCheck.ok) {
-          throw Object.assign(new Error(insideCheck.reason), {
-            status: insideCheck.status,
-            code: insideCheck.code,
+      while (!committed) {
+        if (deps.shuttingDown?.()) {
+          throw makeShutdownError();
+        }
+
+        const preCheck = checkRegularConfigFile(configFile);
+        if (!preCheck.ok) {
+          throw Object.assign(new Error(preCheck.reason), {
+            status: preCheck.status,
+            code: preCheck.code,
             notAccepted: true,
           });
         }
 
-        const liveBytes = fs.readFileSync(configFile);
-        const liveSha = sha256Hex(liveBytes);
-        if (liveSha !== expectedSha.toLowerCase()) {
-          const fresh = readWorkerPoolSettingsSnapshot(deps);
-          throw Object.assign(
-            new Error('config.json changed on disk since this dialog was loaded. Reload the latest settings before saving.'),
-            {
-              status: 409,
-              code: 'CONFIG_CAS_CONFLICT',
-              notAccepted: true,
-              settings: fresh,
-            },
-          );
-        }
+        let retryReason: 'lock_busy' | 'rename_busy' | null = null;
+        let retryErr: unknown = null;
 
-        let liveObj: any;
         try {
-          liveObj = JSON.parse(stripUtf8Bom(liveBytes.toString('utf8')));
-        } catch (err: any) {
-          throw Object.assign(
-            new Error(`config.json on disk is not valid JSON: ${String(err?.message || err)}`),
-            {
-              status: 409,
-              code: 'CONFIG_FILE_UNSAFE',
-              notAccepted: true,
-            },
-          );
-        }
-        if (!liveObj || typeof liveObj !== 'object' || Array.isArray(liveObj)) {
-          throw Object.assign(new Error('config.json root must be a JSON object.'), {
-            status: 409,
-            code: 'CONFIG_FILE_UNSAFE',
-            notAccepted: true,
+          withConfigLock(configFile, () => {
+            if (deps.shuttingDown?.()) {
+              throw makeShutdownError();
+            }
+
+            const insideCheck = checkRegularConfigFile(configFile);
+            if (!insideCheck.ok) {
+              throw Object.assign(new Error(insideCheck.reason), {
+                status: insideCheck.status,
+                code: insideCheck.code,
+                notAccepted: true,
+              });
+            }
+
+            const liveBytes = fs.readFileSync(configFile);
+            const liveSha = sha256Hex(liveBytes);
+            if (liveSha !== expectedSha.toLowerCase()) {
+              const fresh = readWorkerPoolSettingsSnapshot(deps);
+              throw Object.assign(
+                new Error('config.json changed on disk since this dialog was loaded. Reload the latest settings before saving.'),
+                {
+                  status: 409,
+                  code: 'CONFIG_CAS_CONFLICT',
+                  notAccepted: true,
+                  settings: fresh,
+                },
+              );
+            }
+
+            let liveObj: any;
+            try {
+              liveObj = JSON.parse(stripUtf8Bom(liveBytes.toString('utf8')));
+            } catch (err: any) {
+              throw Object.assign(
+                new Error(`config.json on disk is not valid JSON: ${String(err?.message || err)}`),
+                {
+                  status: 409,
+                  code: 'CONFIG_FILE_UNSAFE',
+                  notAccepted: true,
+                },
+              );
+            }
+            if (!liveObj || typeof liveObj !== 'object' || Array.isArray(liveObj)) {
+              throw Object.assign(new Error('config.json root must be a JSON object.'), {
+                status: 409,
+                code: 'CONFIG_FILE_UNSAFE',
+                notAccepted: true,
+              });
+            }
+
+            if (liveObj.workerPool !== undefined) {
+              try {
+                validateWorkerPoolConfig(liveObj.workerPool, {
+                  strictUnknownKeys: true,
+                  rejectOverlap: true,
+                });
+              } catch (err: any) {
+                throw Object.assign(
+                  new Error(
+                    `Existing workerPool in config.json failed strict validation and cannot be overwritten automatically: ${String(err?.message || err)}`,
+                  ),
+                  {
+                    status: 409,
+                    code: 'CONFIG_FILE_UNSAFE',
+                    notAccepted: true,
+                  },
+                );
+              }
+            }
+            if (liveObj.auditMaxConcurrentGlobal !== undefined) {
+              try {
+                validateAuditMaxConcurrentGlobal(liveObj.auditMaxConcurrentGlobal);
+              } catch (err: any) {
+                throw Object.assign(
+                  new Error(
+                    `Existing auditMaxConcurrentGlobal in config.json failed strict validation: ${String(err?.message || err)}`,
+                  ),
+                  {
+                    status: 409,
+                    code: 'CONFIG_FILE_UNSAFE',
+                    notAccepted: true,
+                  },
+                );
+              }
+            }
+
+            liveObj.auditMaxConcurrentGlobal = validatedAuditMax;
+            liveObj.workerPool = normalizedWorkerPool;
+
+            if (deps.shuttingDown?.()) {
+              throw makeShutdownError();
+            }
+
+            const tempPath = writeTempUtf8NoBomSync(configFile, `${JSON.stringify(liveObj, null, 2)}\n`);
+            try {
+              renameFn(tempPath, path.resolve(configFile));
+            } catch (err: any) {
+              try {
+                fs.unlinkSync(tempPath);
+              } catch {}
+              if (err?.code === 'EPERM' || err?.code === 'EBUSY') {
+                retryReason = 'rename_busy';
+                retryErr = err;
+                return;
+              }
+              throw err;
+            }
+
+            // Synchronous in-memory commit in the same uninterrupted section as disk publication.
+            deps.cfg.workerPool = structuredClone(normalizedWorkerPool);
+            deps.cfg.auditMaxConcurrentGlobal = validatedAuditMax;
+            deps.sidecarAudit?.setMaxConcurrentGlobal(validatedAuditMax);
+            persisted = true;
+            committed = true;
           });
+        } catch (err: any) {
+          if (err?.code === 'CONFIG_LOCK_BUSY') {
+            const isForeign = /foreign/i.test(String(err?.message || ''));
+            if (!isForeign && lockAttempt + 1 < maxLockAttempts) {
+              retryReason = 'lock_busy';
+              retryErr = err;
+            } else {
+              throw Object.assign(err, {
+                status: 409,
+                code: 'CONFIG_LOCK_BUSY',
+                notAccepted: true,
+              });
+            }
+          } else {
+            throw err;
+          }
         }
 
-        liveObj.auditMaxConcurrentGlobal = validatedAuditMax;
-        liveObj.workerPool = normalizedWorkerPool;
+        if (committed) break;
 
-        await writeAtomicUtf8NoBom(configFile, `${JSON.stringify(liveObj, null, 2)}\n`);
-        persisted = true;
-      } finally {
-        lock.release();
+        if (retryReason === 'lock_busy') {
+          lockAttempt++;
+          const delay = deps.retryDelayMs !== undefined ? deps.retryDelayMs : 50;
+          await new Promise((r) => setTimeout(r, delay));
+          continue;
+        }
+        if (retryReason === 'rename_busy') {
+          renameAttempt++;
+          if (renameAttempt >= maxRenameAttempts) {
+            throw retryErr;
+          }
+          const delay = deps.retryDelayMs !== undefined ? deps.retryDelayMs : 35 * renameAttempt;
+          await new Promise((r) => setTimeout(r, delay));
+          continue;
+        }
       }
     } else if (deps.cfg.testMode) {
+      if (deps.shuttingDown?.()) {
+        throw makeShutdownError();
+      }
       const curWp = normalizeEffectiveWorkerPool(deps.cfg.workerPool);
       const curAuditMax =
         deps.sidecarAudit?.getMaxConcurrentGlobal() ??
@@ -572,6 +670,9 @@ export async function applyWorkerPoolSettingsUpdate(
           },
         );
       }
+      deps.cfg.workerPool = structuredClone(normalizedWorkerPool);
+      deps.cfg.auditMaxConcurrentGlobal = validatedAuditMax;
+      deps.sidecarAudit?.setMaxConcurrentGlobal(validatedAuditMax);
       persisted = false;
     } else {
       throw Object.assign(new Error('Active config.json path is unavailable; cannot persist settings.'), {
@@ -581,11 +682,17 @@ export async function applyWorkerPoolSettingsUpdate(
       });
     }
 
-    // Hot-apply into the running manager ONLY AFTER atomic persistence succeeds!
-    deps.cfg.workerPool = structuredClone(normalizedWorkerPool);
-    deps.cfg.auditMaxConcurrentGlobal = validatedAuditMax;
-    deps.sidecarAudit?.setMaxConcurrentGlobal(validatedAuditMax);
-    deps.workerPool?.applyConfigChanged();
+    const warnings: string[] = [];
+    if (!deps.shuttingDown?.()) {
+      try {
+        const drain = deps.workerPool?.applyConfigChanged();
+        if (drain?.warning) {
+          warnings.push(drain.warning);
+        }
+      } catch (err: any) {
+        warnings.push(String(err?.message || err));
+      }
+    }
     try {
       deps.notify?.('', false, true);
     } catch {}
@@ -595,6 +702,7 @@ export async function applyWorkerPoolSettingsUpdate(
       appliedLive: true,
       persisted,
       restartRequired: false,
+      ...(warnings.length > 0 ? { warnings } : {}),
       settings: readWorkerPoolSettingsSnapshot(deps),
     };
   });

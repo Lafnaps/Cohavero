@@ -811,7 +811,8 @@ export async function handleManagerWorkspaceRoute(
   if (
     state.shuttingDown &&
     req.method === "POST" &&
-    !(url.pathname === "/internal/backup" && backupScheduler.busy)
+    !(url.pathname === "/internal/backup" && backupScheduler.busy) &&
+    url.pathname !== "/api/worker-pool/settings"
   )
     throw Error("Manager is shutting down");
 
@@ -1278,8 +1279,25 @@ export async function handleManagerWorkspaceRoute(
   }
 
   if (req.method === "POST" && url.pathname === "/api/worker-pool/settings") {
-    const data = await body(req);
+    state.activeSettingsOps = (state.activeSettingsOps || 0) + 1;
     try {
+      if (state.shuttingDown) {
+        json(res, 503, {
+          error: "Manager is shutting down; settings cannot be modified.",
+          code: "MANAGER_SHUTTING_DOWN",
+          notAccepted: true,
+        });
+        return true;
+      }
+      const data = await body(req);
+      if (state.shuttingDown) {
+        json(res, 503, {
+          error: "Manager is shutting down; settings cannot be modified.",
+          code: "MANAGER_SHUTTING_DOWN",
+          notAccepted: true,
+        });
+        return true;
+      }
       const updated = await applyWorkerPoolSettingsUpdate(
         {
           cfg,
@@ -1293,13 +1311,34 @@ export async function handleManagerWorkspaceRoute(
       );
       json(res, 200, updated);
     } catch (err: any) {
-      const status = typeof err?.status === "number" ? err.status : 500;
+      const shutdownErr =
+        state.shuttingDown ||
+        err?.code === "MANAGER_SHUTTING_DOWN" ||
+        /manager is shutting down/i.test(String(err?.message || ""));
+      if (shutdownErr) {
+        json(res, 503, {
+          error: "Manager is shutting down; settings cannot be modified.",
+          code: "MANAGER_SHUTTING_DOWN",
+          notAccepted: true,
+        });
+        return true;
+      }
+      const status =
+        Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599
+          ? err.status
+          : err?.code === "ERR_BODY_TOO_LARGE"
+            ? 413
+            : err instanceof SyntaxError
+              ? 400
+              : 500;
       json(res, status, {
         error: String(err?.message || err),
         ...(err?.code ? { code: err.code } : {}),
-        ...(err?.notAccepted ? { notAccepted: true } : {}),
+        ...(err?.notAccepted || status < 500 ? { notAccepted: true } : {}),
         ...(err?.settings ? { settings: err.settings } : {}),
       });
+    } finally {
+      state.activeSettingsOps = Math.max(0, (state.activeSettingsOps || 1) - 1);
     }
     return true;
   }

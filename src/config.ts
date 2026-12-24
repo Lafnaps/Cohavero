@@ -4,6 +4,10 @@ import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from 'node:url';
+import {
+  DEFAULT_SPAWN_JITTER_MAX_MS,
+  DEFAULT_SPAWN_JITTER_MIN_MS,
+} from './worker-pool-schema.ts';
 export interface BackupNativeSource {
   hostId: string;
   installationId: string;
@@ -175,11 +179,13 @@ export function validateWorkerPoolConfig(
   raw: unknown,
   options: { strictUnknownKeys?: boolean; rejectOverlap?: boolean } = {},
 ): WorkerPoolConfig {
+  const strictUnknownKeys = options.strictUnknownKeys ?? true;
+  const rejectOverlap = options.rejectOverlap ?? true;
   const wp = raw as any;
   if (!wp || typeof wp !== 'object' || Array.isArray(wp)) {
     throw Error('workerPool must be an object');
   }
-  if (options.strictUnknownKeys) {
+  if (strictUnknownKeys) {
     for (const key of Object.keys(wp)) {
       if (!WORKER_POOL_ALLOWED_KEYS.has(key)) {
         throw Error(`Unknown workerPool setting: ${key}`);
@@ -213,7 +219,9 @@ export function validateWorkerPoolConfig(
   ) {
     throw Error('workerPool.spawnJitterMaxMs must be an integer between 0 and 60000');
   }
-  if (wp.spawnJitterMinMs !== undefined && wp.spawnJitterMaxMs !== undefined && wp.spawnJitterMinMs > wp.spawnJitterMaxMs) {
+  const effectiveJitterMin = wp.spawnJitterMinMs ?? DEFAULT_SPAWN_JITTER_MIN_MS;
+  const effectiveJitterMax = wp.spawnJitterMaxMs ?? DEFAULT_SPAWN_JITTER_MAX_MS;
+  if (effectiveJitterMin > effectiveJitterMax) {
     throw Error('workerPool.spawnJitterMinMs cannot exceed workerPool.spawnJitterMaxMs');
   }
 
@@ -232,10 +240,11 @@ export function validateWorkerPoolConfig(
       if (!trimmed || trimmed.length > 128 || /[\x00-\x1f\x7f]/.test(trimmed) || FORBIDDEN_OBJECT_KEYS.has(trimmed)) {
         throw Error('workerPool.disallowedProfiles must contain valid non-empty profile IDs');
       }
-      if (!seenDisallowed.has(trimmed)) {
-        seenDisallowed.add(trimmed);
-        normalizedDisallowed.push(trimmed);
+      if (seenDisallowed.has(trimmed)) {
+        throw Error(`Duplicate profile ID in workerPool.disallowedProfiles: ${trimmed}`);
       }
+      seenDisallowed.add(trimmed);
+      normalizedDisallowed.push(trimmed);
     }
   }
 
@@ -257,7 +266,7 @@ export function validateWorkerPoolConfig(
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
         throw Error(`workerPool.profiles[${profileId}] must be an object`);
       }
-      if (options.strictUnknownKeys) {
+      if (strictUnknownKeys) {
         for (const k of Object.keys(entry)) {
           if (!WORKER_POOL_PROFILE_ALLOWED_KEYS.has(k)) {
             throw Error(`Unknown field in workerPool.profiles[${profileId}]: ${k}`);
@@ -301,7 +310,7 @@ export function validateWorkerPoolConfig(
     }
   }
 
-  if (options.rejectOverlap && normalizedProfiles && normalizedDisallowed) {
+  if (rejectOverlap && normalizedProfiles && normalizedDisallowed) {
     const disallowedSet = new Set(normalizedDisallowed);
     for (const [pid, entry] of Object.entries(normalizedProfiles)) {
       if (entry.enabled && disallowedSet.has(pid)) {

@@ -42,6 +42,7 @@ export interface ManagerRuntimeState {
   backupRunning: boolean;
   handoverFrozen: boolean;
   activeStorageOps?: number;
+  activeSettingsOps?: number;
   summaryListVersion: number;
   summaryListCache: {version: number; at: number; value: any[]} | null;
   notificationSeq: number;

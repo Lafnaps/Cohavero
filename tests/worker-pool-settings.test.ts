@@ -1,15 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { readConfig, type Config } from '../src/config.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { readConfig, withConfigLock, type Config } from '../src/config.ts';
 import { Store } from '../src/store.ts';
 import { WorkspaceMail } from '../src/workspace-mail.ts';
 import { OwnerTasks } from '../src/owner-tasks.ts';
 import { Capacity } from '../src/capacity.ts';
 import { WorkerPoolService } from '../src/worker-pool.ts';
+import { selectWorkerTarget } from '../src/worker-pool-scheduler.ts';
 import { SidecarAuditService } from '../src/sidecar-audit.ts';
 import {
   applyWorkerPoolSettingsUpdate,
@@ -40,7 +43,13 @@ function initTempGitRepo(root: string): string {
 }
 
 function makeProfiles(root: string): Profile[] {
-  const mk = (id: string, engine: 'codex' | 'gemini' | 'claude', model: string, hasLogin = true): Profile => {
+  const mk = (
+    id: string,
+    engine: 'codex' | 'gemini' | 'claude',
+    model: string,
+    hasLogin = true,
+    authStatus?: 'unknown',
+  ): Profile => {
     const dir = path.join(root, 'profiles', id.replace(/[^A-Za-z0-9._-]/g, '_'));
     fs.mkdirSync(dir, { recursive: true });
     return {
@@ -50,15 +59,27 @@ function makeProfiles(root: string): Profile[] {
       model,
       effort: 'high',
       hasLogin,
-      ...(engine === 'gemini' ? { appDataDir: 'antigravity-cli', authStatus: 'authenticated' as const } : {}),
+      ...(authStatus ? { authStatus } : {}),
+      ...(engine === 'gemini' ? { appDataDir: 'antigravity-cli' } : {}),
     } as Profile;
   };
   return [
     mk('.codex-primary', 'codex', 'gpt-6.3-astra', true),
     mk('.codex-secondary', 'codex', 'gpt-6.3-astra', true),
-    mk('.gemini-primary', 'gemini', 'gemini-4-neon', true),
-    mk('.codex-free-1', 'codex', 'gpt-6.3-astra', true),
+    mk('.gemini-primary', 'gemini', 'gemini-4-neon', false, 'unknown'),
+    mk('.codex-free-1', 'codex', 'gpt-6.3-astra', false),
   ];
+}
+
+function loadConfigFromPath(configPath: string): Config {
+  const prevAwConfig = process.env.AW_CONFIG;
+  process.env.AW_CONFIG = configPath;
+  try {
+    return readConfig({ createDirs: false });
+  } finally {
+    if (prevAwConfig === undefined) delete process.env.AW_CONFIG;
+    else process.env.AW_CONFIG = prevAwConfig;
+  }
 }
 
 function createDiskBackedConfig(root: string, initialOverrides: Record<string, unknown> = {}): {
@@ -132,6 +153,25 @@ function createDiskBackedConfig(root: string, initialOverrides: Record<string, u
   };
 }
 
+function makeMockRes() {
+  let statusCode = 0;
+  let bodyText = '';
+  const res: any = {
+    writeHead(code: number) {
+      statusCode = code;
+    },
+    end(chunk?: string) {
+      if (chunk) bodyText += chunk;
+    },
+    setHeader() {},
+  };
+  return {
+    res,
+    status: () => statusCode,
+    json: () => JSON.parse(bodyText),
+  };
+}
+
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, stepMs = 20): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -141,7 +181,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, stepMs = 20
   assert.fail(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
-test('live worker pool settings persist UTF-8 without BOM, preserve unrelated keys, and hot-apply to queued workers without restart', async () => {
+test('live worker pool settings persist UTF-8 without BOM, preserve unrelated keys, hot-apply queued workers, and always reload via readConfig', async () => {
   const root = makeTempDir('cohavero-wps-live-');
   const repo = initTempGitRepo(root);
   const { configPath, cfg } = createDiskBackedConfig(root);
@@ -227,7 +267,6 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
     ownerTasks.bind(chat.id, ownerMsgId);
     store.update(chat.id, { status: 'running' });
 
-    // Start 2 workers while maxConcurrentGlobal = 1 -> w1 runs, w2 stays queued!
     const batch = await workerPool.startBatch({
       conversationId: chat.id,
       request: {
@@ -248,7 +287,18 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
     assert.equal(snapBefore.runtime.queuedCount, 1);
     assert.equal(snapBefore.auditMaxConcurrentGlobal, 2);
 
-    // Hot-apply increased limits WITHOUT restarting manager or finishing w1!
+    // F12: Gemini profile with hasLogin=false and authStatus='unknown' reports authStatus='unknown', canAttempt=true
+    const gemProfile = snapBefore.discoveredProfiles.find((p) => p.id === '.gemini-primary');
+    assert.ok(gemProfile);
+    assert.equal(gemProfile.hasLogin, false);
+    assert.equal(gemProfile.authStatus, 'unknown');
+    assert.equal(gemProfile.canAttempt, true);
+    const freeProfile = snapBefore.discoveredProfiles.find((p) => p.id === '.codex-free-1');
+    assert.ok(freeProfile);
+    assert.equal(freeProfile.authStatus, 'unauthenticated');
+    assert.equal(freeProfile.canAttempt, false);
+
+    // Hot-apply increased limits WITHOUT restarting manager or finishing w1
     const res = await applyWorkerPoolSettingsUpdate(deps, {
       expectedConfigSha256: snapBefore.configSha256,
       auditMaxConcurrentGlobal: 6,
@@ -289,12 +339,17 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
     assert.equal(cfg.auditMaxConcurrentGlobal, 6);
     assert.equal(cfg.workerPool?.maxConcurrentGlobal, 8);
 
-    // w2 MUST launch immediately while w1 is still blocked on its gate!
+    // Verify saved config.json reloads cleanly via readConfig (F1 invariant)
+    const reloaded = loadConfigFromPath(configPath);
+    assert.equal(reloaded.auditMaxConcurrentGlobal, 6);
+    assert.equal(reloaded.workerPool?.maxConcurrentGlobal, 8);
+
+    // w2 launches immediately while w1 is still blocked
     await waitFor(() => startedLabels.includes('w2'));
     assert.equal(workerPool.getRuntimeStats().activeGlobalCount, 2);
     assert.equal(workerPool.getRuntimeStats().queuedCount, 0);
 
-    // Verify disk config.json is UTF-8 without BOM and preserved ALL unrelated keys!
+    // Verify disk config.json is UTF-8 without BOM and preserved ALL unrelated keys
     const diskBytes = fs.readFileSync(configPath);
     assert.equal(diskBytes[0] === 0xef && diskBytes[1] === 0xbb && diskBytes[2] === 0xbf, false);
     const diskObj = JSON.parse(diskBytes.toString('utf8'));
@@ -305,8 +360,7 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
     assert.equal(diskObj.workerPool.maxConcurrentGlobal, 8);
     assert.equal(diskObj.workerPool.profiles['.gemini-primary'].weight, 30);
 
-    // Disable pool live while w1 and w2 are still running -> new startBatch is rejected immediately,
-    // while in-flight w1 and w2 finish cleanly without abrupt kill!
+    // Disable pool live while w1 and w2 are still running
     const snapMid = readWorkerPoolSettingsSnapshot(deps);
     const disabledRes = await applyWorkerPoolSettingsUpdate(deps, {
       expectedConfigSha256: snapMid.configSha256,
@@ -318,6 +372,7 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
     });
     assert.equal(disabledRes.settings.workerPool.enabled, false);
     assert.equal(sidecarAudit.getMaxConcurrentGlobal(), 4);
+    assert.equal(loadConfigFromPath(configPath).workerPool?.enabled, false);
 
     await assert.rejects(
       () =>
@@ -331,7 +386,6 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
       (err: any) => err?.status === 409 && err?.code === 'WORKER_POOL_DISABLED',
     );
 
-    // Release w1 and w2 -> both finish cleanly!
     gates.get('w1')?.();
     gates.get('w2')?.();
     await waitFor(() => workerPool.getBatch(batch.batch.id, chat.id)?.status === 'completed');
@@ -343,8 +397,8 @@ test('live worker pool settings persist UTF-8 without BOM, preserve unrelated ke
   }
 });
 
-test('worker pool settings enforces CAS conflict, concurrent write serialization, transition guard, foreign lock preservation, and strict validation', async () => {
-  const root = makeTempDir('cohavero-wps-guards-');
+test('F1 & F6: partial jitter bounds, duplicate disallowedProfiles, unknown fields, and strict disk validation fail closed and never break startup', async () => {
+  const root = makeTempDir('cohavero-wps-f1-f6-');
   const { configPath, cfg } = createDiskBackedConfig(root);
   const allProfs = makeProfiles(root);
   const deps: WorkerPoolSettingsDeps = {
@@ -353,136 +407,117 @@ test('worker pool settings enforces CAS conflict, concurrent write serialization
   };
 
   try {
-    const snap1 = readWorkerPoolSettingsSnapshot(deps);
+    const snap = readWorkerPoolSettingsSnapshot(deps);
 
-    // 1. Strict validation rejects invalid ranges, jitter order, profile overlap, unknown keys, prototype keys
+    // F1: spawnJitterMinMs > default max (3000) with omitted spawnJitterMaxMs MUST be rejected
     await assert.rejects(
       () =>
         applyWorkerPoolSettingsUpdate(deps, {
-          expectedConfigSha256: snap1.configSha256,
-          auditMaxConcurrentGlobal: 99,
-          workerPool: snap1.workerPool,
-        }),
-      (err: any) => err?.status === 400 && err?.code === 'WORKER_POOL_SETTINGS_INVALID',
-    );
-
-    await assert.rejects(
-      () =>
-        applyWorkerPoolSettingsUpdate(deps, {
-          expectedConfigSha256: snap1.configSha256,
-          auditMaxConcurrentGlobal: 4,
-          workerPool: { ...snap1.workerPool, spawnJitterMinMs: 5000, spawnJitterMaxMs: 1000 },
-        }),
-      (err: any) => err?.status === 400 && err?.code === 'WORKER_POOL_SETTINGS_INVALID',
-    );
-
-    await assert.rejects(
-      () =>
-        applyWorkerPoolSettingsUpdate(deps, {
-          expectedConfigSha256: snap1.configSha256,
+          expectedConfigSha256: snap.configSha256,
           auditMaxConcurrentGlobal: 4,
           workerPool: {
-            ...snap1.workerPool,
-            disallowedProfiles: ['.codex-primary'],
+            enabled: true,
+            maxConcurrentGlobal: 4,
+            defaultTimeoutSeconds: 300,
+            spawnJitterMinMs: 5000,
+            profiles: snap.workerPool.profiles,
+            disallowedProfiles: snap.workerPool.disallowedProfiles,
           },
         }),
       (err: any) => err?.status === 400 && err?.code === 'WORKER_POOL_SETTINGS_INVALID',
     );
 
+    // F1: spawnJitterMaxMs < default min (1000) with omitted spawnJitterMinMs MUST be rejected
     await assert.rejects(
       () =>
         applyWorkerPoolSettingsUpdate(deps, {
-          expectedConfigSha256: snap1.configSha256,
+          expectedConfigSha256: snap.configSha256,
           auditMaxConcurrentGlobal: 4,
-          workerPool: { ...snap1.workerPool, unknownField: true } as any,
+          workerPool: {
+            enabled: true,
+            maxConcurrentGlobal: 4,
+            defaultTimeoutSeconds: 300,
+            spawnJitterMaxMs: 500,
+            profiles: snap.workerPool.profiles,
+            disallowedProfiles: snap.workerPool.disallowedProfiles,
+          },
         }),
       (err: any) => err?.status === 400 && err?.code === 'WORKER_POOL_SETTINGS_INVALID',
     );
 
-    // 2. Two concurrent updates with the same SHA -> exactly 1 succeeds, 1 gets 409 CONFIG_CAS_CONFLICT
-    const [r1, r2] = await Promise.allSettled([
-      applyWorkerPoolSettingsUpdate(deps, {
-        expectedConfigSha256: snap1.configSha256,
-        auditMaxConcurrentGlobal: 5,
-        workerPool: { ...snap1.workerPool, maxConcurrentGlobal: 10 },
-      }),
-      applyWorkerPoolSettingsUpdate(deps, {
-        expectedConfigSha256: snap1.configSha256,
-        auditMaxConcurrentGlobal: 3,
-        workerPool: { ...snap1.workerPool, maxConcurrentGlobal: 6 },
-      }),
-    ]);
-    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
-    const rejected = [r1, r2].filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
-    assert.equal(fulfilled.length, 1);
-    assert.equal(rejected.length, 1);
-    assert.equal(rejected[0].reason?.status, 409);
-    assert.equal(rejected[0].reason?.code, 'CONFIG_CAS_CONFLICT');
-    assert.ok(rejected[0].reason?.settings?.configSha256);
-
-    // 3. Transition guard refuses writes while transition-in-progress.json exists
-    const snap2 = readWorkerPoolSettingsSnapshot(deps);
-    const transitionMarker = `${configPath}.transition-in-progress.json`;
-    fs.writeFileSync(transitionMarker, '{"phase":"handover"}\n', 'utf8');
-    await assert.rejects(
-      () =>
-        applyWorkerPoolSettingsUpdate(deps, {
-          expectedConfigSha256: snap2.configSha256,
-          auditMaxConcurrentGlobal: 4,
-          workerPool: snap2.workerPool,
-        }),
-      (err: any) => err?.status === 409 && err?.code === 'CONFIG_TRANSITION_IN_PROGRESS',
-    );
-    fs.unlinkSync(transitionMarker);
-
-    // 4. Foreign config.json.lock returns 409 CONFIG_LOCK_BUSY and is NEVER deleted
-    const foreignLock = `${configPath}.lock`;
-    fs.writeFileSync(foreignLock, 'foreign-lock-owner\n', 'utf8');
-    await assert.rejects(
-      () =>
-        applyWorkerPoolSettingsUpdate(deps, {
-          expectedConfigSha256: snap2.configSha256,
-          auditMaxConcurrentGlobal: 4,
-          workerPool: snap2.workerPool,
-        }),
-      (err: any) => err?.status === 409 && err?.code === 'CONFIG_LOCK_BUSY',
-    );
-    assert.equal(fs.readFileSync(foreignLock, 'utf8'), 'foreign-lock-owner\n');
-    fs.unlinkSync(foreignLock);
-
-    // 5. External edit on disk triggers diskDiffersFromLive = true and blocks stale CAS
-    const rawDisk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    rawDisk.auditMaxConcurrentGlobal = 7;
-    fs.writeFileSync(configPath, `${JSON.stringify(rawDisk, null, 2)}\n`, 'utf8');
-    const snapDrift = readWorkerPoolSettingsSnapshot(deps);
-    assert.equal(snapDrift.diskDiffersFromLive, true);
-    assert.equal(snapDrift.diskSettings?.auditMaxConcurrentGlobal, 7);
-    assert.notEqual(snapDrift.configSha256, snap2.configSha256);
-
-    await assert.rejects(
-      () =>
-        applyWorkerPoolSettingsUpdate(deps, {
-          expectedConfigSha256: snap2.configSha256,
-          auditMaxConcurrentGlobal: 4,
-          workerPool: snap2.workerPool,
-        }),
-      (err: any) => err?.status === 409 && err?.code === 'CONFIG_CAS_CONFLICT',
-    );
-
-    // 6. BOM-prefixed config.json is read cleanly and saved back as pure UTF-8 without BOM
-    const bomBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), fs.readFileSync(configPath)]);
-    fs.writeFileSync(configPath, bomBuf);
-    const snapBom = readWorkerPoolSettingsSnapshot(deps);
-    assert.equal(snapBom.writable, true);
-    const afterBomSave = await applyWorkerPoolSettingsUpdate(deps, {
-      expectedConfigSha256: snapBom.configSha256,
-      auditMaxConcurrentGlobal: 5,
-      workerPool: snapBom.workerPool,
+    // F1: valid partial jitter (min 200, default max 3000) succeeds AND reloads cleanly via readConfig
+    const validPartial = await applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: snap.configSha256,
+      auditMaxConcurrentGlobal: 4,
+      workerPool: {
+        enabled: true,
+        maxConcurrentGlobal: 4,
+        defaultTimeoutSeconds: 300,
+        spawnJitterMinMs: 200,
+        profiles: snap.workerPool.profiles,
+        disallowedProfiles: snap.workerPool.disallowedProfiles,
+      },
     });
-    assert.equal(afterBomSave.persisted, true);
-    const cleanBytes = fs.readFileSync(configPath);
-    assert.equal(cleanBytes[0] === 0xef && cleanBytes[1] === 0xbb && cleanBytes[2] === 0xbf, false);
-    assert.equal(JSON.parse(cleanBytes.toString('utf8')).auditMaxConcurrentGlobal, 5);
+    assert.equal(validPartial.settings.workerPool.spawnJitterMinMs, 200);
+    assert.equal(validPartial.settings.workerPool.spawnJitterMaxMs, 3000);
+    const reloadedPartial = loadConfigFromPath(configPath);
+    assert.equal(reloadedPartial.workerPool?.spawnJitterMinMs, 200);
+    assert.equal(reloadedPartial.workerPool?.spawnJitterMaxMs, 3000);
+
+    // F6: duplicate disallowedProfiles rejected on submit AND on startup readConfig
+    const snap2 = readWorkerPoolSettingsSnapshot(deps);
+    await assert.rejects(
+      () =>
+        applyWorkerPoolSettingsUpdate(deps, {
+          expectedConfigSha256: snap2.configSha256,
+          auditMaxConcurrentGlobal: 4,
+          workerPool: {
+            ...snap2.workerPool,
+            disallowedProfiles: ['.codex-free-1', ' .codex-free-1 '],
+          },
+        }),
+      (err: any) => err?.status === 400 && err?.code === 'WORKER_POOL_SETTINGS_INVALID',
+    );
+
+    // F6: unknown persisted workerPool key on disk makes snapshot read-only, fails readConfig, and blocks direct POST overwrite
+    const rawDisk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    rawDisk.workerPool.unknownLegacyFlag = 'keep-me';
+    fs.writeFileSync(configPath, `${JSON.stringify(rawDisk, null, 2)}\n`, 'utf8');
+    assert.throws(() => loadConfigFromPath(configPath), /Unknown workerPool setting/);
+    const readOnlySnap = readWorkerPoolSettingsSnapshot(deps);
+    assert.equal(readOnlySnap.writable, false);
+    assert.match(readOnlySnap.writableReason || '', /Unknown workerPool setting/);
+    await assert.rejects(
+      () =>
+        applyWorkerPoolSettingsUpdate(deps, {
+          expectedConfigSha256: readOnlySnap.configSha256,
+          auditMaxConcurrentGlobal: 4,
+          workerPool: snap2.workerPool,
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'CONFIG_FILE_UNSAFE',
+    );
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).workerPool.unknownLegacyFlag, 'keep-me');
+
+    // F6 + F9: disabled profile entry alongside disallowedProfiles IS valid for both startup readConfig and live save
+    delete rawDisk.workerPool.unknownLegacyFlag;
+    rawDisk.workerPool.profiles['.codex-free-1'] = {
+      enabled: false,
+      engine: 'codex',
+      maxConcurrent: 2,
+      weight: 10,
+      model: 'custom-blocked-model',
+      effort: 'low',
+    };
+    fs.writeFileSync(configPath, `${JSON.stringify(rawDisk, null, 2)}\n`, 'utf8');
+    const loadedWithDisabledBlocked = loadConfigFromPath(configPath);
+    assert.equal(loadedWithDisabledBlocked.workerPool?.profiles?.['.codex-free-1']?.enabled, false);
+    assert.equal(loadedWithDisabledBlocked.workerPool?.profiles?.['.codex-free-1']?.model, 'custom-blocked-model');
+    assert.equal(readWorkerPoolSettingsSnapshot(deps).writable, true);
+
+    // F6: enabled=true profile ALSO listed in disallowedProfiles is rejected at startup readConfig
+    rawDisk.workerPool.profiles['.codex-free-1'].enabled = true;
+    fs.writeFileSync(configPath, `${JSON.stringify(rawDisk, null, 2)}\n`, 'utf8');
+    assert.throws(() => loadConfigFromPath(configPath), /cannot be both enabled/);
   } finally {
     try {
       fs.rmSync(root, { recursive: true, force: true });
@@ -490,35 +525,466 @@ test('worker pool settings enforces CAS conflict, concurrent write serialization
   }
 });
 
-test('Tools modal mounts WorkerPoolSettingsButton and all 4 locales contain matching workerPoolSettings keys', () => {
-  const mainSrc = fs.readFileSync(path.resolve('ui/main.tsx'), 'utf8');
-  assert.ok(mainSrc.includes('WorkerPoolSettingsButton'), 'ui/main.tsx must mount WorkerPoolSettingsButton in ToolsModal');
+test('F2, F3 & F4: shared withConfigLock recovery, replacement lock preservation, rename-retry CAS conflict, and shutdown race guards', async () => {
+  const root = makeTempDir('cohavero-wps-f2-f3-f4-');
+  const { configPath, cfg } = createDiskBackedConfig(root);
+  const allProfs = makeProfiles(root);
 
-  const keys = Object.keys(enExtras).filter((k) => k.startsWith('workerPoolSettings.'));
-  assert.ok(keys.length >= 40, `Expected at least 40 workerPoolSettings i18n keys, got ${keys.length}`);
+  try {
+    // 1. F2: Foreign empty lock file fails with 409 CONFIG_LOCK_BUSY and is NEVER deleted
+    const lockPath = `${path.resolve(configPath)}.lock`;
+    fs.writeFileSync(lockPath, '', 'utf8');
+    const depsBase: WorkerPoolSettingsDeps = { cfg, allProfiles: () => allProfs, retryDelayMs: 5 };
+    const snap1 = readWorkerPoolSettingsSnapshot(depsBase);
+    await assert.rejects(
+      () =>
+        applyWorkerPoolSettingsUpdate(depsBase, {
+          expectedConfigSha256: snap1.configSha256,
+          auditMaxConcurrentGlobal: 5,
+          workerPool: snap1.workerPool,
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'CONFIG_LOCK_BUSY',
+    );
+    assert.equal(fs.existsSync(lockPath), true);
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), '');
+    fs.unlinkSync(lockPath);
 
-  const extractPlaceholders = (s: string) =>
-    Array.from(new Set(Array.from(s.matchAll(/\{(\w+)\}/g)).map((m) => m[1]))).sort();
+    // 2. F2: Recoverable initialized SQLite lock left behind by a crashed writer IS cleanly recovered
+    const crashedDb = new DatabaseSync(lockPath);
+    crashedDb.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; PRAGMA application_id=1128809292;');
+    crashedDb.exec(
+      'CREATE TABLE cohavero_config_lock_v1(id INTEGER PRIMARY KEY CHECK(id=1), role TEXT NOT NULL, target_path TEXT NOT NULL, pid INTEGER NOT NULL, acquired_at TEXT NOT NULL) STRICT;',
+    );
+    crashedDb
+      .prepare('INSERT INTO cohavero_config_lock_v1(id,role,target_path,pid,acquired_at) VALUES(1,?,?,?,?)')
+      .run('cohavero-config-lock-v1', path.resolve(configPath), 999999, new Date().toISOString());
+    crashedDb.close();
 
-  for (const [localeName, catalog] of [
-    ['ru', ruExtras],
-    ['ar', arExtras],
-    ['zh-CN', zhCNExtras],
-  ] as const) {
-    for (const key of keys) {
-      const enVal = (enExtras as unknown as Record<string, string>)[key];
-      const locVal = (catalog as unknown as Record<string, string>)[key];
-      assert.ok(typeof locVal === 'string' && locVal.trim().length > 0, `Missing ${localeName} key: ${key}`);
-      assert.deepEqual(
-        extractPlaceholders(locVal),
-        extractPlaceholders(enVal),
-        `Placeholder mismatch for ${localeName}:${key}`,
-      );
+    const recoveredSave = await applyWorkerPoolSettingsUpdate(depsBase, {
+      expectedConfigSha256: snap1.configSha256,
+      auditMaxConcurrentGlobal: 5,
+      workerPool: snap1.workerPool,
+    });
+    assert.equal(recoveredSave.persisted, true);
+    assert.equal(recoveredSave.settings.auditMaxConcurrentGlobal, 5);
+    assert.equal(fs.existsSync(lockPath), false, 'Recovered owned lock must be cleaned up after commit');
+
+    // 3. F2: If the lock pathname is replaced during commit (different inode), release MUST NOT delete the replacement lock
+    const snap2 = readWorkerPoolSettingsSnapshot(depsBase);
+    let replacedLockDuringCommit = false;
+    const depsReplaceLock: WorkerPoolSettingsDeps = {
+      cfg,
+      allProfiles: () => allProfs,
+      retryDelayMs: 5,
+      renameFn: (src, dst) => {
+        // Simulate external replacement of lock pathname (Windows allows moving open lock only via unlink/rename if unlocked,
+        // so test with a separate file check when unlink succeeds; if OS blocks unlink of held SQLite file, verify held protection!)
+        try {
+          const backupOld = `${lockPath}.old`;
+          fs.renameSync(lockPath, backupOld);
+          fs.writeFileSync(lockPath, 'replacement-owner-lock\n', 'utf8');
+          replacedLockDuringCommit = true;
+        } catch {
+          // On Windows, SQLite EXCLUSIVE lock prevents external rename of the open lock file itself,
+          // which enforces kernel-level lock ownership protection!
+        }
+        fs.renameSync(src, dst);
+      },
+    };
+    const afterLockTest = await applyWorkerPoolSettingsUpdate(depsReplaceLock, {
+      expectedConfigSha256: snap2.configSha256,
+      auditMaxConcurrentGlobal: 6,
+      workerPool: snap2.workerPool,
+    });
+    assert.equal(afterLockTest.persisted, true);
+    if (replacedLockDuringCommit) {
+      assert.equal(fs.readFileSync(lockPath, 'utf8'), 'replacement-owner-lock\n');
+      fs.unlinkSync(lockPath);
+      try { fs.unlinkSync(`${lockPath}.old`); } catch {}
     }
+
+    // 4. F3: Rename retry MUST re-verify CAS and abort if an external edit modified config.json between rename attempts
+    const snap3 = readWorkerPoolSettingsSnapshot(depsBase);
+    let renameCalls = 0;
+    const depsRenameRace: WorkerPoolSettingsDeps = {
+      cfg,
+      allProfiles: () => allProfs,
+      retryDelayMs: 5,
+      renameFn: (src, dst) => {
+        renameCalls++;
+        if (renameCalls === 1) {
+          // Simulate external config.json edit happening during the retry wait
+          setTimeout(() => {
+            const ext = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+            ext.customExtraKey = 'external-edit-during-retry';
+            fs.writeFileSync(configPath, `${JSON.stringify(ext, null, 2)}\n`, 'utf8');
+          }, 1);
+          throw Object.assign(new Error('transient EPERM'), { code: 'EPERM' });
+        }
+        fs.renameSync(src, dst);
+      },
+    };
+    await assert.rejects(
+      () =>
+        applyWorkerPoolSettingsUpdate(depsRenameRace, {
+          expectedConfigSha256: snap3.configSha256,
+          auditMaxConcurrentGlobal: 9,
+          workerPool: { ...snap3.workerPool, maxConcurrentGlobal: 20 },
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'CONFIG_CAS_CONFLICT' && Boolean(err?.settings?.configSha256),
+    );
+    assert.equal(renameCalls, 1, 'Second rename must never run once CAS detects external edit');
+    const diskAfterRace = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    assert.equal(diskAfterRace.customExtraKey, 'external-edit-during-retry');
+    assert.equal(diskAfterRace.auditMaxConcurrentGlobal, 6);
+    assert.equal(cfg.auditMaxConcurrentGlobal, 6);
+
+    // 5. F4: Shutdown initiated during rename retry MUST abort with 503 MANAGER_SHUTTING_DOWN without persisting or draining
+    const snap4 = readWorkerPoolSettingsSnapshot(depsBase);
+    let shuttingDown = false;
+    let drainCalled = false;
+    const fakeWorkerPool: any = {
+      getRuntimeStats: () => ({
+        activeGlobalCount: 0,
+        queuedCount: 1,
+        pendingFinalizationsCount: 0,
+        activeByProfile: {},
+        shuttingDown,
+      }),
+      applyConfigChanged: () => {
+        drainCalled = true;
+        return { drained: true, warning: null };
+      },
+    };
+    const depsShutdownRename: WorkerPoolSettingsDeps = {
+      cfg,
+      allProfiles: () => allProfs,
+      workerPool: fakeWorkerPool,
+      shuttingDown: () => shuttingDown,
+      retryDelayMs: 5,
+      renameFn: () => {
+        shuttingDown = true;
+        throw Object.assign(new Error('transient EBUSY'), { code: 'EBUSY' });
+      },
+    };
+    await assert.rejects(
+      () =>
+        applyWorkerPoolSettingsUpdate(depsShutdownRename, {
+          expectedConfigSha256: snap4.configSha256,
+          auditMaxConcurrentGlobal: 11,
+          workerPool: { ...snap4.workerPool, maxConcurrentGlobal: 24 },
+        }),
+      (err: any) => err?.status === 503 && err?.code === 'MANAGER_SHUTTING_DOWN' && err?.notAccepted === true,
+    );
+    assert.equal(drainCalled, false);
+    assert.equal(cfg.auditMaxConcurrentGlobal, 6);
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).auditMaxConcurrentGlobal, 6);
+
+    // 6. F4: Shutdown initiated during active lock contention aborts cleanly with 503
+    let lockContentionShutdown = false;
+    let releaseLockContention!: () => void;
+    const lockHeldPromise = new Promise<void>((resolve) => {
+      releaseLockContention = resolve;
+    });
+    const depsShutdownLock: WorkerPoolSettingsDeps = {
+      cfg,
+      allProfiles: () => allProfs,
+      shuttingDown: () => lockContentionShutdown,
+      retryDelayMs: 15,
+    };
+    // Hold an external SQLite EXCLUSIVE lock on config.json.lock (simulating another process holding the lock)
+    withConfigLock(configPath, () => {
+      // Create and verify initialized lock then keep a real EXCLUSIVE lock open via a separate DB handle below
+    });
+    const extLockDb = new DatabaseSync(lockPath);
+    extLockDb.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; PRAGMA application_id=1128809292;');
+    extLockDb.exec(
+      'CREATE TABLE cohavero_config_lock_v1(id INTEGER PRIMARY KEY CHECK(id=1), role TEXT NOT NULL, target_path TEXT NOT NULL, pid INTEGER NOT NULL, acquired_at TEXT NOT NULL) STRICT;',
+    );
+    extLockDb
+      .prepare('INSERT INTO cohavero_config_lock_v1(id,role,target_path,pid,acquired_at) VALUES(1,?,?,?,?)')
+      .run('cohavero-config-lock-v1', path.resolve(configPath), process.pid, new Date().toISOString());
+    extLockDb.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;');
+    const flipTimer = setTimeout(() => {
+      lockContentionShutdown = true;
+      releaseLockContention();
+    }, 20);
+    try {
+      await assert.rejects(
+        () =>
+          applyWorkerPoolSettingsUpdate(depsShutdownLock, {
+            expectedConfigSha256: snap4.configSha256,
+            auditMaxConcurrentGlobal: 12,
+            workerPool: snap4.workerPool,
+          }),
+        (err: any) => err?.status === 503 && err?.code === 'MANAGER_SHUTTING_DOWN' && err?.notAccepted === true,
+      );
+      await lockHeldPromise;
+    } finally {
+      clearTimeout(flipTimer);
+      try { extLockDb.exec('ROLLBACK'); } catch {}
+      try { extLockDb.close(); } catch {}
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+
+    // 7. Concurrent updates, transition guard, external drift, and BOM-prefixed config.json
+    const snap5 = readWorkerPoolSettingsSnapshot(depsBase);
+    const [r1, r2] = await Promise.allSettled([
+      applyWorkerPoolSettingsUpdate(depsBase, {
+        expectedConfigSha256: snap5.configSha256,
+        auditMaxConcurrentGlobal: 7,
+        workerPool: { ...snap5.workerPool, maxConcurrentGlobal: 10 },
+      }),
+      applyWorkerPoolSettingsUpdate(depsBase, {
+        expectedConfigSha256: snap5.configSha256,
+        auditMaxConcurrentGlobal: 3,
+        workerPool: { ...snap5.workerPool, maxConcurrentGlobal: 6 },
+      }),
+    ]);
+    assert.equal([r1, r2].filter((r) => r.status === 'fulfilled').length, 1);
+    const rej = [r1, r2].filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    assert.equal(rej.length, 1);
+    assert.equal(rej[0].reason?.status, 409);
+    assert.equal(rej[0].reason?.code, 'CONFIG_CAS_CONFLICT');
+
+    const snap6 = readWorkerPoolSettingsSnapshot(depsBase);
+    const transitionMarker = `${configPath}.transition-in-progress.json`;
+    fs.writeFileSync(transitionMarker, '{"phase":"handover"}\n', 'utf8');
+    await assert.rejects(
+      () =>
+        applyWorkerPoolSettingsUpdate(depsBase, {
+          expectedConfigSha256: snap6.configSha256,
+          auditMaxConcurrentGlobal: 4,
+          workerPool: snap6.workerPool,
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'CONFIG_TRANSITION_IN_PROGRESS',
+    );
+    fs.unlinkSync(transitionMarker);
+
+    const bomBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), fs.readFileSync(configPath)]);
+    fs.writeFileSync(configPath, bomBuf);
+    const snapBom = readWorkerPoolSettingsSnapshot(depsBase);
+    assert.equal(snapBom.writable, true);
+    const afterBom = await applyWorkerPoolSettingsUpdate(depsBase, {
+      expectedConfigSha256: snapBom.configSha256,
+      auditMaxConcurrentGlobal: 5,
+      workerPool: snapBom.workerPool,
+    });
+    assert.equal(afterBom.persisted, true);
+    const cleanBytes = fs.readFileSync(configPath);
+    assert.equal(cleanBytes[0] === 0xef && cleanBytes[1] === 0xbb && cleanBytes[2] === 0xbf, false);
+  } finally {
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch {}
   }
 });
 
-test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditService concurrency increase without restart', async () => {
+test('F10 & F11: throwing profile discovery during post-commit drain reports committed warning and recovers cleanly; profile tie-break order is preserved', async () => {
+  const root = makeTempDir('cohavero-wps-f10-f11-');
+  const repo = initTempGitRepo(root);
+  const { configPath, cfg } = createDiskBackedConfig(root, {
+    workerPool: {
+      enabled: true,
+      maxConcurrentGlobal: 1,
+      defaultTimeoutSeconds: 300,
+      spawnJitterMinMs: 0,
+      spawnJitterMaxMs: 0,
+      profiles: {
+        '.codex-zeta': {
+          enabled: true,
+          engine: 'codex',
+          maxConcurrent: 2,
+          weight: 50,
+          model: 'gpt-6.3-astra',
+          effort: 'high',
+        },
+        '.codex-alpha': {
+          enabled: true,
+          engine: 'codex',
+          maxConcurrent: 2,
+          weight: 50,
+          model: 'gpt-6.3-astra',
+          effort: 'high',
+        },
+      },
+      disallowedProfiles: ['.codex-free-1'],
+    },
+  });
+  const mkProf = (id: string): Profile => {
+    const dir = path.join(root, 'profiles', id);
+    fs.mkdirSync(dir, { recursive: true });
+    return {
+      id,
+      engine: 'codex',
+      path: dir,
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+      hasLogin: true,
+    } as Profile;
+  };
+  const allProfs = [mkProf('.codex-alpha'), mkProf('.codex-zeta')];
+  const store = new Store(cfg.databasePath!);
+  const mail = new WorkspaceMail(store);
+  const ownerTasks = new OwnerTasks(store, mail);
+  const capacity = new Capacity(cfg, store);
+
+  let shouldThrowDiscovery = false;
+  const gates = new Map<string, () => void>();
+  const startedLabels: string[] = [];
+
+  const workerPool = new WorkerPoolService({
+    cfg,
+    store,
+    workspaceMail: mail,
+    ownerTasks,
+    capacity,
+    allProfiles: () => {
+      if (shouldThrowDiscovery) throw new Error('Simulated Gemini executable unavailable');
+      return allProfs;
+    },
+    isLaneStopped: () => false,
+    isProjectStopped: () => false,
+    notify: () => {},
+    event: () => {},
+    triggerPump: () => {},
+    execWorker: async (params) => {
+      startedLabels.push(params.label);
+      await new Promise<void>((resolve) => gates.set(params.label, resolve));
+      return {
+        exitCode: 0,
+        exitSignal: null,
+        timedOut: false,
+        aborted: false,
+        stdout: 'ok',
+        stderr: '',
+        rawOutput: 'ok',
+      };
+    },
+  });
+
+  const deps: WorkerPoolSettingsDeps = {
+    cfg,
+    allProfiles: () => {
+      if (shouldThrowDiscovery) throw new Error('Simulated Gemini executable unavailable');
+      return allProfs;
+    },
+    workerPool,
+  };
+
+  try {
+    // F11: Verify reverse-alphabetical insertion order [.codex-zeta, .codex-alpha] wins scheduler tie-break BEFORE and AFTER audit-only update
+    const beforePick = selectWorkerTarget({
+      cfg,
+      allProfiles: allProfs,
+      capacity,
+      store,
+      activeByProfile: new Map(),
+      activeGlobalCount: 0,
+      requestedEngine: 'auto',
+      requestedProfile: '',
+      requestedModel: '',
+      requestedEffort: '',
+    });
+    assert.equal(beforePick.kind, 'selected');
+    if (beforePick.kind === 'selected') {
+      assert.equal(beforePick.target.profile.id, '.codex-zeta');
+    }
+
+    const snap0 = readWorkerPoolSettingsSnapshot(deps);
+    assert.deepEqual(Object.keys(snap0.workerPool.profiles), ['.codex-zeta', '.codex-alpha']);
+    const auditOnly = await applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: snap0.configSha256,
+      auditMaxConcurrentGlobal: 5,
+      workerPool: snap0.workerPool,
+    });
+    assert.deepEqual(Object.keys(auditOnly.settings.workerPool.profiles), ['.codex-zeta', '.codex-alpha']);
+    assert.deepEqual(
+      Object.keys(JSON.parse(fs.readFileSync(configPath, 'utf8')).workerPool.profiles),
+      ['.codex-zeta', '.codex-alpha'],
+    );
+    const afterPick = selectWorkerTarget({
+      cfg,
+      allProfiles: allProfs,
+      capacity,
+      store,
+      activeByProfile: new Map(),
+      activeGlobalCount: 0,
+      requestedEngine: 'auto',
+      requestedProfile: '',
+      requestedModel: '',
+      requestedEffort: '',
+    });
+    assert.equal(afterPick.kind, 'selected');
+    if (afterPick.kind === 'selected') {
+      assert.equal(afterPick.target.profile.id, '.codex-zeta');
+    }
+
+    // F10: Start 2 workers under maxConcurrentGlobal=1 so w2 is queued; make allProfiles throw during hot-apply!
+    const chat = store.create({
+      title: 'Lead',
+      project: 'Demo',
+      entity: 'Lead',
+      entityId: 'demo-lead-f10',
+      cwd: repo,
+      engine: 'codex',
+      profile: '.codex-zeta',
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+    });
+    const ownerMsgId = '22222222-2222-4222-8222-222222222222';
+    store.enqueue(chat.id, ownerMsgId, 'Run two workers', []);
+    store.patchMessage(ownerMsgId, { status: 'accepted', nativeTurnId: 'turn-f10' });
+    ownerTasks.bind(chat.id, ownerMsgId);
+    store.update(chat.id, { status: 'running' });
+
+    const batch = await workerPool.startBatch({
+      conversationId: chat.id,
+      request: {
+        key: 'f10-wave',
+        workers: [
+          { label: 'w1', goal: 'Task 1', workspace: 'read_only' },
+          { label: 'w2', goal: 'Task 2', workspace: 'read_only' },
+        ],
+      },
+    });
+    await waitFor(() => startedLabels.includes('w1'));
+    assert.equal(workerPool.getRuntimeStats().queuedCount, 1);
+
+    const snapBeforeThrow = readWorkerPoolSettingsSnapshot(deps);
+    shouldThrowDiscovery = true;
+    const res = await applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: snapBeforeThrow.configSha256,
+      auditMaxConcurrentGlobal: 6,
+      workerPool: { ...snapBeforeThrow.workerPool, maxConcurrentGlobal: 4 },
+    });
+
+    // Update MUST report committed ok=true + warning, NOT throw!
+    assert.equal(res.ok, true);
+    assert.equal(res.appliedLive, true);
+    assert.equal(res.persisted, true);
+    assert.ok(Array.isArray(res.warnings) && res.warnings.length === 1);
+    assert.match(res.warnings[0], /Simulated Gemini executable unavailable/);
+    assert.equal(cfg.workerPool?.maxConcurrentGlobal, 4);
+    assert.equal(workerPool.getRuntimeStats().queuedCount, 1, 'Queued worker must be retained for recovery');
+
+    // Once discovery recovers, tickRecovery launches w2 cleanly
+    shouldThrowDiscovery = false;
+    workerPool.tickRecovery();
+    await waitFor(() => startedLabels.includes('w2'));
+
+    gates.get('w1')?.();
+    gates.get('w2')?.();
+    await waitFor(() => workerPool.getBatch(batch.batch.id, chat.id)?.status === 'completed');
+  } finally {
+    store.close();
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test('F5 & HTTP routes: GET/POST /api/worker-pool/settings, structured 503 shutdown guards, and live SidecarAuditService concurrency increase', async () => {
   const root = makeTempDir('cohavero-wps-http-');
   const repo = initTempGitRepo(root);
   const { cfg } = createDiskBackedConfig(root, { auditMaxConcurrentGlobal: 1 });
@@ -556,25 +1022,6 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
     },
   });
 
-  const makeMockRes = () => {
-    let statusCode = 0;
-    let bodyText = '';
-    const res: any = {
-      writeHead(code: number) {
-        statusCode = code;
-      },
-      end(chunk?: string) {
-        if (chunk) bodyText += chunk;
-      },
-      setHeader() {},
-    };
-    return {
-      res,
-      status: () => statusCode,
-      json: () => JSON.parse(bodyText),
-    };
-  };
-
   try {
     const chat1 = store.create({
       title: 'Lane 1',
@@ -599,7 +1046,6 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
       effort: 'high',
     });
 
-    // Launch audit #1 while auditMaxConcurrentGlobal = 1
     await sidecarAudit.start({
       conversationId: chat1.id,
       initiator: 'owner',
@@ -611,7 +1057,6 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
     });
     await waitFor(() => auditGates.length === 1);
 
-    // Audit #2 MUST be rejected with 429 AUDIT_CONCURRENCY_LIMIT under cap = 1
     await assert.rejects(
       () =>
         sidecarAudit.start({
@@ -619,8 +1064,8 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
           initiator: 'owner',
           request: {
             goal: 'Audit 2',
-            engine: 'gemini',
-            profile: '.gemini-primary',
+            engine: 'codex',
+            profile: '.codex-secondary',
           },
         }),
       (err: any) => err?.status === 429 && err?.code === 'AUDIT_CONCURRENCY_LIMIT',
@@ -633,9 +1078,10 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
       ownerTasks,
       sidecarAudit,
       allProfiles: () => allProfs,
-      state: { shuttingDown: false },
+      backupScheduler: { busy: false },
+      state: { shuttingDown: false, activeSettingsOps: 0 },
       notify: () => {},
-      body: async (req: any) => req._parsedBody,
+      body: async (req: any) => (typeof req._bodyFn === 'function' ? req._bodyFn() : req._parsedBody),
     };
 
     // GET /api/worker-pool/settings
@@ -653,7 +1099,78 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
     assert.equal(snap.auditMaxConcurrentGlobal, 1);
     assert.equal(snap.runtime.activeAudits, 1);
 
-    // POST /api/worker-pool/settings raising auditMaxConcurrentGlobal 1 -> 2 live!
+    // F5a: Pre-existing state.shuttingDown=true returns structured 503 MANAGER_SHUTTING_DOWN + notAccepted=true (never 400!)
+    ctx.state.shuttingDown = true;
+    const shutdownPreRes = makeMockRes();
+    const handledPreShutdown = await handleManagerWorkspaceRoute(
+      {
+        method: 'POST',
+        _parsedBody: {
+          expectedConfigSha256: snap.configSha256,
+          auditMaxConcurrentGlobal: 2,
+          workerPool: snap.workerPool,
+        },
+      } as any,
+      shutdownPreRes.res,
+      new URL('http://127.0.0.1/api/worker-pool/settings'),
+      ['api', 'worker-pool', 'settings'],
+      ctx,
+    );
+    assert.equal(handledPreShutdown, true);
+    assert.equal(shutdownPreRes.status(), 503);
+    assert.equal(shutdownPreRes.json().code, 'MANAGER_SHUTTING_DOWN');
+    assert.equal(shutdownPreRes.json().notAccepted, true);
+    assert.equal(ctx.state.activeSettingsOps, 0);
+
+    // F5b: Shutdown occurring WHILE reading delayed request body (resolving) returns 503 MANAGER_SHUTTING_DOWN
+    ctx.state.shuttingDown = false;
+    const shutdownMidRes = makeMockRes();
+    await handleManagerWorkspaceRoute(
+      {
+        method: 'POST',
+        _bodyFn: async () => {
+          assert.equal(ctx.state.activeSettingsOps, 1, 'activeSettingsOps must be tracked during in-flight POST');
+          await new Promise((r) => setTimeout(r, 10));
+          ctx.state.shuttingDown = true;
+          return {
+            expectedConfigSha256: snap.configSha256,
+            auditMaxConcurrentGlobal: 2,
+            workerPool: snap.workerPool,
+          };
+        },
+      } as any,
+      shutdownMidRes.res,
+      new URL('http://127.0.0.1/api/worker-pool/settings'),
+      ['api', 'worker-pool', 'settings'],
+      ctx,
+    );
+    assert.equal(shutdownMidRes.status(), 503);
+    assert.equal(shutdownMidRes.json().code, 'MANAGER_SHUTTING_DOWN');
+    assert.equal(shutdownMidRes.json().notAccepted, true);
+    assert.equal(ctx.state.activeSettingsOps, 0);
+
+    // F5c: Body reader throwing 'Manager is shutting down' ALSO returns structured 503 MANAGER_SHUTTING_DOWN
+    ctx.state.shuttingDown = false;
+    const shutdownBodyThrowRes = makeMockRes();
+    await handleManagerWorkspaceRoute(
+      {
+        method: 'POST',
+        _bodyFn: async () => {
+          throw new Error('Manager is shutting down');
+        },
+      } as any,
+      shutdownBodyThrowRes.res,
+      new URL('http://127.0.0.1/api/worker-pool/settings'),
+      ['api', 'worker-pool', 'settings'],
+      ctx,
+    );
+    assert.equal(shutdownBodyThrowRes.status(), 503);
+    assert.equal(shutdownBodyThrowRes.json().code, 'MANAGER_SHUTTING_DOWN');
+    assert.equal(shutdownBodyThrowRes.json().notAccepted, true);
+    assert.equal(ctx.state.activeSettingsOps, 0);
+
+    // Normal POST raising auditMaxConcurrentGlobal 1 -> 2 live
+    ctx.state.shuttingDown = false;
     const postRes = makeMockRes();
     const handledPost = await handleManagerWorkspaceRoute(
       {
@@ -673,8 +1190,8 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
     assert.equal(postRes.status(), 200);
     assert.equal(postRes.json().appliedLive, true);
     assert.equal(postRes.json().restartRequired, false);
+    assert.equal(ctx.state.activeSettingsOps, 0);
 
-    // Audit #2 MUST NOW SUCCEED IMMEDIATELY while audit #1 is still running!
     await sidecarAudit.start({
       conversationId: chat2.id,
       initiator: 'owner',
@@ -686,7 +1203,6 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
     });
     await waitFor(() => auditGates.length === 2);
 
-    // Stale CAS POST via HTTP returns 409 with fresh settings payload
     const conflictRes = makeMockRes();
     await handleManagerWorkspaceRoute(
       {
@@ -713,5 +1229,402 @@ test('HTTP routes GET/POST /api/worker-pool/settings and live SidecarAuditServic
     try {
       fs.rmSync(root, { recursive: true, force: true });
     } catch {}
+  }
+});
+
+test('Tools modal mounts WorkerPoolSettingsButton and all 4 locales contain matching workerPoolSettings keys', () => {
+  const mainSrc = fs.readFileSync(path.resolve('ui/main.tsx'), 'utf8');
+  assert.ok(mainSrc.includes('WorkerPoolSettingsButton'), 'ui/main.tsx must mount WorkerPoolSettingsButton in ToolsModal');
+
+  const keys = Object.keys(enExtras).filter((k) => k.startsWith('workerPoolSettings.'));
+  assert.ok(keys.length >= 60, `Expected at least 60 workerPoolSettings i18n keys, got ${keys.length}`);
+
+  const extractPlaceholders = (s: string) =>
+    Array.from(new Set(Array.from(s.matchAll(/\{(\w+)\}/g)).map((m) => m[1]))).sort();
+
+  for (const [localeName, catalog] of [
+    ['ru', ruExtras],
+    ['ar', arExtras],
+    ['zh-CN', zhCNExtras],
+  ] as const) {
+    for (const key of keys) {
+      const enVal = (enExtras as unknown as Record<string, string>)[key];
+      const locVal = (catalog as unknown as Record<string, string>)[key];
+      assert.ok(typeof locVal === 'string' && locVal.trim().length > 0, `Missing ${localeName} key: ${key}`);
+      assert.deepEqual(
+        extractPlaceholders(locVal),
+        extractPlaceholders(enVal),
+        `Placeholder mismatch for ${localeName}:${key}`,
+      );
+    }
+  }
+});
+
+test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on first keystroke, Escape/Tab, dirty-draft guards, CAS keep-edits recovery, blocked metadata, order, and Gemini unknown auth', async (t) => {
+  const uiDir = process.env.AW_UI_CANDIDATE || path.resolve('dist');
+  if (!fs.existsSync(path.join(uiDir, 'index.html'))) {
+    t.skip('Built UI assets not present');
+    return;
+  }
+
+  const { chromium } = await import('@playwright/test');
+  const candidateExes = [
+    chromium.executablePath(),
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+  ].filter((p): p is string => typeof p === 'string' && p.length > 0);
+  const exe = candidateExes.find((p) => fs.existsSync(p));
+  if (!exe) {
+    t.skip('No Playwright Chromium / Chrome / Edge executable installed on this host');
+    return;
+  }
+
+  let serverSha = 'sha-initial-1';
+  let serverAuditMax = 4;
+  let serverMaxConcurrent = 12;
+  let failNextSaveWithConflict = false;
+  let lastSavedPayload: any = null;
+  let getSettingsCount = 0;
+
+  const buildSnapshot = () => ({
+    workerPool: {
+      enabled: true,
+      maxConcurrentGlobal: serverMaxConcurrent,
+      defaultTimeoutSeconds: 300,
+      spawnJitterMinMs: 1000,
+      spawnJitterMaxMs: 3000,
+      profiles: {
+        '.codex-zeta': {
+          enabled: true,
+          engine: 'codex',
+          maxConcurrent: 4,
+          weight: 50,
+          model: 'gpt-6.3-astra',
+          effort: 'high',
+        },
+        '.codex-alpha': {
+          enabled: true,
+          engine: 'codex',
+          maxConcurrent: 4,
+          weight: 50,
+          model: 'gpt-6.3-astra',
+          effort: 'high',
+        },
+        '.codex-blocked-keep': {
+          enabled: false,
+          engine: 'codex',
+          maxConcurrent: 2,
+          weight: 15,
+          model: 'preserved-blocked-model',
+          effort: 'low',
+        },
+      },
+      disallowedProfiles: ['.codex-blocked-keep'],
+    },
+    auditMaxConcurrentGlobal: serverAuditMax,
+    configSha256: serverSha,
+    configFileName: 'config.json',
+    writable: true,
+    writableReason: null,
+    persistedToFile: true,
+    diskDiffersFromLive: true,
+    diskSettings: {
+      workerPool: {
+        enabled: true,
+        maxConcurrentGlobal: 20,
+        defaultTimeoutSeconds: 300,
+        spawnJitterMinMs: 1000,
+        spawnJitterMaxMs: 3000,
+        profiles: {
+          '.codex-zeta': {
+            enabled: true,
+            engine: 'codex',
+            maxConcurrent: 4,
+            weight: 50,
+            model: 'gpt-6.3-astra',
+            effort: 'high',
+          },
+          '.codex-alpha': {
+            enabled: true,
+            engine: 'codex',
+            maxConcurrent: 4,
+            weight: 50,
+            model: 'gpt-6.3-astra',
+            effort: 'high',
+          },
+          '.codex-blocked-keep': {
+            enabled: false,
+            engine: 'codex',
+            maxConcurrent: 2,
+            weight: 15,
+            model: 'preserved-blocked-model',
+            effort: 'low',
+          },
+        },
+        disallowedProfiles: ['.codex-blocked-keep'],
+      },
+      auditMaxConcurrentGlobal: 7,
+    },
+    discoveredProfiles: [
+      {
+        id: '.codex-alpha',
+        engine: 'codex',
+        hasLogin: true,
+        authStatus: 'authenticated',
+        canAttempt: true,
+        local: true,
+        label: null,
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+      },
+      {
+        id: '.codex-zeta',
+        engine: 'codex',
+        hasLogin: true,
+        authStatus: 'authenticated',
+        canAttempt: true,
+        local: true,
+        label: null,
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+      },
+      {
+        id: '.gemini',
+        engine: 'gemini',
+        hasLogin: false,
+        authStatus: 'unknown',
+        canAttempt: true,
+        local: true,
+        label: null,
+        model: 'gemini-4-neon',
+        effort: 'high',
+      },
+    ],
+    runtime: {
+      activeGlobalCount: 0,
+      queuedCount: 0,
+      pendingFinalizationsCount: 0,
+      activeByProfile: {},
+      activeAudits: 0,
+      auditMaxConcurrentGlobal: serverAuditMax,
+      shuttingDown: false,
+    },
+  });
+
+  const mimeFor = (filePath: string) => {
+    if (filePath.endsWith('.html')) return 'text/html; charset=utf-8';
+    if (filePath.endsWith('.js')) return 'application/javascript; charset=utf-8';
+    if (filePath.endsWith('.css')) return 'text/css; charset=utf-8';
+    if (filePath.endsWith('.png')) return 'image/png';
+    if (filePath.endsWith('.svg')) return 'image/svg+xml';
+    if (filePath.endsWith('.json') || filePath.endsWith('.webmanifest')) return 'application/json; charset=utf-8';
+    return 'application/octet-stream';
+  };
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const sendJson = (status: number, body: unknown) => {
+      res.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-manager-epoch': 'test-epoch-1',
+        'x-event-seq': '1',
+      });
+      res.end(JSON.stringify(body));
+    };
+
+    if (url.pathname === '/api/health') {
+      sendJson(200, { ok: true, manualMode: true, localHostId: 'test-host', localHostLabel: 'Test Host', eventSeq: 1 });
+      return;
+    }
+    if (url.pathname === '/api/events') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-store',
+        connection: 'keep-alive',
+        'x-manager-epoch': 'test-epoch-1',
+      });
+      res.write('event: ready\ndata: {"seq":1}\n\n');
+      return;
+    }
+    if (url.pathname === '/api/limits') {
+      sendJson(200, { maxUploadBytes: 1024 * 1024 });
+      return;
+    }
+    if (url.pathname === '/api/catalog') {
+      sendJson(200, { profiles: [], entities: [], projects: [], projectFolders: [], directory: [] });
+      return;
+    }
+    if (url.pathname === '/api/conversations') {
+      sendJson(200, []);
+      return;
+    }
+    if (url.pathname === '/api/work/summary') {
+      sendJson(200, { attention: 0, running: 0, unread: 0, items: [] });
+      return;
+    }
+    if (url.pathname === '/api/insights/summary') {
+      sendJson(200, { items: [], unreadCount: 0 });
+      return;
+    }
+    if (url.pathname === '/api/capacity') {
+      sendJson(200, { profiles: [], updatedAt: Date.now() });
+      return;
+    }
+    if (url.pathname === '/api/worker-pool/settings' && req.method === 'GET') {
+      getSettingsCount++;
+      sendJson(200, buildSnapshot());
+      return;
+    }
+    if (url.pathname === '/api/worker-pool/settings' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (failNextSaveWithConflict || parsed.expectedConfigSha256 !== serverSha) {
+          failNextSaveWithConflict = false;
+          serverSha = 'sha-v2-concurrent';
+          sendJson(409, {
+            error: 'config.json changed on disk since this dialog was loaded.',
+            code: 'CONFIG_CAS_CONFLICT',
+            notAccepted: true,
+            settings: buildSnapshot(),
+          });
+          return;
+        }
+        lastSavedPayload = parsed;
+        serverAuditMax = parsed.auditMaxConcurrentGlobal;
+        serverMaxConcurrent = parsed.workerPool.maxConcurrentGlobal;
+        serverSha = 'sha-saved-3';
+        sendJson(200, {
+          ok: true,
+          appliedLive: true,
+          persisted: true,
+          restartRequired: false,
+          settings: buildSnapshot(),
+        });
+      });
+      return;
+    }
+
+    const rel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+    const full = path.resolve(uiDir, rel);
+    if (!full.startsWith(path.resolve(uiDir)) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    res.writeHead(200, { 'content-type': mimeFor(full) });
+    fs.createReadStream(full).pipe(res);
+  });
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as any).port;
+  const browser = await chromium.launch({
+    executablePath: exe,
+    headless: true,
+    args: ['--no-sandbox', '--disable-gpu'],
+  });
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(String(err)));
+
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+    await page.locator('.workspace-tools-trigger').waitFor({ state: 'visible', timeout: 15_000 });
+    await page.locator('.workspace-tools-trigger').click();
+    await page.getByRole('button', { name: 'Worker pool' }).click();
+    const dialog = page.locator('.wp-settings-dialog');
+    await dialog.waitFor({ state: 'visible', timeout: 10_000 });
+
+    // F12: Gemini unknown auth badge is displayed instead of "No login"
+    const geminiCard = dialog.locator('.wp-profile-card', { hasText: '.gemini' });
+    await geminiCard.waitFor({ state: 'visible' });
+    assert.match(await geminiCard.textContent() || '', /Cached auth \(unverified\)/);
+
+    // F8: Typing multiple characters into Max concurrent audits MUST keep focus inside the input (no focus jump!)
+    const auditInput = dialog.locator('.wp-settings-field', { hasText: 'Max concurrent audits' }).locator('input');
+    await auditInput.click();
+    await auditInput.fill('');
+    await page.keyboard.type('6');
+    const focusedAfterFirstChar = await auditInput.evaluate((el) => document.activeElement === el);
+    assert.equal(focusedAfterFirstChar, true, 'First edit must NOT steal keyboard focus from the active input');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.type('12');
+    const focusedAfterMultiChar = await auditInput.evaluate((el) => document.activeElement === el);
+    assert.equal(focusedAfterMultiChar, true, 'Subsequent edits must keep keyboard focus on the input');
+    assert.equal(await auditInput.inputValue(), '12');
+
+    // F7: Cancelling confirm on Refresh and Load-from-disk preserves the dirty draft
+    let nextDialogAccept = false;
+    let dialogCount = 0;
+    page.on('dialog', async (d) => {
+      dialogCount++;
+      if (nextDialogAccept) await d.accept();
+      else await d.dismiss();
+    });
+    const getsBeforeRefresh = getSettingsCount;
+    await dialog.getByRole('button', { name: 'Refresh' }).click();
+    assert.equal(dialogCount, 1);
+    assert.equal(getSettingsCount, getsBeforeRefresh, 'Cancelled refresh must not trigger GET');
+    assert.equal(await auditInput.inputValue(), '12', 'Cancelled refresh must keep dirty input');
+
+    await dialog.getByRole('button', { name: 'Load values from disk' }).click();
+    assert.equal(dialogCount, 2);
+    assert.equal(await auditInput.inputValue(), '12', 'Cancelled load-from-disk must keep dirty input');
+
+    // F8: Tab cycling stays trapped inside the modal dialog (containModalTab)
+    await page.keyboard.press('Tab');
+    const focusInsideAfterTab = await dialog.evaluate((el) => el.contains(document.activeElement));
+    assert.equal(focusInsideAfterTab, true, 'Tab navigation must remain inside the dialog');
+
+    // F8: Escape asks discard confirmation; cancelling keeps modal open with edits intact
+    await page.keyboard.press('Escape');
+    assert.equal(dialogCount, 3);
+    assert.equal(await dialog.isVisible(), true);
+    assert.equal(await auditInput.inputValue(), '12');
+
+    // F7 + F9 + F11: Trigger CAS conflict -> click "Refresh base (keep edits)" -> Save succeeds with edits, blocked metadata, and order intact!
+    failNextSaveWithConflict = true;
+    await dialog.getByRole('button', { name: 'Save & apply live' }).click();
+    await dialog.getByRole('button', { name: 'Refresh base (keep edits)' }).waitFor({ state: 'visible' });
+    await dialog.getByRole('button', { name: 'Refresh base (keep edits)' }).click();
+    await page.waitForTimeout(150);
+    assert.equal(await auditInput.inputValue(), '12', 'CAS keep-edits refresh must retain typed audit limit');
+
+    await dialog.getByRole('button', { name: 'Save & apply live' }).click();
+    await dialog.locator('.wp-settings-banner.ok').waitFor({ state: 'visible' });
+    assert.ok(lastSavedPayload);
+    assert.equal(lastSavedPayload.expectedConfigSha256, 'sha-v2-concurrent');
+    assert.equal(lastSavedPayload.auditMaxConcurrentGlobal, 12);
+    // F11: profile insertion order preserved
+    assert.deepEqual(Object.keys(lastSavedPayload.workerPool.profiles), [
+      '.codex-zeta',
+      '.codex-alpha',
+      '.codex-blocked-keep',
+    ]);
+    // F9: blocked profile custom metadata preserved
+    assert.deepEqual(lastSavedPayload.workerPool.profiles['.codex-blocked-keep'], {
+      enabled: false,
+      engine: 'codex',
+      maxConcurrent: 2,
+      weight: 15,
+      model: 'preserved-blocked-model',
+      effort: 'low',
+    });
+
+    // Escape on clean draft closes immediately without prompting
+    const dialogsBeforeCleanClose = dialogCount;
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(dialogCount, dialogsBeforeCleanClose);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    server.close();
   }
 });

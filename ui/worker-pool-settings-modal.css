@@ -348,9 +348,24 @@
   color: #a7ebca;
 }
 
+.wp-profile-badge.unverified {
+  border-color: rgba(114, 178, 255, 0.42);
+  color: #bcd9ff;
+}
+
 .wp-profile-badge.warn {
   border-color: rgba(236, 184, 72, 0.42);
   color: #f6dc9c;
+}
+
+.wp-settings-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wp-profile-card.mode-blocked .wp-profile-fields {
+  opacity: 0.78;
 }
 
 .wp-profile-badge.active {

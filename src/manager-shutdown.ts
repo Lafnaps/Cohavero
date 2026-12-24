@@ -111,6 +111,7 @@ export function createShutdownController(
       ctx.workspaceMail.busy ||
       ctx.state.identityPublishing ||
       (ctx.state.activeStorageOps || 0) > 0 ||
+      (ctx.state.activeSettingsOps || 0) > 0 ||
       ctx.lanes.hasAnyTransition() ||
       ctx.insights.indexing
     ) {

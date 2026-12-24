@@ -635,11 +635,18 @@ export class WorkerPoolService {
    * Applies live workerPool configuration changes immediately without restarting the manager.
    * Already-running workers finish naturally; queued workers immediately launch if capacity or
    * allowlist opened up, or fail cleanly if the pool or target profile was disabled.
+   * Never throws on transient profile discovery failures so committed settings are accurately reported.
    */
-  applyConfigChanged(): void {
-    if (this.shuttingDown) return;
-    if (this.queue.length > 0) {
-      this.drainQueue();
+  applyConfigChanged(): {drained: boolean; warning: string | null} {
+    if (this.shuttingDown) return {drained: false, warning: null};
+    if (this.queue.length === 0) return {drained: true, warning: null};
+    try {
+      return this.drainQueue();
+    } catch (err: any) {
+      return {
+        drained: false,
+        warning: redactWorkerSecrets(String(err?.message || err)).slice(0, 300),
+      };
     }
   }
 
@@ -1107,10 +1114,19 @@ export class WorkerPoolService {
     };
   }
 
-  private drainQueue(): void {
-    if (this.shuttingDown || this.queue.length === 0) return;
+  private drainQueue(): {drained: boolean; warning: string | null} {
+    if (this.shuttingDown || this.queue.length === 0) return {drained: true, warning: null};
 
-    const allProfiles = this.deps.allProfiles();
+    let allProfiles: Profile[];
+    try {
+      allProfiles = this.deps.allProfiles();
+    } catch (err: any) {
+      // Transient profile discovery failure: retain queued jobs for tickRecovery (F10).
+      return {
+        drained: false,
+        warning: redactWorkerSecrets(String(err?.message || err)).slice(0, 300),
+      };
+    }
     let idx = 0;
     while (idx < this.queue.length) {
       if (this.shuttingDown) break;
@@ -1166,6 +1182,7 @@ export class WorkerPoolService {
         idx++;
       }
     }
+    return {drained: true, warning: null};
   }
 
   private cancelQueuedItemStale(item: QueuedWorkerItem, reason: string): void {
