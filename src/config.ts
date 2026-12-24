@@ -5,6 +5,8 @@ import {createHash, randomUUID} from "node:crypto";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from 'node:url';
 import {
+  DEFAULT_WSL_CODEX_PATH,
+  isWslDistro,
   DEFAULT_SPAWN_JITTER_MAX_MS,
   DEFAULT_SPAWN_JITTER_MIN_MS,
 } from './worker-pool-schema.ts';
@@ -31,6 +33,8 @@ export interface WorkerPoolProfileConfig {
 }
 export interface WorkerPoolConfig {
   useEphemeralScratch?: boolean;
+  allowedWslDistros?: string[];
+  wslCodexPath?: string;
   enabled: boolean;
   maxConcurrentGlobal?: number;
   defaultTimeoutSeconds?: number;
@@ -158,6 +162,8 @@ export function validateAuditMaxConcurrentGlobal(value: unknown): number {
 const WORKER_POOL_ALLOWED_KEYS = new Set([
   'enabled',
   'useEphemeralScratch',
+  'allowedWslDistros',
+  'wslCodexPath',
   'maxConcurrentGlobal',
   'defaultTimeoutSeconds',
   'spawnJitterMinMs',
@@ -193,6 +199,16 @@ export function validateWorkerPoolConfig(
         throw Error(`Unknown workerPool setting: ${key}`);
       }
     }
+  }
+  const distros = wp.allowedWslDistros === undefined ? [] : wp.allowedWslDistros;
+  if (!Array.isArray(distros) || distros.length > 16 || ![...distros].every(isWslDistro) ||
+      new Set(distros.map(name => name.toLowerCase())).size !== distros.length) {
+    throw Error('workerPool.allowedWslDistros must list at most 16 distinct distribution names');
+  }
+  const binary = wp.wslCodexPath === undefined ? DEFAULT_WSL_CODEX_PATH : wp.wslCodexPath;
+  if (typeof binary !== 'string' || !/^\/[A-Za-z0-9._/@+-]{1,256}$/.test(binary) ||
+      binary.slice(1).split('/').some(part => !part || part === '..' || part === '.')) {
+    throw Error('workerPool.wslCodexPath must be an absolute POSIX executable path');
   }
   if (wp.useEphemeralScratch !== undefined && typeof wp.useEphemeralScratch !== 'boolean') {
     throw Error('workerPool.useEphemeralScratch must be boolean');
@@ -327,6 +343,8 @@ export function validateWorkerPoolConfig(
   return {
     enabled: wp.enabled,
     useEphemeralScratch: wp.useEphemeralScratch ?? true,
+    allowedWslDistros: [...distros],
+    wslCodexPath: binary,
     ...(wp.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: wp.maxConcurrentGlobal } : {}),
     ...(wp.defaultTimeoutSeconds !== undefined ? { defaultTimeoutSeconds: wp.defaultTimeoutSeconds } : {}),
     ...(wp.spawnJitterMinMs !== undefined ? { spawnJitterMinMs: wp.spawnJitterMinMs } : {}),

@@ -1,3 +1,4 @@
+import {runWslWorker} from './worker-pool-wsl.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn, type ChildProcess} from 'node:child_process';
@@ -12,6 +13,7 @@ import {killWorkerProcessTree} from './worker-pool-git.ts';
 export interface WorkerEngineExecInput {
   batchId: string;
   workerId: string;
+  wslDistro?: string;
   label: string;
   engine: Engine;
   profile: Profile;
@@ -268,6 +270,7 @@ function extractClaudeResponseText(stdout: string): string {
 
 export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
   return async (input) => {
+    if (input.wslDistro) return runWslWorker(input, cfg.workerPool);
     const tempDir = path.join(input.scratchRoot, 'tmp');
     const sqliteHome = path.join(input.scratchRoot, 'sqlite');
     const outputFile = path.join(input.scratchRoot, 'last-message.txt');

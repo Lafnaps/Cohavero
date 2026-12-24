@@ -628,9 +628,10 @@ export function buildSavePayloadFromDraft(
     payload: {
       expectedConfigSha256,
       auditMaxConcurrentGlobal,
+      // Omit host-only WSL settings. The server preserves them under the config lock.
       workerPool: {
         enabled: draft.enabled,
-    useEphemeralScratch: draft.useEphemeralScratch,
+        useEphemeralScratch: draft.useEphemeralScratch,
         maxConcurrentGlobal,
         defaultTimeoutSeconds,
         spawnJitterMinMs,

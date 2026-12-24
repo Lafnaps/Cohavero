@@ -1,3 +1,4 @@
+import {runWslVerify} from './worker-pool-wsl.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {execFile, spawn, type ChildProcess} from 'node:child_process';
@@ -428,7 +429,9 @@ function appendBounded(current: string, chunk: string, limit: number): string {
  * timeout, sanitized env, AbortSignal cancellation, and full process-tree kill.
  */
 export async function runWorkerVerifyCommand(params: {
-  cfg: Pick<Config, 'powershell'>;
+  cfg: Pick<Config, 'powershell' | 'workerPool'>;
+  workerId?: string;
+  wslDistro?: string;
   command: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
@@ -438,6 +441,13 @@ export async function runWorkerVerifyCommand(params: {
 }): Promise<WorkerVerifyResult> {
   const started = Date.now();
   const timeoutMs = Math.max(5_000, params.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
+
+  if (params.wslDistro) {
+    return runWslVerify({
+      workerId: params.workerId ?? '', wslDistro: params.wslDistro, command: params.command, cwd: params.cwd,
+      timeoutMs, signal: params.signal ?? new AbortController().signal, onChild: params.onChild ?? (() => {}),
+    }, params.cfg.workerPool);
+  }
 
   if (params.signal?.aborted) {
     return {

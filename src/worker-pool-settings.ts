@@ -22,6 +22,7 @@ import type { SidecarAuditService } from './sidecar-audit.ts';
 import { assertNoReparseInChain } from './storage-routing.ts';
 import type { WorkerPoolService } from './worker-pool.ts';
 import {
+  DEFAULT_WSL_CODEX_PATH,
   DEFAULT_SPAWN_JITTER_MAX_MS,
   DEFAULT_SPAWN_JITTER_MIN_MS,
   DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL,
@@ -45,6 +46,8 @@ export interface DiscoveredWorkerProfile {
 export interface NormalizedWorkerPoolSettings {
   enabled: boolean;
   useEphemeralScratch: boolean;
+  allowedWslDistros?: string[];
+  wslCodexPath?: string;
   maxConcurrentGlobal: number;
   defaultTimeoutSeconds: number;
   spawnJitterMinMs: number;
@@ -156,6 +159,8 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
   return {
     enabled: Boolean(raw?.enabled),
     useEphemeralScratch: raw?.useEphemeralScratch ?? true,
+    allowedWslDistros: [...(raw?.allowedWslDistros ?? [])],
+    wslCodexPath: raw?.wslCodexPath ?? DEFAULT_WSL_CODEX_PATH,
     maxConcurrentGlobal: raw?.maxConcurrentGlobal ?? DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL,
     defaultTimeoutSeconds: raw?.defaultTimeoutSeconds ?? DEFAULT_WORKER_TIMEOUT_SECONDS,
     spawnJitterMinMs: raw?.spawnJitterMinMs ?? DEFAULT_SPAWN_JITTER_MIN_MS,
@@ -466,6 +471,15 @@ export async function applyWorkerPoolSettingsUpdate(
     });
   }
 
+  // Tools edits only visible fields. Merge against the CAS-checked source,
+  // including an intentionally empty allowlist on disk.
+  function preserveWslSettings(current: WorkerPoolConfig | undefined) {
+    const requested = req.workerPool as WorkerPoolConfig;
+    const source = normalizeEffectiveWorkerPool(current ?? deps.cfg.workerPool);
+    if (requested.allowedWslDistros === undefined) normalizedWorkerPool.allowedWslDistros = source.allowedWslDistros;
+    if (requested.wslCodexPath === undefined) normalizedWorkerPool.wslCodexPath = source.wslCodexPath;
+  }
+
   const configFile = getLoadedConfigFile(deps.cfg);
   const lockKey = configFile ? path.resolve(configFile).toLowerCase() : '__inmem__';
 
@@ -569,6 +583,7 @@ export async function applyWorkerPoolSettingsUpdate(
               );
             }
 
+            preserveWslSettings(liveObj.workerPool);
             liveObj.auditMaxConcurrentGlobal = validatedAuditMax;
             liveObj.workerPool = normalizedWorkerPool;
 
@@ -671,6 +686,7 @@ export async function applyWorkerPoolSettingsUpdate(
           },
         );
       }
+      preserveWslSettings(deps.cfg.workerPool);
       deps.cfg.workerPool = structuredClone(normalizedWorkerPool);
       deps.cfg.auditMaxConcurrentGlobal = validatedAuditMax;
       deps.sidecarAudit?.setMaxConcurrentGlobal(validatedAuditMax);

@@ -4,6 +4,17 @@ import type {DatabaseSync} from 'node:sqlite';
 import type {Engine} from './types.ts';
 import {redactAuditSecrets} from './sidecar-audit-schema.ts';
 
+export const DEFAULT_WSL_CODEX_PATH = '/usr/local/bin/codex';
+
+export function isWslDistro(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
+}
+
+function parseDistro(value: unknown): string | undefined {
+  if (value === undefined || isWslDistro(value)) return value;
+  throw Object.assign(new Error('Invalid wslDistro name'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+}
+
 export type WorkerRunStatus =
   | 'queued'
   | 'running'
@@ -28,6 +39,8 @@ export type WorkerWakeMode = 'all' | 'each';
 export type WorkerWakeState = 'none' | 'pending' | 'delivered' | 'skipped';
 
 export interface StartWorkerItemRequest extends WorkerContextInput {
+  wslDistro?: string;
+  verifyTimeoutSeconds?: number;
   label?: string;
   goal: string;
   prompt?: string;
@@ -44,6 +57,7 @@ export interface StartWorkerItemRequest extends WorkerContextInput {
 }
 
 export interface StartWorkersBatchRequest {
+  wslDistro?: string;
   key?: string;
   wakeOn?: WorkerWakeMode;
   workdir?: string;
@@ -308,6 +322,8 @@ export function installWorkerPoolSchema(db: DatabaseSync): void {
 }
 
 export interface NormalizedWorkerItemRequest extends WorkerContextInput {
+  wslDistro?: string;
+  verifyTimeoutSeconds?: number;
   label: string;
   goal: string;
   prompt: string;
@@ -325,6 +341,7 @@ export interface NormalizedWorkerItemRequest extends WorkerContextInput {
 }
 
 export interface NormalizedWorkersBatchRequest {
+  wslDistro?: string;
   intentKey: string;
   requestHash: string;
   wakeOn: WorkerWakeMode;
@@ -391,6 +408,7 @@ export function normalizeStartWorkersRequest(
       {status: 400, code: 'WORKER_REQUEST_INVALID'},
     );
   }
+  const batchDistro = parseDistro(raw.wslDistro);
   const wakeOn: WorkerWakeMode = raw.wakeOn === undefined ? 'all' : raw.wakeOn;
   if (wakeOn !== 'all' && wakeOn !== 'each') {
     throw Object.assign(new Error('wakeOn must be "all" or "each"'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
@@ -422,6 +440,10 @@ export function normalizeStartWorkersRequest(
         status: 400,
         code: 'WORKER_REQUEST_INVALID',
       });
+    }
+    const wslDistro = parseDistro(item.wslDistro) ?? batchDistro;
+    if (wslDistro && engine !== 'auto' && engine !== 'codex') {
+      throw Object.assign(new Error('WSL workers require Codex'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
     }
     const profile = typeof item.profile === 'string' && item.profile.trim() ? item.profile.trim() : 'auto';
     if (profile.length > 64 || /[\x00-\x1f\x7f]/.test(profile)) {
@@ -493,6 +515,13 @@ export function normalizeStartWorkersRequest(
       }
     }
 
+    const verifyTimeout = item.verifyTimeoutSeconds;
+    if (verifyTimeout !== undefined &&
+        (!verifyCommand || !Number.isSafeInteger(verifyTimeout) || verifyTimeout < 30 || verifyTimeout > 900)) {
+      throw Object.assign(new Error('verifyTimeoutSeconds requires a worktree verifyCommand and an integer from 30 to 900'),
+        {status: 400, code: 'WORKER_REQUEST_INVALID'});
+    }
+
     let timeoutSeconds = defaultTimeoutSeconds;
     let timeoutSecondsExplicit = false;
     if (item.timeoutSeconds !== undefined) {
@@ -527,6 +556,8 @@ export function normalizeStartWorkersRequest(
       baseRef,
       allowedPaths,
       verifyCommand,
+      ...(wslDistro && {wslDistro}),
+      ...(verifyTimeout !== undefined && {verifyTimeoutSeconds: verifyTimeout}),
       timeoutSeconds,
       timeoutSecondsExplicit,
     };
@@ -560,6 +591,8 @@ export function normalizeStartWorkersRequest(
       baseRef: w.baseRef,
       allowedPaths: w.allowedPaths,
       verifyCommand: w.verifyCommand,
+      wslDistro: w.wslDistro,
+      verifyTimeoutSeconds: w.verifyTimeoutSeconds,
       ...normalizeWorkerContext(w),
       timeoutSeconds: w.timeoutSecondsExplicit ? w.timeoutSeconds : null,
     })),
@@ -569,6 +602,7 @@ export function normalizeStartWorkersRequest(
   return {
     intentKey,
     requestHash,
+    ...(batchDistro && {wslDistro: batchDistro}),
     wakeOn,
     workdir: batchWorkdir,
     baseRef: batchBaseRef,
@@ -584,6 +618,7 @@ export function computeLegacyWorkerBatchHash(
   normalized: NormalizedWorkersBatchRequest,
   storedTimeouts: readonly number[],
 ): string | null {
+  if (normalized.workers.some(w => w.wslDistro || w.verifyTimeoutSeconds !== undefined)) return null;
   if (storedTimeouts.length !== normalized.workers.length) return null;
   const legacyWorkers = normalized.workers.map((w, idx) => ({
     label: w.label,

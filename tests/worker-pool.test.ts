@@ -166,6 +166,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000, stepMs = 25
 
 function createHarness(options: {
   identity?: {project: string; entityId: string};
+  platform?: NodeJS.Platform;
+  verifyRunner?: typeof import('../src/worker-pool-git.ts').runWorkerVerifyCommand;
   execWorker: WorkerEngineExecutor;
   cfgOverride?: Partial<Config>;
   hasPendingRequests?: (cid: string) => boolean;
@@ -229,6 +231,8 @@ function createHarness(options: {
     triggerPump: () => {
       pumped++;
     },
+    platform: options.platform,
+    verifyRunner: options.verifyRunner,
     execWorker: options.execWorker,
   });
 
@@ -2468,4 +2472,73 @@ test('G180 queued workers revalidate selected material after admission without e
     assert.match(failed.errorMessage!, /potential secret/);
     assert.ok(!JSON.stringify(failed).includes(material));
   } finally { release(); h.cleanup(); }
+});
+
+test('WSL admission rejects the entire batch before reservation and confines auto selection and context to Codex', async () => {
+  const {makeChildContext} = await import('./fixtures/child-context.ts');
+  const {createSkill} = await import('../src/harness-v2/storage.ts');
+  const identity = {project: crypto.randomUUID(), entityId: crypto.randomUUID()};
+  const seen: string[] = [];
+  const checks: number[] = [];
+  const h = createHarness({identity, platform: 'win32',
+    execWorker: async input => {
+      seen.push(input.engine + '/' + input.wslDistro);
+      fs.writeFileSync(path.join(input.cwd, 'src', 'a.txt'), 'changed');
+      return {rawOutput: 'Done', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
+    },
+    verifyRunner: async params => {
+      assert.equal(params.wslDistro, 'ci');
+      assert.ok(params.workerId);
+      checks.push(params.timeoutMs!);
+      return {command: params.command, stdout: '', stderr: '', exitCode: 0, exitSignal: null,
+        timedOut: false, aborted: false, durationMs: 1};
+    },
+  });
+  try {
+    makeChildContext(h.cfg, h.repo, identity.project, identity.entityId, 'Lead');
+    createSkill(path.join(h.cfg.projects, 'Sample', '.cohavero'), 'project',
+      {name: 'alternate-dev', description: 'Other engine', engines: ['gemini'], body: 'other'});
+    const pool = h.cfg.workerPool!;
+    pool.allowedWslDistros = ['dev', 'ci'];
+    pool.profiles!['.gemini-primary'].weight = 100;
+    const valid = {goal: 'Build', allowedPaths: ['src/a.txt'], verifyCommand: 'make', wslDistro: 'ci', timeoutSeconds: 600};
+    const start = (patch: object, key = 'wsl-auto', distro = 'dev') => h.service.startBatch({
+      conversationId: h.chat.id, request: {key, wslDistro: distro, workers: [{...valid, ...patch}]},
+    });
+    for (const patch of [{engine: 'gemini'}, {engine: 'claude'}, {profile: '.gemini-primary'}, {wslDistro: 'other'}]) {
+      await assert.rejects(start(patch), {status: 400});
+    }
+    await assert.rejects(start({}, 'wsl-auto', 'other'), {status: 400});
+    await assert.rejects(start({skills: ['alternate-dev']}), {code: 'INVALID_WORKER_CONTEXT'});
+    await assert.rejects(h.service.startBatch({conversationId: h.chat.id, request: {
+      key: 'wsl-auto', workers: [valid, {...valid, wslDistro: 'other'}],
+    }}), {status: 400});
+    assert.equal(h.service.listBatchesForConversation(h.chat.id).length, 0);
+    assert.deepEqual(seen, []);
+    const batch = await start({verifyTimeoutSeconds: 80});
+    await waitFor(() => !h.service.hasActiveWorkers());
+    const row = h.service.getWorker(batch.workers[0].id, h.chat.id)!;
+    assert.equal(row.status, 'completed', row.errorMessage ?? '');
+    assert.equal(row.request.wslDistro, 'ci');
+    assert.equal(row.request.verifyTimeoutSeconds, 80);
+    assert.equal((await start({verifyTimeoutSeconds: 80})).duplicate, true);
+    await assert.rejects(start({verifyTimeoutSeconds: 81}), {status: 409});
+    await start({}, 'default-timeout');
+    await waitFor(() => !h.service.hasActiveWorkers());
+    await start({verifyTimeoutSeconds: 900, timeoutSeconds: 60}, 'cap-timeout');
+    await waitFor(() => !h.service.hasActiveWorkers());
+    assert.deepEqual(checks, [80_000, 300_000, 60_000]);
+    assert.deepEqual(seen, ['codex/ci', 'codex/ci', 'codex/ci']);
+  } finally { h.cleanup(); }
+});
+
+test('WSL cannot reserve a key on a non-Windows host', async () => {
+  const h = createHarness({platform: 'linux', execWorker: async () => { throw Error('unexpected launch'); }});
+  try {
+    h.cfg.workerPool!.allowedWslDistros = ['test'];
+    await assert.rejects(h.service.startBatch({conversationId: h.chat.id, request: {
+      key: 'unsupported', wslDistro: 'test', workers: [{goal: 'Inspect', workspace: 'read_only'}],
+    }}), {status: 400});
+    assert.equal(h.service.listBatchesForConversation(h.chat.id).length, 0);
+  } finally { h.cleanup(); }
 });

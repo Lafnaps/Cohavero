@@ -1,3 +1,4 @@
+import {assertWslAllowed} from './worker-pool-wsl.ts';
 import {workerScratchBases, trackChildScratch} from './ephemeral-scratch.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
 import fs from 'node:fs';
@@ -102,6 +103,7 @@ export interface WorkerPoolDeps {
   notify: (id: string, list?: boolean, catalog?: boolean) => void;
   event: (id: string, type: string, title: string, value?: any) => void;
   triggerPump: (conversationId: string) => void;
+  platform?: NodeJS.Platform;
   execWorker?: WorkerEngineExecutor;
   verifyRunner?: typeof runWorkerVerifyCommand;
   createWorktree?: typeof createWorkerWorktree;
@@ -122,6 +124,7 @@ interface ActiveWorkerRuntime {
   ownedBranchShas: string[];
   baseSha: string | null;
   scratchRoot: string;
+  wsl: boolean;
   controller: AbortController;
   child: ChildProcess | null;
   drainChild: DrainChild | null;
@@ -273,6 +276,7 @@ function buildWorkerPrompt(item: NormalizedWorkerItemRequest, workspaceMode: Wor
     'Goal:',
     item.goal,
   ];
+  if (item.wslDistro) lines.push('Run Linux commands in WSL. Put temporary build products in $TMPDIR.');
   if (item.prompt) {
     lines.push('', 'Additional instructions:', item.prompt);
   }
@@ -777,6 +781,12 @@ export class WorkerPoolService {
       poolCfg.defaultTimeoutSeconds ?? DEFAULT_WORKER_TIMEOUT_SECONDS,
     );
 
+    const checkWsl = (distro: string) => assertWslAllowed(poolCfg, distro, this.deps.platform);
+    if (normalized.wslDistro) checkWsl(normalized.wslDistro);
+    for (const worker of normalized.workers) {
+      if (worker.wslDistro) checkWsl(worker.wslDistro);
+    }
+
     const chat = this.deps.store.get(params.conversationId);
     if (this.isConversationStopped(chat)) {
       throw Object.assign(new Error('Cannot start workers while the chat or project is stopped by owner.'), {
@@ -834,7 +844,7 @@ export class WorkerPoolService {
       const elig = validateWorkerPoolRequestEligibility({
         cfg: this.deps.cfg,
         allProfiles,
-        requestedEngine: item.engine,
+        requestedEngine: item.wslDistro ? 'codex' : item.engine,
         requestedProfile: item.profile,
       });
       if (!elig.ok) {
@@ -973,6 +983,8 @@ export class WorkerPoolService {
             baseRef: pw.normalized.baseRef,
             ...(pw.normalized.allowedPaths.length ? {allowedPaths: pw.normalized.allowedPaths} : {}),
             ...(pw.normalized.verifyCommand ? {verifyCommand: pw.normalized.verifyCommand} : {}),
+            ...(pw.normalized.wslDistro && {wslDistro: pw.normalized.wslDistro}),
+            ...(pw.normalized.verifyTimeoutSeconds && {verifyTimeoutSeconds: pw.normalized.verifyTimeoutSeconds}),
             timeoutSeconds: pw.normalized.timeoutSeconds,
           },
           createdAt,
@@ -1193,7 +1205,7 @@ export class WorkerPoolService {
         store: this.deps.store,
         activeByProfile: this.activeByProfile,
         activeGlobalCount: this.active.size,
-        requestedEngine: item.normalized.engine,
+        requestedEngine: item.normalized.wslDistro ? 'codex' : item.normalized.engine,
         requestedProfile: item.normalized.profile,
         requestedModel: item.normalized.model,
         requestedEffort: item.normalized.effort,
@@ -1366,6 +1378,7 @@ export class WorkerPoolService {
       ownedBranchShas: [],
       baseSha: item.baseSha,
       scratchRoot,
+      wsl: Boolean(item.normalized.wslDistro),
       controller,
       child: null,
       drainChild: null,
@@ -1431,6 +1444,9 @@ export class WorkerPoolService {
         return;
       }
 
+      if (item.normalized.wslDistro) {
+        assertWslAllowed(this.deps.cfg.workerPool, item.normalized.wslDistro, this.deps.platform);
+      }
       assertNoReparseInChain(runtime.scratchRoot);
       fs.mkdirSync(runtime.scratchRoot, {recursive: true});
       assertNoReparseInChain(runtime.scratchRoot);
@@ -1490,6 +1506,7 @@ export class WorkerPoolService {
       const execRes = await this.execWorker({
         batchId: runtime.batchId,
         workerId: runtime.workerId,
+        wslDistro: item.normalized.wslDistro,
         label: item.normalized.label,
         engine: target.engine,
         profile: target.profile,
@@ -1561,19 +1578,20 @@ export class WorkerPoolService {
         }
 
         if (item.normalized.verifyCommand) {
-          const verifyTemp = path.join(runtime.scratchRoot, 'verify-tmp');
-          fs.mkdirSync(verifyTemp, {recursive: true});
-          const verifyEnv = buildIsolatedWorkerEnv({
-            engine: target.engine,
-            profilePath: target.profile.path,
-            tempDir: verifyTemp,
-          });
+          let verifyEnv: NodeJS.ProcessEnv = {};
+          if (!runtime.wsl) {
+            const tempDir = path.join(runtime.scratchRoot, 'verify-tmp');
+            fs.mkdirSync(tempDir, {recursive: true});
+            verifyEnv = buildIsolatedWorkerEnv({engine: target.engine, profilePath: target.profile.path, tempDir});
+          }
           verifyResult = await this.verifyRunner({
             cfg: this.deps.cfg,
+            workerId: runtime.workerId,
+            wslDistro: item.normalized.wslDistro,
             command: item.normalized.verifyCommand,
             cwd: runtime.worktreePath,
             env: verifyEnv,
-            timeoutMs: Math.min(timeoutMs, 300_000),
+            timeoutMs: Math.min(timeoutMs, (item.normalized.verifyTimeoutSeconds ?? 300) * 1000),
             signal: runtime.controller.signal,
             onChild: bindChild,
           });
@@ -2390,7 +2408,7 @@ export class WorkerPoolService {
           .run(wid);
       } catch {}
       run.controller.abort();
-      killWorkerProcessTree(run.child);
+      if (!run.wsl) killWorkerProcessTree(run.child);
       cancelledNow.push(wid);
       waitPromises.push(run.promise);
     }
@@ -2523,7 +2541,7 @@ export class WorkerPoolService {
           .run(run.workerId);
       } catch {}
       run.controller.abort();
-      killWorkerProcessTree(run.child);
+      if (!run.wsl) killWorkerProcessTree(run.child);
       waitPromises.push(run.promise);
     }
 
@@ -2769,7 +2787,7 @@ export class WorkerPoolService {
       affectedBatches.add(run.batchId);
       run.cancelReason = 'Cancelled by manager shutdown';
       run.controller.abort();
-      killWorkerProcessTree(run.child);
+      if (!run.wsl) killWorkerProcessTree(run.child);
       waitPromises.push(run.promise);
     }
 

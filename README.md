@@ -122,6 +122,31 @@ restricted filenames, secret-like values and oversized selections stop delivery.
 Worker reports can end with `## Learned Pitfalls` and up to three short bullets.
 These notes appear in the worker result and the parent notification.
 
+## Running Codex workers in WSL 2
+
+On Windows, add the names of trusted distributions to `workerPool.allowedWslDistros`
+in the host configuration. The list starts empty. Set `workerPool.wslCodexPath` to
+the absolute Linux executable path if it differs from `/usr/local/bin/codex`.
+Tools preserves both host settings when you save the pool.
+
+Each distribution needs Bash, Python 3, a working Codex installation with its
+matching helpers (including `codex-code-mode-host` for models that use it), and
+the default drive mounts under `/mnt`. Use a trusted Linux account. Each run
+stages a private copy of the selected profile's authentication file and removes
+it before verification. The CLI runs with the requested workspace sandbox.
+Verification runs as the distribution user in a separate Bash process with its
+own temporary directory. Only use trusted verification commands.
+
+Set `wslDistro` on `start_workers` to select the default distribution for the
+batch. Individual items and `start_worker` can set their own distribution.
+Automatic selection then considers only Codex profiles. Windows still creates
+the worktree, checks the allowed paths before and after verification, and
+commits the result. Use `$TMPDIR` for Linux build outputs.
+
+A worktree item with a `verifyCommand` can set `verifyTimeoutSeconds` from 30
+through 900. The default is 300 seconds. The worker timeout caps this value on
+both Windows and Linux.
+
 ## Optional ephemeral storage
 
 In strict mode, set `ephemeralScratch` on the host in the storage policy and

@@ -220,6 +220,7 @@ const tools = [
       properties: {
         key: { type: "string", minLength: 3, maxLength: 128, description: "Required stable idempotency key (3-128 chars, e.g. 'wave-1'); reuse the same key on retry within the same task." },
         wakeOn: { type: "string", enum: ["all", "each"], description: "Wake policy: 'all' (default, one consolidated wake after all workers finish) or 'each' (incremental wake per worker)." },
+        wslDistro: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "Default allowed WSL distribution for Codex workers on Windows." },
         workdir: { type: "string", description: "Optional default absolute path to the repository directory for all workers in the batch." },
         baseRef: { type: "string", description: "Optional default git base ref (default 'HEAD') for worktree workers." },
         workers: {
@@ -242,6 +243,8 @@ const tools = [
               allowedPaths: { type: "array", items: { type: "string" }, maxItems: 64, description: "Optional repository-relative path/glob allowlist enforced fail-closed after completion. For workspace='worktree', an explicit empty array [] is rejected; pass concrete patterns or ['**'] for full-repo access." },
               skills: { type: "array", maxItems: 8, uniqueItems: true, items: { type: "string" }, description: "Active skill names to include explicitly." },
               kbRefs: { type: "array", minItems: 1, maxItems: 5, uniqueItems: true, items: { type: "string" }, description: "Markdown paths relative to the project KB directory." },
+              wslDistro: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "Run Codex and verification in this allowed WSL distribution on Windows." },
+              verifyTimeoutSeconds: { type: "integer", minimum: 30, maximum: 900, description: "Timeout for a worktree verifyCommand, capped by the worker timeout (default 300)." },
               verifyCommand: { type: "string", description: "Optional verification command executed automatically inside the worktree after scope verification (worktree mode only)." },
               timeoutSeconds: { type: "integer", minimum: 60, maximum: 3600, description: "Optional per-worker timeout in seconds (60..3600)." },
             },
@@ -275,6 +278,8 @@ const tools = [
         allowedPaths: { type: "array", items: { type: "string" }, maxItems: 64, description: "Optional repository-relative path/glob allowlist; empty array [] is rejected for worktree mode." },
         skills: { type: "array", maxItems: 8, uniqueItems: true, items: { type: "string" }, description: "Active skill names to include explicitly." },
         kbRefs: { type: "array", minItems: 1, maxItems: 5, uniqueItems: true, items: { type: "string" }, description: "Markdown paths relative to the project KB directory." },
+        wslDistro: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "Run Codex and verification in this allowed WSL distribution on Windows." },
+        verifyTimeoutSeconds: { type: "integer", minimum: 30, maximum: 900, description: "Timeout for a worktree verifyCommand, capped by the worker timeout (default 300)." },
         verifyCommand: { type: "string" },
         timeoutSeconds: { type: "integer", minimum: 60, maximum: 3600 },
       },

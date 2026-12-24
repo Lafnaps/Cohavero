@@ -1861,3 +1861,44 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
     server.close();
   }
 });
+
+test('WSL host settings survive Tools saves, including a CAS reload and an explicit allowlist reset', async () => {
+  const root = makeTempDir('pool-host-');
+  try {
+    const auditAllowedWorkdirs = {[crypto.randomUUID()]: [path.join(root, 'src')]};
+    const workerPool = {enabled: false, allowedWslDistros: ['dev.1'], wslCodexPath: '/opt/tools/codex'};
+    const {cfg, configPath} = createDiskBackedConfig(root, {workerPool, auditAllowedWorkdirs});
+    const deps = {cfg, allProfiles: () => []};
+    const get = () => readWorkerPoolSettingsSnapshot(deps);
+    assert.deepEqual(cfg.auditAllowedWorkdirs, auditAllowedWorkdirs);
+    assert.equal(get().diskDiffersFromLive, false);
+    const old = get().configSha256;
+    const disk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    disk.workerPool.allowedWslDistros = ['dev.2'];
+    fs.writeFileSync(configPath, JSON.stringify(disk));
+    const submit = (expectedConfigSha256: string, patch = {}) => applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256, auditMaxConcurrentGlobal: 5, workerPool: {enabled: false, maxConcurrentGlobal: 3, ...patch},
+    });
+    assert.equal(get().diskDiffersFromLive, true);
+    await assert.rejects(submit(old), {status: 409});
+    await submit(get().configSha256);
+    for (const current of [cfg, loadConfigFromPath(configPath)]) {
+      assert.deepEqual(current.auditAllowedWorkdirs, auditAllowedWorkdirs);
+      assert.deepEqual(current.workerPool?.allowedWslDistros, ['dev.2']);
+      assert.equal(current.workerPool?.wslCodexPath, workerPool.wslCodexPath);
+      assert.equal(current.workerPool?.maxConcurrentGlobal, 3);
+    }
+    assert.equal(get().diskDiffersFromLive, false);
+    await submit(get().configSha256, {allowedWslDistros: []});
+    assert.deepEqual(get().workerPool.allowedWslDistros, []);
+    assert.equal(get().workerPool.wslCodexPath, workerPool.wslCodexPath);
+    assert.equal(get().diskDiffersFromLive, false);
+    const memory = {...cfg, workerPool};
+    const snapshot = readWorkerPoolSettingsSnapshot({...deps, cfg: memory});
+    await applyWorkerPoolSettingsUpdate({...deps, cfg: memory}, {
+      expectedConfigSha256: snapshot.configSha256, auditMaxConcurrentGlobal: 3, workerPool: {enabled: false},
+    });
+    assert.deepEqual(memory.workerPool.allowedWslDistros, ['dev.1']);
+    assert.equal(memory.workerPool.wslCodexPath, workerPool.wslCodexPath);
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
+});
