@@ -134,7 +134,8 @@ export function DeliveryPicker({value,onChange,interruptsActiveTurn=false,steers
 }
 
 /** Touch hold selects delivery timing; only a subsequent ordinary click sends. */
-export function DeliverySend({value,onChange,onSend,disabled,sending,recipient,interruptsActiveTurn=false,steersActiveTurn=false}: {
+export function DeliverySend({value,onChange,onSend,disabled,sending,recipient,decisionLabel,interruptsActiveTurn=false,steersActiveTurn=false}: {
+  decisionLabel?:string;
   value:string;onChange:(value:string)=>void;onSend:()=>void;disabled:boolean;sending:boolean;recipient:string;interruptsActiveTurn?:boolean;steersActiveTurn?:boolean;
 }) {
   const { t } = useI18n();
@@ -164,11 +165,11 @@ export function DeliverySend({value,onChange,onSend,disabled,sending,recipient,i
   },[]);
   useEffect(()=>{if(sending||recipient)cancel();},[sending,recipient]);
   return <>
-    {!recipient && <DeliveryPicker value={value} onChange={onChange} interruptsActiveTurn={interruptsActiveTurn} steersActiveTurn={steersActiveTurn} detailsRef={picker} editorRef={editor} returnFocusRef={button}/>}
+    {!recipient && !decisionLabel && <DeliveryPicker value={value} onChange={onChange} interruptsActiveTurn={interruptsActiveTurn} steersActiveTurn={steersActiveTurn} detailsRef={picker} editorRef={editor} returnFocusRef={button}/>}
     <button ref={button} type="button" className="send" disabled={sending || (disabled && Boolean(recipient))}
       aria-disabled={disabled ? "true" : undefined}
-      aria-label={action.sendAriaLabel}
-      title={action.sendTitle}
+      aria-label={decisionLabel || action.sendAriaLabel}
+      title={decisionLabel || action.sendTitle}
       onPointerDown={e=>{
         if(!e.isPrimary||e.button!==0){cancel();ownsPointer.current=false;return;}
         cancel();suppressClick.current=false;editor.current=null;ownsPointer.current=true;

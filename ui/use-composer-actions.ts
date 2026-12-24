@@ -239,9 +239,14 @@ export function useComposerActions(opts: UseComposerActionsOptions) {
           });
         }
       }
-      // Pre-send guard: never move draft into chat timeline when an incoming colleague
-      // work item is blocking ordinary send; keep text/files intact and highlight the override bar.
-      if (!effectiveRecipient && !overrideIncomingWork && effectiveSession?.laneView?.blockingIncomingWork) {
+      // An owner reply is a work decision, never a new message or steer intent.
+      const blocking = effectiveSession?.laneView?.blockingIncomingWork;
+      if (!effectiveRecipient && !overrideIncomingWork && blocking) {
+        if (blocking.status === 'waiting_owner' && blocking.overrideActions?.canResume !== false &&
+            effectiveSession.identity.conversationId === id && !effectiveSession.laneView.historical &&
+            !effectiveSession.laneView.externalTerminal && effectiveSession.execution?.kind !== 'external_run') {
+          return await resumeUnderLock(id, blocking);
+        }
         setBlockingPulse((n) => n + 1);
         return;
       }
@@ -428,12 +433,32 @@ export function useComposerActions(opts: UseComposerActionsOptions) {
   async function resumeBlockingWork(work: BlockingIncomingWorkView, overrideResolution?: string) {
     if (!selected || sendingNowRef.current.has(selected) || uploading || getPaneUploadCount(source, selected) > 0) return;
     const id = selected;
-    const {currentChat, currentSession} = getContext();
+    sendingNowRef.current.add(id);
+    setSendingChats((old) => ({...old, [id]: true}));
+    try {
+      await resumeUnderLock(id, work, overrideResolution);
+    } finally {
+      sendingNowRef.current.delete(id);
+      setSendingChats((old) => {
+        const next = {...old};
+        delete next[id];
+        return next;
+      });
+    }
+  }
+
+  async function resumeUnderLock(id: string, work: BlockingIncomingWorkView, overrideResolution?: string) {
+    const {currentChat, currentSession, currentExternalRun} = getContext();
+    if (currentExternalRun || selectedRef.current !== id) return;
     const effectiveWork =
       currentSession?.identity?.conversationId === id &&
       currentSession.laneView?.blockingIncomingWork?.id === work.id
         ? currentSession.laneView.blockingIncomingWork
         : work;
+    if (effectiveWork.status !== work.status || effectiveWork.updatedAt !== work.updatedAt) {
+      setBlockingPulse((n) => n + 1);
+      return;
+    }
     if (effectiveWork.overrideActions && !effectiveWork.overrideActions.canResume) {
       composerError(
         id,
@@ -468,8 +493,6 @@ export function useComposerActions(opts: UseComposerActionsOptions) {
     const initialDraftVersion = useOverrideResolution ? '' : draftVersion(browserStorage, id);
     const sentFilesSnapshot = useOverrideResolution ? [] : [...files];
     const initialFileIds = JSON.stringify(sentFilesSnapshot.map((f) => f.id));
-    sendingNowRef.current.add(id);
-    setSendingChats((old) => ({...old, [id]: true}));
     composerError(id, '');
     try {
       await post('/workspace/work/' + encodeURIComponent(effectiveWork.id) + '/resume', {
@@ -521,13 +544,6 @@ export function useComposerActions(opts: UseComposerActionsOptions) {
         refreshQueue?.current?.request({list: true, detail: true}, true);
         refresh?.();
       }
-    } finally {
-      sendingNowRef.current.delete(id);
-      setSendingChats((old) => {
-        const next = {...old};
-        delete next[id];
-        return next;
-      });
     }
   }
 

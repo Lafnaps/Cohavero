@@ -2,6 +2,7 @@ import {ChatHeaderControls, clearHeaderCatalogCache, GeminiContextHintChip, reso
 import {GeminiEphemeralProgress} from './gemini-live-status';
 import {ToolsModal} from './tools-modal';
 import {ChatErrorBoundary} from './chat-error-boundary';
+import {BlockedChildDecisionsBar} from './blocked-child-decisions-bar';
 import {ChatComposer} from './chat-composer';
 import {ChatMessageItem, DeferredTurnDivider} from './chat-message-item';
 import {useChatComposer} from './use-chat-composer';
@@ -2587,6 +2588,9 @@ function App() {
                   </button>
                 </div>
               )}
+              <BlockedChildDecisionsBar lane={primarySession.boundCurrentSession?.laneView}
+                project={c.project} post={post} onOpen={choose}
+                onRefresh={() => refreshQueue.current?.request({list:true,detail:true},true)} />
               <ChatComposer
                 chatId={c.id}
                 chatTitle={c.title}

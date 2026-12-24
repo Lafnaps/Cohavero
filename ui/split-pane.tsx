@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BlockedChildDecisionsBar } from "./blocked-child-decisions-bar";
 import { ChatComposer } from "./chat-composer";
 import { ChatMessageItem } from "./chat-message-item";
 import { deferredTurnAnchors } from "./chat-reading-helpers";
@@ -402,7 +403,10 @@ export const SplitPane = React.memo(function SplitPane({
           messages={detail?.messages || []} execution={detail?.execution} serverNow={detail?.serverNow} clock={executionClock}
           onProgress={() => (onOpenProgress ? onOpenProgress(chatId) : onPromoteToPrimary(chatId))} />
       )}
+      <BlockedChildDecisionsBar lane={session.boundCurrentSession?.laneView}
+        project={chat?.project} post={post} onOpen={onSelectSecond} onRefresh={() => refreshDetailRef.current()} />
       <ChatComposer
+        currentExternalRun={session.isExternalRun}
         compact
         chatId={chatId}
         chatTitle={chat?.title}

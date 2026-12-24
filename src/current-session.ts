@@ -138,6 +138,8 @@ function semanticLaneViewDigestInput(lv: LaneView) {
           canContinue: lv.taskWait.canContinue ?? false,
         }
       : null,
+    blockedChildDecisions: lv.blockedChildDecisions?.map(({workId, conversationId, updatedAt, reportMessageId, overrideActions}) =>
+      [workId, conversationId, updatedAt, reportMessageId, overrideActions.canResume, overrideActions.canCancel, overrideActions.canCancelAndSend]),
     blockingIncomingWork: lv.blockingIncomingWork
       ? {
           id: lv.blockingIncomingWork.id,
@@ -188,6 +190,7 @@ export function semanticCapabilities(
 export function observeCurrentSession(input:{spec:Pick<EntitySpec,'id'|'project'|'entity'|'engines'|'lastEngine'|'defaultEngine'>;
   conversation?:Conversation;active:ActiveRun|null;discoveryError?:string|null;observedAt:string;localHostId:string;
   managed:boolean;managedRunning?:boolean;activity?:SessionActivityObservation;attention?:any;delegation?:LaneDelegation;
+  blockedChildDecisions?: LaneView['blockedChildDecisions'];
   taskWait?:TaskWaitView;continuationMode?:LaneContinuationMode;blockingIncomingWork?:BlockingIncomingWorkView;ownerReconcileConfirm?:OwnerReconcileConfirmView;
   policy:CurrentSessionPolicy;history?:any;allowed?:Partial<Record<CurrentAction,boolean|null>>;
   actionReasons?:Partial<Record<CurrentAction,string>>;transferVerified?:boolean;bridgeVerified?:boolean}):CurrentSessionObservation {
@@ -243,7 +246,7 @@ export function observeCurrentSession(input:{spec:Pick<EntitySpec,'id'|'project'
     {identity,execution,policy:displayPolicy,attention:input.attention},
     c,
     input.delegation,
-    {unstarted,taskWait:input.taskWait,continuationMode:input.continuationMode,blockingIncomingWork:input.blockingIncomingWork,ownerReconcileConfirm:input.ownerReconcileConfirm},
+    {unstarted,blockedChildDecisions:input.blockedChildDecisions,taskWait:input.taskWait,continuationMode:input.continuationMode,blockingIncomingWork:input.blockingIncomingWork,ownerReconcileConfirm:input.ownerReconcileConfirm},
   );
   // Semantic revision (P1-2): omits localizable display copy (title/reason/label/pillLabel) while
   // hashing all structural states, codes, bindings, revisions, capability booleans, and counters.

@@ -21,6 +21,7 @@ import {projectTaskWait, type BlockingIncomingWorkView, type OwnerReconcileConfi
 import {evaluateOwnerReconcileConfirm} from './owner-reconcile-confirm.ts';
 import {isChildWaitOwnedByActiveParent} from './owner-attention.ts';
 import {hasActiveTaskContinuation, hasUnknownTaskDispatch} from './task-disposition.ts';
+import {blockedChildDecisions} from './blocked-child-decisions.ts';
 import {laneDelegation} from './waiting-lanes.ts';
 import {eligibilityDecision, validLaneEligibilityAny, validOwnerStop} from './lane-availability.ts';
 import {cooperativeReadBatched} from './read-projection.ts';
@@ -570,6 +571,8 @@ export function createSessionProjector(ctx: ManagerContext) {
         };
       }
     }
+    const delegation = c ? laneDelegation(store, c, projectCatalog.value) : undefined;
+    const parentId = delegation?.runOrigin?.workId || activeOwnerTask?.id;
     const observation = observeCurrentSession({
       spec,
       conversation: c,
@@ -584,7 +587,9 @@ export function createSessionProjector(ctx: ManagerContext) {
       history,
       transferVerified: false,
       attention,
-      delegation: c ? laneDelegation(store, c, projectCatalog.value) : undefined,
+      delegation,
+      blockedChildDecisions: c && parentId && !active && !targetError && !found.error
+        ? blockedChildDecisions(ctx, c.id, parentId, snapshot) : undefined,
       taskWait,
       continuationMode,
       blockingIncomingWork,

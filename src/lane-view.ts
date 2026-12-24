@@ -66,6 +66,7 @@ export type LaneLabelCode =
   | 'stopped_waiting_external'
   | 'waiting_external'
   | 'waiting_peer_entity'
+  | 'incoming_decision_needed'
   | 'assignment_paused'
   | 'waiting_reports_count'
   | 'waiting_colleagues'
@@ -150,6 +151,17 @@ export interface BlockingIncomingWorkView {
   hadExternalToolCalls?: boolean;
   /** Server-authoritative override permissions so the UI never duplicates Stop/uncertain/reconciling logic. */
   overrideActions?: BlockingIncomingWorkOverrideActions;
+}
+
+export interface BlockedChildDecisionView extends Pick<BlockingIncomingWorkView,
+  'updatedAt' | 'key' | 'root' | 'reportStatus' | 'reportMessageId' | 'nextStep'> {
+  workId: string;
+  conversationId: string | null;
+  targetEntity: string;
+  targetProject: string;
+  targetProjectName?: string;
+  summary: string;
+  overrideActions: BlockingIncomingWorkOverrideActions;
 }
 
 export interface OwnerReconcileConfirmView {
@@ -392,6 +404,7 @@ export interface LaneView {
   taskWait?: TaskWaitView;
   /** Read-only metadata for an incoming colleague work currently holding ordinary POST /messages. */
   blockingIncomingWork?: BlockingIncomingWorkView;
+  blockedChildDecisions?: BlockedChildDecisionView[];
   /** Server-authoritative owner reconcile confirmation metadata after a stopped reconcile on an owner turn. */
   ownerReconcileConfirm?: OwnerReconcileConfirmView;
   ownerRequired: boolean;
@@ -425,6 +438,7 @@ export function projectLaneView(
     taskWait?: TaskWaitView;
     continuationMode?: LaneContinuationMode;
     blockingIncomingWork?: BlockingIncomingWorkView;
+    blockedChildDecisions?: BlockedChildDecisionView[];
     ownerReconcileConfirm?: OwnerReconcileConfirmView;
   },
 ): LaneView {
@@ -618,9 +632,9 @@ export function projectLaneView(
   } else if (parentOwnedIncomingWait && blockingIncomingWork && !paused) {
     runState = 'waiting_children';
     if (blockingIncomingWork.fromEntity) {
-      labelCode = 'waiting_peer_entity';
+      labelCode = 'incoming_decision_needed';
       labelParams = {entity: blockingIncomingWork.fromEntity};
-      label = `Waiting for ${blockingIncomingWork.fromEntity}`;
+      label = `Assignment from ${blockingIncomingWork.fromEntity} · decision needed`;
     } else {
       labelCode = 'assignment_paused';
       label = 'Assignment paused';
@@ -629,7 +643,7 @@ export function projectLaneView(
       ? ` (child reports: ${childrenProgress.completed} of ${childrenProgress.total})`
       : '';
     reason = blockingIncomingWork.fromEntity
-      ? `Lane is held by an assignment from ${blockingIncomingWork.fromEntity}${childSuffix}. Replies usually belong in the parent lane.`
+      ? `Waiting for your decision on the assignment from ${blockingIncomingWork.fromEntity}. Reply here or confirm from ${blockingIncomingWork.fromEntity}.`
       : `Lane is held by a paused incoming assignment${childSuffix}.`;
   } else if (childrenProgress || chat?.status === 'waiting_children' || attention?.waitKind === 'children') {
     runState = 'waiting_children';
@@ -732,7 +746,7 @@ export function projectLaneView(
   }
 
   let pillCode: LanePillCode = labelCode;
-  let pillLabel = label;
+  let pillLabel = labelCode === 'incoming_decision_needed' ? `Decision · ${blockingIncomingWork!.fromEntity}` : label;
   if (!parentOwnedIncomingWait) {
     if (activeWaitingOn?.active && runState === 'waiting_children') {
       pillCode = 'waiting_colleagues_count';
@@ -777,6 +791,8 @@ export function projectLaneView(
     ...(delegation ? {delegation} : {}),
     ...(taskWait ? {taskWait} : {}),
     ...(effectiveBlockingWork ? {blockingIncomingWork: effectiveBlockingWork} : {}),
+    ...(!historical && !externalTerminal && options?.blockedChildDecisions?.length
+      ? {blockedChildDecisions: options.blockedChildDecisions} : {}),
     ...(ownerReconcileConfirm ? {ownerReconcileConfirm} : {}),
     ownerRequired,
     ...(ownerDetail ? {ownerDetail} : {}),

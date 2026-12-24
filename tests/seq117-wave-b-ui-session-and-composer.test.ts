@@ -377,7 +377,24 @@ test('ChatComposer blocking bar explains empty-input prerequisite when resume ov
     }),
   );
   assert.match(waitingEmpty, /data-testid="blocking-resume-input-hint"/);
-  assert.match(waitingEmpty, /Write a follow-up instruction below to enable resuming the assignment/);
+  assert.match(waitingEmpty, /Type your reply below and press Enter/);
+  const filled = (extra: object) => renderToStaticMarkup(React.createElement(ChatComposer, {
+    ...baseProps, getDraft: () => 'Approved', hasCurrentSession: true, onOpenParentChat: () => {},
+    blockingIncomingWork: makeBlocking({status: 'waiting_owner', parentOwned: true}), ...extra,
+  }));
+  for (const compact of [false, true]) {
+    const html = filled({compact});
+    assert.match(html, /class="send"(?![^>]*aria-disabled="true")[^>]*aria-label="Reply &amp; resume assignment"/);
+    assert.match(html, /Open Worker-Dev/);
+    assert.match(html, /Cancel assignment and send/);
+    assert.doesNotMatch(html, /Move draft|After check/);
+    for (const props of [
+      {currentExternalRun: true},
+      {blockingIncomingWork: makeBlocking({status: 'uncertain'})},
+      {blockingIncomingWork: makeBlocking({status: 'waiting_owner', overrideActions: {canResume:false}})},
+    ]) assert.match(filled({compact, ...props}), /class="send"[^>]*aria-disabled="true"/);
+  }
+  assert.doesNotMatch(filled({recipient: 'other'}), /Reply &amp; resume assignment/);
 
   const deniedEmpty = renderToStaticMarkup(
     React.createElement(ChatComposer, {

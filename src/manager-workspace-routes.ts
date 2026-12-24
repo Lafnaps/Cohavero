@@ -1226,6 +1226,10 @@ export async function handleManagerWorkspaceRoute(
     }
     if (!result) throw Error("Unknown work action");
     if (result.conversationId) notify(result.conversationId, true);
+    // A sibling may still need a decision even if the parent's own status did not change.
+    if (parts[4] === "resume" && !rearmedParentConversationId && result.parent) {
+      try { rearmedParentConversationId = workspaceMail.get(result.parent).conversationId || null; } catch {}
+    }
     if (rearmedParentConversationId && rearmedParentConversationId !== result.conversationId)
       notify(rearmedParentConversationId, true);
     if (cancelledParentConversationId && cancelledParentConversationId !== result.conversationId)

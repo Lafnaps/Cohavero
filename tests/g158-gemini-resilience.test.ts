@@ -917,6 +917,8 @@ test('G158-4 (incl. R1-05): send_work rejects waiting_owner deadlock for same br
       err?.status === 409 &&
       err?.code === 'RECIPIENT_WAITING_OWNER_BLOCKED' &&
       err?.blockingWorkId === w1.id &&
+      String(err.message).includes('child approval bar') &&
+      String(err.message).includes('directly in') &&
       !String(err?.message).includes('cancel_work'),
   );
 
@@ -1163,6 +1165,10 @@ test('G158-4 (R1-06 & R1-10): HTTP internal routes share cancel_work authority (
   const bodyActiveSend: any = await resActiveSend.json();
   assert.equal(bodyActiveSend.code, 'RECIPIENT_WAITING_OWNER_BLOCKED');
   assert.equal(bodyActiveSend.blockingWorkId, leafWork.id);
+  assert.match(bodyActiveSend.error, /owner's direct decision/);
+  assert.match(bodyActiveSend.error, /child approval bar/);
+  assert.match(bodyActiveSend.error, /Only if abandoning/);
+  assert.doesNotMatch(bodyActiveSend.error, /retry send_work/);
   assert.match(bodyActiveSend.error, new RegExp(`cancel_work\\(id="${leafWork.id}"`));
 
   // Following the hint: cancel_work succeeds (200), then send_work succeeds (200)!

@@ -237,9 +237,11 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
     cancelDeniedReason,
     cancelAndSendDeniedReason,
   ]);
-  const sendBlocked =
-    (compact ? !sendAllowed : currentExternalRun || (!recipient && hasCurrentSession && !sendAllowed)) ||
-    !!activeBlocking;
+  const decision = activeBlocking?.status === 'waiting_owner';
+  const isDirectOwnerDecisionReply = Boolean(decision && onResumeBlockingWork && canResumeBlocking && !currentExternalRun);
+  const submit = isDirectOwnerDecisionReply ? onResumeBlockingWork! : onSend;
+  const sendBlocked = currentExternalRun || (!isDirectOwnerDecisionReply &&
+    (!!activeBlocking || (compact ? !sendAllowed : !recipient && hasCurrentSession && !sendAllowed)));
   const blockingTone = activeBlocking
     ? activeBlocking.status === 'uncertain'
       ? 'danger'
@@ -311,7 +313,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
 
   const blockingResumeInputHint =
     activeBlocking && onResumeBlockingWork && canResumeBlocking && !hasPayload && !showQuickRetryFailure
-      ? t('composer.blockingEmptyHint')
+      ? t(decision ? 'composer.decisionHint' : 'composer.blockingEmptyHint')
       : '';
 
   return (
@@ -363,9 +365,9 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
                 <button
                   type="button"
                   disabled={sending || uploading}
-                  onClick={() => onOpenParentChat(activeBlocking.fromConversationId!, hasPayload)}
+                  onClick={() => onOpenParentChat(activeBlocking.fromConversationId!, !decision && hasPayload)}
                 >
-                  {hasPayload
+                  {!decision && hasPayload
                     ? t('composer.moveDraftToParent', { parent: activeBlocking.fromEntity || t('composer.parentFallback') })
                     : t('composer.openParent', { parent: activeBlocking.fromEntity || t('composer.parentFallback') })}
                 </button>
@@ -395,7 +397,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
                 <button
                   type="button"
                   className="primary-override"
-                  disabled={!canResumeBlocking || !hasPayload || sending || uploading}
+                  disabled={currentExternalRun || !canResumeBlocking || !hasPayload || sending || uploading}
                   title={
                     !canResumeBlocking
                       ? resumeDeniedReason
@@ -407,7 +409,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
                     if (canResumeBlocking) void onResumeBlockingWork();
                   }}
                 >
-                  {t('composer.blockingResume')}
+                  {t(decision ? 'composer.replyResume' : 'composer.blockingResume')}
                 </button>
               ) : null}
               {hasPayload && onCancelAndSendBlockingWork && (
@@ -499,7 +501,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
                 currentExternalRun
                   ? t('composer.placeholderGeneric')
                   : activeBlocking && onResumeBlockingWork && canResumeBlocking
-                    ? t('composer.placeholderResume')
+                    ? t(decision ? 'composer.decisionPlaceholder' : 'composer.placeholderResume')
                     : !compact && recipient
                       ? t('composer.placeholder', { target: `\u2068${recipient}\u2069` })
                       : chatTitle
@@ -509,7 +511,7 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
               title={
                 currentExternalRun
                   ? primaryActionReason
-                  : !sendAllowed
+                  : !sendAllowed && !isDirectOwnerDecisionReply
                     ? sendDeniedReason
                     : undefined
               }
@@ -531,10 +533,10 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
                   e.key === 'Enter' &&
                   !e.shiftKey &&
                   !isImeComposing(e) &&
-                  window.matchMedia('(pointer:fine)').matches
+                  (isDirectOwnerDecisionReply || window.matchMedia('(pointer:fine)').matches)
                 ) {
                   e.preventDefault();
-                  void onSend();
+                  void submit();
                 }
               }}
             />
@@ -542,7 +544,8 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
               key={compact ? chatId : chatId + ':' + recipient}
               value={sendMode}
               onChange={onSendModeChange}
-              onSend={() => void onSend()}
+              onSend={() => void submit()}
+              decisionLabel={isDirectOwnerDecisionReply ? t('composer.replyResume') : undefined}
               recipient={recipient}
               sending={sending}
               interruptsActiveTurn={interruptsActiveTurn}

@@ -1,4 +1,11 @@
 export type Engine = "codex" | "claude" | "gemini";
+export interface OwnerResolution {
+  text: string;
+  attachments?: string[];
+  at: number;
+  source: 'owner_ui';
+}
+
 export type ContinuationMode = "continue" | "single_step";
 export type NativeChildObservation={threadId:string;turnId:string|null;state:'running'|'completed'|'unknown'};
 export type NativeChildEvent=NativeChildObservation & {rootThreadId:string;rootTurnId:string;registered:boolean};

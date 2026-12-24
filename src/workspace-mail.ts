@@ -94,6 +94,7 @@ export interface WorkFailureDetail {
 }
 
 export interface Work {
+  ownerResolutions?: import('./types.ts').OwnerResolution[];
   autoDispatch?: AutoDispatchReceipt;
   ownerScope?: OwnerScope;
   taskDisposition?: TaskDisposition;

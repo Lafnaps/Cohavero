@@ -1,5 +1,5 @@
 import {onlyWorkerWait, workerLabel} from './worker-activity';
-import {projectLaneView, type LaneView} from '../src/lane-view';
+import {projectLaneView, type LaneView, type BlockingIncomingWorkOverrideActions} from '../src/lane-view';
 import {currentCapability, checkedCurrentSession, currentSessionForChat, currentSessionPhase} from './current-session-state';
 import {nativeChildrenState, workspaceChildrenState} from './native-children-state';
 import {getActiveI18n, translateServerKey, type I18nContextValue} from './i18n/index.ts';
@@ -68,19 +68,35 @@ function validTaskWait(tw: LaneView['taskWait']): boolean {
   );
 }
 
+function validOverrides(oa: BlockingIncomingWorkOverrideActions): boolean {
+  return !!oa &&
+    typeof oa.canResume === 'boolean' &&
+    typeof oa.canCancel === 'boolean' &&
+    typeof oa.canCancelAndSend === 'boolean' &&
+    (oa.resumeReason === undefined || typeof oa.resumeReason === 'string') &&
+    (oa.cancelReason === undefined || typeof oa.cancelReason === 'string') &&
+    (oa.cancelAndSendReason === undefined || typeof oa.cancelAndSendReason === 'string');
+}
+
+function validChildDecisions(items: LaneView['blockedChildDecisions']): boolean {
+  if (items === undefined) return true;
+  return Array.isArray(items) && items.length <= 10 && items.every((d) =>
+    !!d && typeof d.workId === 'string' && !!d.workId &&
+    (d.conversationId === null || (typeof d.conversationId === 'string' && !!d.conversationId)) &&
+    typeof d.targetEntity === 'string' && !!d.targetEntity && typeof d.targetProject === 'string' &&
+    (d.targetProjectName === undefined || typeof d.targetProjectName === 'string') &&
+    typeof d.summary === 'string' && d.summary.length <= 240 && !/[\r\n]/.test(d.summary) &&
+    Number.isSafeInteger(d.updatedAt) && typeof d.key === 'string' && typeof d.root === 'string' &&
+    typeof d.reportStatus === 'string' && typeof d.reportMessageId === 'string' &&
+    typeof d.nextStep === 'string' && validOverrides(d.overrideActions)
+  ) && new Set(items.map((d) => d.workId)).size === items.length;
+}
+
 function validBlockingIncomingWork(w: LaneView['blockingIncomingWork']): boolean {
   if (w === undefined) return true;
-  const oa = w.overrideActions;
+  if (!w) return false;
   const fd = w.failureDetail;
-  const validActions =
-    oa === undefined ||
-    (!!oa &&
-      typeof oa.canResume === 'boolean' &&
-      typeof oa.canCancel === 'boolean' &&
-      typeof oa.canCancelAndSend === 'boolean' &&
-      (oa.resumeReason === undefined || typeof oa.resumeReason === 'string') &&
-      (oa.cancelReason === undefined || typeof oa.cancelReason === 'string') &&
-      (oa.cancelAndSendReason === undefined || typeof oa.cancelAndSendReason === 'string'));
+  const validActions = w.overrideActions === undefined || validOverrides(w.overrideActions);
   const validFailureKind =
     w.failureKind === undefined || ['cyberPolicy', 'thirdPartyQuota', 'geminiApiError'].includes(w.failureKind);
   const validFailureDetail =
@@ -126,7 +142,7 @@ function validOwnerReconcileConfirm(v: LaneView['ownerReconcileConfirm']): boole
   );
 }
 
-function validLaneView(lane: LaneView): boolean {
+export function validLaneView(lane: LaneView): boolean {
   return (
     lane?.version === 1 &&
     ['idle', 'running', 'waiting_input', 'waiting_children', 'needs_check'].includes(lane.runState) &&
@@ -144,6 +160,7 @@ function validLaneView(lane: LaneView): boolean {
     ) &&
     validTaskWait(lane.taskWait) &&
     validBlockingIncomingWork(lane.blockingIncomingWork) &&
+    validChildDecisions(lane.blockedChildDecisions) &&
     validOwnerReconcileConfirm(lane.ownerReconcileConfirm)
   );
 }
@@ -206,6 +223,8 @@ export function localizeLaneLabel(lane: LaneView, i18n: Pick<I18nContextValue, '
       return locale === 'en' ? lane.label : `${t('status.stopped')} · ${t('status.needsCheck')}`;
     case 'error_needs_check':
       return locale === 'en' ? lane.label : `${t('status.failed')} · ${t('status.needsCheck')}`;
+    case 'incoming_decision_needed':
+      return t('decision.label', {entity: p.entity || ''});
     case 'waiting_you':
       return t('status.waitingYou');
     case 'waiting_colleagues':
@@ -241,6 +260,7 @@ export function localizeLaneLabel(lane: LaneView, i18n: Pick<I18nContextValue, '
 export function localizeLanePillLabel(lane: LaneView, i18n: Pick<I18nContextValue, 't' | 'locale'> = getActiveI18n()): string {
   const {t} = i18n;
   const p = lane.labelParams || {};
+  if (lane.labelCode === 'incoming_decision_needed') return t('decision.pill', {entity: p.entity || ''});
   if (lane.pillCode === 'waiting_colleagues_count' && typeof p.completed === 'number' && typeof p.total === 'number') {
     return t('banner.waitingColleagues', {completed: p.completed, total: p.total});
   }
@@ -255,6 +275,9 @@ export function localizeLanePillLabel(lane: LaneView, i18n: Pick<I18nContextValu
 
 export function localizeLaneReason(lane: LaneView, i18n: Pick<I18nContextValue, 't' | 'locale'> = getActiveI18n()): string {
   const {locale} = i18n;
+  if (lane.labelCode === 'incoming_decision_needed') {
+    return i18n.t('decision.reason', {entity: lane.labelParams?.entity || ''});
+  }
   const tw = lane.taskWait;
   if (tw?.kind === 'missing_report' && tw.apiError?.summary && lane.reason === tw.reason) {
     const isThirdPartyQuota =

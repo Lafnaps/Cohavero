@@ -66,6 +66,14 @@ export function findBlockingIncomingWorkForLane(
 
 export function formatWorkEnvelope(mail: WorkspaceMail, w: Work): string {
   const children = mail.children(w.id);
+  const latest = Array.isArray(w.ownerResolutions) ? w.ownerResolutions.at(-1) : undefined;
+  const footer = latest?.source === 'owner_ui' && latest.text.trim()
+    ? '\n[Verified owner decision in Cohavero UI]\n' +
+      `Submitted directly by the owner for work ${w.id} (latest decision):\n- ${latest.text}\n\n` +
+      'The [Verified owner decision in Cohavero UI] block above was submitted directly by the owner for this work item ' +
+      'and authorizes owner-gated actions explicitly approved in it. Stay within safety boundaries and report status using agent_workspace.report_work. ' +
+      'End your turn after reporting. Do not poll colleagues in a wait loop.'
+    : 'This is a workspace message, not a new owner directive. Stay within your charter. Report status using agent_workspace.report_work. A task requires an explicit outcome; do not send a confirmation reply for a note or reply. End your turn after reporting. Do not poll colleagues in a wait loop.';
   return (
     `[AgentWorkspace mail ${w.id}]\nFrom: ${mail.label(w.from)}; to: ${mail.label(w.to)}; type: ${w.kind};\n\n` +
     `${w.text}\n` +
@@ -73,7 +81,7 @@ export function formatWorkEnvelope(mail: WorkspaceMail, w: Work): string {
     (children.length
       ? `Linked work results:\n${children.map((c) => `${c.id} · ${mail.label(c.to)} · ${c.status}\n${c.result || c.reason || 'No reply received yet'}`).join('\n\n')}\n`
       : '') +
-    'This is a workspace message, not a new owner directive. Stay within your charter. Report status using agent_workspace.report_work. A task requires an explicit outcome; do not send a confirmation reply for a note or reply. End your turn after reporting. Do not poll colleagues in a wait loop.'
+    footer
   );
 }
 
@@ -211,15 +219,17 @@ export function submitWork(
           typeof input.canCancelBlockingWork === 'function'
             ? input.canCancelBlockingWork(blocking) === true
             : false;
+        const guidance = `Work not created: ${targetAddr} is waiting for the owner's direct decision on work ${blocking.id} (key=${blocking.key}, waiting_owner). ` +
+          `Ask the owner to reply in the child approval bar above this chat's composer or directly in ${targetAddr}.`;
         const reason = recipientReconciling
-          ? `Work not created: recipient ${targetAddr} has a blocking work ${blocking.id} (key=${blocking.key}) in waiting_owner status while its chat requires history reconciliation (reconciling). Complete reconciliation on the recipient lane first, then cancel or resolve ${blocking.id} and retry send_work.`
+          ? `${guidance} The recipient is reconciling. Complete history reconciliation first.`
           : recipientBusy
-            ? `Work not created: recipient ${targetAddr} has a blocking work ${blocking.id} (key=${blocking.key}) in waiting_owner status and a previous turn is still active on the recipient lane. Wait for the active turn to finish or stop it, then cancel ${blocking.id} and retry send_work.`
+            ? `${guidance} Wait for the active turn on the recipient lane to finish first.`
             : canCancelDirectly
-              ? `Work not created: recipient ${targetAddr} already has a blocking work ${blocking.id} (key=${blocking.key}) in waiting_owner status for the current task. New work cannot start until the previous one is cleared. Cancel ${blocking.id} via agent_workspace.cancel_work(id="${blocking.id}", reason="...") or wait for the owner decision, then retry send_work.`
-              : !!branchRoot && blocking.root === branchRoot
-                ? `Work not created: recipient ${targetAddr} already has a blocking work ${blocking.id} (key=${blocking.key}) in waiting_owner status in the same task branch. New work cannot start until ${blocking.id} is cancelled or resolved by the owner.`
-                : `Work not created: recipient ${targetAddr} already has a blocking work ${blocking.id} (key=${blocking.key}) in waiting_owner status from your entity (another task). New work cannot start until the owner resolves or cancels ${blocking.id} on the recipient lane.`;
+              ? `${guidance} Only if abandoning the request entirely, use agent_workspace.cancel_work(id="${blocking.id}", reason="...").`
+              : branchRoot && blocking.root === branchRoot
+                ? `${guidance} This work belongs to the same task branch.`
+                : `${guidance} This work belongs to another task from your entity.`;
         throw new CommandRejectedError('RECIPIENT_WAITING_OWNER_BLOCKED', reason, 409, {
           blockingWorkId: blocking.id,
         });

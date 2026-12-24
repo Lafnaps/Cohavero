@@ -1108,6 +1108,13 @@ export function resumeWorkForOwner(
       }
     }
 
+    // Keep the existing timeline text, but record authority separately from the sender's prose.
+    w.ownerResolutions = [...(w.ownerResolutions || []).slice(-19), {
+      text: effectiveResolution,
+      ...(cleanAttachments.length ? {attachments: [...cleanAttachments]} : {}),
+      at: Date.now(),
+      source: 'owner_ui',
+    }];
     w.text += '\nOwner resume decision: ' + effectiveResolution;
     if (cleanAttachments.length > 0) {
       w.attachments = [...new Set([...w.attachments, ...cleanAttachments])];
@@ -1140,6 +1147,10 @@ export function resumeWorkForOwner(
 
     if (rearmCandidate) {
       const {parent, parentConversationId} = rearmCandidate;
+      // The resumed child is already queued. Keep the verified parent gate until the last decision.
+      if (mail.children(parent.id).some((other) =>
+        other.origin !== 'chat' && other.status === 'waiting_owner' && other.report?.waitFor !== 'external'
+      )) return w;
       parent.status = 'waiting_children';
       parent.reason = 'Owner responded to child work; waiting for worker completion';
       parent.report = undefined;
