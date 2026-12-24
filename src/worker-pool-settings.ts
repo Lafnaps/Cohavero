@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   getLoadedConfigFile,
   validateAuditMaxConcurrentGlobal,
+  validateStartupConfigObject,
   validateWorkerPoolConfig,
   withConfigLock,
   type Config,
@@ -312,6 +313,8 @@ export function readWorkerPoolSettingsSnapshot(deps: WorkerPoolSettingsDeps): Wo
           writable = false;
           writableReason = 'config.json root must be a JSON object.';
         } else {
+          // R2-05: Validate the complete startup configuration on disk (side-effect-free)
+          validateStartupConfigObject(parsed, configFile);
           const diskWp = parsed.workerPool !== undefined
             ? normalizeEffectiveWorkerPool(
                 validateWorkerPoolConfig(parsed.workerPool, {
@@ -547,44 +550,40 @@ export async function applyWorkerPoolSettingsUpdate(
               });
             }
 
-            if (liveObj.workerPool !== undefined) {
-              try {
-                validateWorkerPoolConfig(liveObj.workerPool, {
-                  strictUnknownKeys: true,
-                  rejectOverlap: true,
-                });
-              } catch (err: any) {
-                throw Object.assign(
-                  new Error(
-                    `Existing workerPool in config.json failed strict validation and cannot be overwritten automatically: ${String(err?.message || err)}`,
-                  ),
-                  {
-                    status: 409,
-                    code: 'CONFIG_FILE_UNSAFE',
-                    notAccepted: true,
-                  },
-                );
-              }
-            }
-            if (liveObj.auditMaxConcurrentGlobal !== undefined) {
-              try {
-                validateAuditMaxConcurrentGlobal(liveObj.auditMaxConcurrentGlobal);
-              } catch (err: any) {
-                throw Object.assign(
-                  new Error(
-                    `Existing auditMaxConcurrentGlobal in config.json failed strict validation: ${String(err?.message || err)}`,
-                  ),
-                  {
-                    status: 409,
-                    code: 'CONFIG_FILE_UNSAFE',
-                    notAccepted: true,
-                  },
-                );
-              }
+            // R2-05: Validate the complete existing disk config and proposed merged config
+            // against full readConfig startup validation before publishing.
+            try {
+              validateStartupConfigObject(liveObj, configFile);
+            } catch (err: any) {
+              throw Object.assign(
+                new Error(
+                  `Existing config.json failed startup validation and cannot be overwritten automatically: ${String(err?.message || err)}`,
+                ),
+                {
+                  status: 409,
+                  code: 'CONFIG_FILE_UNSAFE',
+                  notAccepted: true,
+                },
+              );
             }
 
             liveObj.auditMaxConcurrentGlobal = validatedAuditMax;
             liveObj.workerPool = normalizedWorkerPool;
+
+            try {
+              validateStartupConfigObject(liveObj, configFile);
+            } catch (err: any) {
+              throw Object.assign(
+                new Error(
+                  `Proposed config.json failed startup validation: ${String(err?.message || err)}`,
+                ),
+                {
+                  status: 409,
+                  code: 'CONFIG_FILE_UNSAFE',
+                  notAccepted: true,
+                },
+              );
+            }
 
             if (deps.shuttingDown?.()) {
               throw makeShutdownError();

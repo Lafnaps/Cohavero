@@ -31,11 +31,13 @@ import {
   installWorkerPoolSchema,
   isTerminalWorkerStatus,
   MAX_WORKER_SUMMARY_CHARS,
+  computeLegacyWorkerBatchHash,
   MAX_WORKER_TRANSCRIPT_BYTES,
   normalizeStartWorkersRequest,
   redactWorkerSecrets,
   type ActiveWorkerPoolSummary,
   type NormalizedWorkerItemRequest,
+  type NormalizedWorkersBatchRequest,
   type StartWorkerItemRequest,
   type StartWorkersBatchRequest,
   type WorkerBatchCardSummary,
@@ -709,24 +711,33 @@ export class WorkerPoolService {
   private assertDuplicateBatchMatches(
     existing: WorkerBatchRecord,
     expectedTaskId: string,
-    expectedHash: string,
-    intentKey: string,
+    normalized: NormalizedWorkersBatchRequest,
   ): void {
     // P1-05: A key from an earlier task must NEVER return a duplicate for a newer task in the same chat.
     if (existing.taskId !== expectedTaskId) {
       throw Object.assign(
         new Error(
-          `Worker batch key "${intentKey}" already belongs to a different task (${existing.taskId || 'none'}). Use a new key for this task.`,
+          `Worker batch key "${normalized.intentKey}" already belongs to a different task (${existing.taskId || 'none'}). Use a new key for this task.`,
         ),
         {status: 409, code: 'WORKER_BATCH_KEY_TASK_MISMATCH'},
       );
     }
-    if (existing.requestHash !== expectedHash) {
-      throw Object.assign(
-        new Error(`Worker batch key "${intentKey}" already exists with a different payload.`),
-        {status: 409, code: 'WORKER_BATCH_CONFLICT'},
-      );
+    if (existing.requestHash === normalized.requestHash) {
+      return;
     }
+    // Backward compatibility for pre-v2 batches stored before stable omitted-timeout hashing
+    const existingWorkers = this.listWorkersForBatch(existing.id);
+    const storedTimeouts = existingWorkers.map((w) => Number(w.request?.timeoutSeconds));
+    if (storedTimeouts.length === normalized.workers.length && storedTimeouts.every((n) => Number.isSafeInteger(n) && n > 0)) {
+      const legacyHash = computeLegacyWorkerBatchHash(normalized, storedTimeouts);
+      if (legacyHash && existing.requestHash === legacyHash) {
+        return;
+      }
+    }
+    throw Object.assign(
+      new Error(`Worker batch key "${normalized.intentKey}" already exists with a different payload.`),
+      {status: 409, code: 'WORKER_BATCH_CONFLICT'},
+    );
   }
 
   async startBatch(params: {
@@ -790,7 +801,7 @@ export class WorkerPoolService {
       .get(chat.id, normalized.intentKey);
     if (existingRow) {
       const existing = rowToBatch(existingRow);
-      this.assertDuplicateBatchMatches(existing, initialTaskId, normalized.requestHash, normalized.intentKey);
+      this.assertDuplicateBatchMatches(existing, initialTaskId, normalized);
       return {batch: existing, workers: this.listWorkersForBatch(existing.id), duplicate: true};
     }
 
@@ -972,7 +983,7 @@ export class WorkerPoolService {
           .get(chat.id, intentKey);
         if (dupInTx) {
           const existing = rowToBatch(dupInTx);
-          this.assertDuplicateBatchMatches(existing, initialTaskId, normalized.requestHash, intentKey);
+          this.assertDuplicateBatchMatches(existing, initialTaskId, normalized);
           duplicateBatch = existing;
           return;
         }
@@ -1071,7 +1082,7 @@ export class WorkerPoolService {
           .get(chat.id, intentKey);
         if (dup) {
           const existing = rowToBatch(dup);
-          this.assertDuplicateBatchMatches(existing, initialTaskId, normalized.requestHash, intentKey);
+          this.assertDuplicateBatchMatches(existing, initialTaskId, normalized);
           return {batch: existing, workers: this.listWorkersForBatch(existing.id), duplicate: true};
         }
       }

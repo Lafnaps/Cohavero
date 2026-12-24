@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import {json} from './http.ts';
 import {isDirectLoopback} from './http-security.ts';
 import {ClaudeAgent} from './claude-sdk.ts';
 import {CodexAgent} from './codex.ts';
@@ -35,6 +36,37 @@ export interface ShutdownFailure {
   phase: string;
   cause: string;
   automaticReplay: false;
+}
+
+/**
+ * R2-06: Top-level shutdown failure handler that preserves the structured
+ * 503 MANAGER_SHUTTING_DOWN + notAccepted contract for settings writes while
+ * keeping full shutdown diagnostics.
+ */
+export function writeShutdownFailureResponse(
+  req: Pick<http.IncomingMessage, 'method'>,
+  res: http.ServerResponse,
+  url: URL,
+  shutdownFailure: ShutdownFailure,
+): void {
+  if (req.method === 'POST' && url.pathname === '/api/worker-pool/settings') {
+    json(res, 503, {
+      ok: false,
+      pid: process.pid,
+      service: 'manager',
+      error: 'Manager is shutting down; settings cannot be modified.',
+      code: 'MANAGER_SHUTTING_DOWN',
+      notAccepted: true,
+      shutdown: shutdownFailure,
+    });
+    return;
+  }
+  json(res, 503, {
+    ok: false,
+    pid: process.pid,
+    service: 'manager',
+    shutdown: shutdownFailure,
+  });
 }
 
 export function createShutdownController(

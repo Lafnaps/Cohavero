@@ -284,6 +284,7 @@ export interface NormalizedWorkerItemRequest {
   allowedPaths: string[];
   verifyCommand: string | null;
   timeoutSeconds: number;
+  timeoutSecondsExplicit: boolean;
 }
 
 export interface NormalizedWorkersBatchRequest {
@@ -456,6 +457,7 @@ export function normalizeStartWorkersRequest(
     }
 
     let timeoutSeconds = defaultTimeoutSeconds;
+    let timeoutSecondsExplicit = false;
     if (item.timeoutSeconds !== undefined) {
       if (
         typeof item.timeoutSeconds !== 'number' ||
@@ -471,6 +473,7 @@ export function normalizeStartWorkersRequest(
         );
       }
       timeoutSeconds = item.timeoutSeconds;
+      timeoutSecondsExplicit = true;
     }
 
     return {
@@ -487,6 +490,7 @@ export function normalizeStartWorkersRequest(
       allowedPaths,
       verifyCommand,
       timeoutSeconds,
+      timeoutSecondsExplicit,
     };
   });
 
@@ -498,11 +502,28 @@ export function normalizeStartWorkersRequest(
   }
   const intentKey = raw.key.trim();
 
+  // Stable v2 idempotency hash: depends only on caller-supplied semantics (null when timeoutSeconds
+  // was omitted), so live changes to workerPool.defaultTimeoutSeconds never break idempotent retries.
   const hashPayload = {
+    v: 2,
     wakeOn,
     workdir: batchWorkdir,
     baseRef: batchBaseRef,
-    workers,
+    workers: workers.map((w) => ({
+      label: w.label,
+      goal: w.goal,
+      prompt: w.prompt,
+      engine: w.engine,
+      profile: w.profile,
+      model: w.model,
+      effort: w.effort,
+      workspace: w.workspace,
+      workdir: w.workdir,
+      baseRef: w.baseRef,
+      allowedPaths: w.allowedPaths,
+      verifyCommand: w.verifyCommand,
+      timeoutSeconds: w.timeoutSecondsExplicit ? w.timeoutSeconds : null,
+    })),
   };
   const requestHash = createHash('sha256').update(JSON.stringify(hashPayload), 'utf8').digest('hex');
 
@@ -514,6 +535,39 @@ export function normalizeStartWorkersRequest(
     baseRef: batchBaseRef,
     workers,
   };
+}
+
+/**
+ * Legacy v1 request hash computation for backward compatibility with pre-existing worker_batches rows
+ * created before v2 stable timeout hashing.
+ */
+export function computeLegacyWorkerBatchHash(
+  normalized: NormalizedWorkersBatchRequest,
+  storedTimeouts: readonly number[],
+): string | null {
+  if (storedTimeouts.length !== normalized.workers.length) return null;
+  const legacyWorkers = normalized.workers.map((w, idx) => ({
+    label: w.label,
+    goal: w.goal,
+    prompt: w.prompt,
+    engine: w.engine,
+    profile: w.profile,
+    model: w.model,
+    effort: w.effort,
+    workspace: w.workspace,
+    workdir: w.workdir,
+    baseRef: w.baseRef,
+    allowedPaths: w.allowedPaths,
+    verifyCommand: w.verifyCommand,
+    timeoutSeconds: w.timeoutSecondsExplicit ? w.timeoutSeconds : storedTimeouts[idx],
+  }));
+  const legacyPayload = {
+    wakeOn: normalized.wakeOn,
+    workdir: normalized.workdir,
+    baseRef: normalized.baseRef,
+    workers: legacyWorkers,
+  };
+  return createHash('sha256').update(JSON.stringify(legacyPayload), 'utf8').digest('hex');
 }
 
 export function deriveBatchStatus(workers: readonly Pick<WorkerRunRecord, 'status'>[]): {

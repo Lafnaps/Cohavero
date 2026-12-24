@@ -330,14 +330,14 @@ export function validateWorkerPoolConfig(
   };
 }
 
-export function readConfig(options: { createDirs?: boolean } = {}): Config {
-  const configFile = resolveConfigFilePath();
+function buildAndValidateConfig(
+  saved: Record<string, unknown>,
+  configFile: string,
+  options: { createDirs?: boolean } = {},
+): Config {
   const root = process.env.AW_ROOT?.trim()
     ? path.resolve(process.env.AW_ROOT.trim())
     : path.dirname(configFile);
-  const saved = fs.existsSync(configFile)
-    ? JSON.parse(fs.readFileSync(configFile, "utf8"))
-    : {};
   const cfg: Config = {
     runtime: path.join(root, 'state'),
     databasePath: path.join(root, 'data', 'workspace.sqlite'),
@@ -364,7 +364,7 @@ export function readConfig(options: { createDirs?: boolean } = {}): Config {
     assets: path.resolve("dist"),
     testMode: false,
     dispatcherEnabled: false,
-    ...saved,
+    ...(saved as any),
   };
   const rawSavedTaskProxyMode =
     Object.prototype.hasOwnProperty.call(saved, 'taskProxyMode') &&
@@ -454,6 +454,24 @@ export function readConfig(options: { createDirs?: boolean } = {}): Config {
     writable: false,
   });
   return cfg;
+}
+
+/**
+ * Side-effect-free startup validation for a complete configuration object before publishing to config.json.
+ */
+export function validateStartupConfigObject(saved: unknown, configFile: string): void {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    throw Error('config.json root must be a JSON object');
+  }
+  buildAndValidateConfig(saved as Record<string, unknown>, configFile, { createDirs: false });
+}
+
+export function readConfig(options: { createDirs?: boolean } = {}): Config {
+  const configFile = resolveConfigFilePath();
+  const saved = fs.existsSync(configFile)
+    ? JSON.parse(fs.readFileSync(configFile, "utf8"))
+    : {};
+  return buildAndValidateConfig(saved, configFile, options);
 }
 export function childEnv(
   cfg: Config,
@@ -684,6 +702,7 @@ export function withConfigLock<T>(configPath: string, fn: () => T): T {
       }
       let candidate: DatabaseSync | null = null;
       try {
+        const beforeOpenStat = fs.lstatSync(lockPath, { bigint: true });
         candidate = new DatabaseSync(openPath);
         candidate.exec('PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=MEMORY; PRAGMA busy_timeout=0; PRAGMA synchronous=OFF;');
         candidate.exec('BEGIN EXCLUSIVE');
@@ -699,12 +718,20 @@ export function withConfigLock<T>(configPath: string, fn: () => T): T {
         }
         candidate.prepare(`UPDATE ${CONFIG_LOCK_TABLE} SET pid=?, acquired_at=? WHERE id=1`).run(process.pid, new Date().toISOString());
         candidate.exec('COMMIT');
-        if (!fs.existsSync(lockPath)) {
+        let afterLockStat: fs.BigIntStats;
+        try {
+          afterLockStat = fs.lstatSync(lockPath, { bigint: true });
+        } catch {
           candidate.close();
           candidate = null;
           continue;
         }
-        owner = fs.lstatSync(lockPath, { bigint: true });
+        if (afterLockStat.dev !== beforeOpenStat.dev || afterLockStat.ino !== beforeOpenStat.ino) {
+          candidate.close();
+          candidate = null;
+          continue;
+        }
+        owner = afterLockStat;
         db = candidate;
         break;
       } catch (e: any) {
@@ -739,16 +766,13 @@ export function withConfigLock<T>(configPath: string, fn: () => T): T {
   try {
     return fn();
   } finally {
+    // Release OS-enforced SQLite exclusive lock by closing the handle without unlinking
+    // the shared lock pathname (prevents POSIX close-then-unlink exclusion races, while
+    // Windows PowerShell TryReclaimDeadSqliteLock still cleanly reclaims the idle DB).
     try { if (db?.isTransaction) db.exec('ROLLBACK'); } catch {}
     try { db?.close(); } catch {}
     db = null;
     activeConfigLocks.delete(key);
-    try {
-      if (owner && fs.existsSync(lockPath)) {
-        const cur = fs.lstatSync(lockPath, { bigint: true });
-        if (cur.dev === owner.dev && cur.ino === owner.ino) fs.unlinkSync(lockPath);
-      }
-    } catch {}
   }
 }
 

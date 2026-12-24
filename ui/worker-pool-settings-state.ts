@@ -37,6 +37,47 @@ export interface DraftState {
   profiles: DraftProfileRow[];
 }
 
+export type GlobalMergeField =
+  | 'enabled'
+  | 'maxConcurrentGlobal'
+  | 'defaultTimeoutSeconds'
+  | 'spawnJitterMinMs'
+  | 'spawnJitterMaxMs'
+  | 'auditMaxConcurrentGlobal';
+
+export type ProfileMergeField =
+  | 'mode'
+  | 'hasStoredEntry'
+  | 'engine'
+  | 'maxConcurrent'
+  | 'weight'
+  | 'model'
+  | 'effort';
+
+export type MergeConflict =
+  | {
+      kind: 'global';
+      field: GlobalMergeField;
+      label: string;
+      localValue: boolean | string;
+      remoteValue: boolean | string;
+    }
+  | {
+      kind: 'profile_field';
+      profileId: string;
+      field: ProfileMergeField;
+      label: string;
+      localValue: boolean | string;
+      remoteValue: boolean | string;
+    }
+  | {
+      kind: 'profile_presence';
+      profileId: string;
+      label: string;
+      localRow: DraftProfileRow | null;
+      remoteRow: DraftProfileRow | null;
+    };
+
 export const STANDARD_EFFORTS = new Set(['', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 export function inferEngineFromId(profileId: string): Engine {
@@ -54,9 +95,17 @@ export function profileDiscoveryBadge(discovered: DiscoveredWorkerProfile | null
 }
 
 /**
+ * R2-02: Returns true when a profile's configured engine disagrees with the host-discovered engine.
+ */
+export function hasProfileEngineMismatch(row: Pick<DraftProfileRow, 'engine' | 'discovered'>): boolean {
+  return Boolean(row.discovered && row.engine !== row.discovered.engine);
+}
+
+/**
  * Builds an editable draft while preserving configured workerPool.profiles insertion order
  * (the scheduler's final tie-break priority) first, followed by newly discovered host profiles
  * sorted deterministically, then any remaining disallowed profile IDs in configured order.
+ * R2-02: Stored configured engine ALWAYS takes precedence over discovered engine.
  */
 export function buildDraftFromSettings(
   workerPool: NormalizedWorkerPoolSettings,
@@ -99,7 +148,8 @@ export function buildDraftFromSettings(
     const mode: ProfileMode = isBlocked ? 'blocked' : cfgEntry?.enabled ? 'allow' : 'off';
     return {
       id,
-      engine: disc?.engine ?? cfgEntry?.engine ?? inferEngineFromId(id),
+      // R2-02: Preserve stored configured engine over host discovery; never silently rewrite bindings.
+      engine: cfgEntry?.engine ?? disc?.engine ?? inferEngineFromId(id),
       discovered: disc,
       mode,
       maxConcurrent: String(cfgEntry?.maxConcurrent ?? 3),
@@ -123,8 +173,7 @@ export function buildDraftFromSettings(
 }
 
 /**
- * Refreshes discovered host metadata on an existing user draft without discarding any unsaved edits.
- * Used during CAS conflict recovery ("Refresh base (keep edits)").
+ * Refreshes discovered host metadata on an existing user draft without altering any stored or edited engines (R2-02).
  */
 export function mergeDiscoveredIntoDraft(
   currentDraft: DraftState,
@@ -133,14 +182,10 @@ export function mergeDiscoveredIntoDraft(
   const discoveredById = new Map(discoveredProfiles.map((p) => [p.id, p]));
   const existingIds = new Set(currentDraft.profiles.map((p) => p.id));
 
-  const updatedRows = currentDraft.profiles.map((row) => {
-    const disc = discoveredById.get(row.id) ?? null;
-    return {
-      ...row,
-      discovered: disc,
-      ...(disc ? { engine: disc.engine } : {}),
-    };
-  });
+  const updatedRows = currentDraft.profiles.map((row) => ({
+    ...row,
+    discovered: discoveredById.get(row.id) ?? null,
+  }));
 
   const extraDiscovered = discoveredProfiles
     .filter((p) => !existingIds.has(p.id))
@@ -163,6 +208,250 @@ export function mergeDiscoveredIntoDraft(
     ...currentDraft,
     profiles: [...updatedRows, ...extraDiscovered],
   };
+}
+
+function rowPersistedSignature(row: DraftProfileRow | null | undefined): string {
+  if (!row) return 'ABSENT';
+  if (row.mode === 'off' && !row.hasStoredEntry) return 'UNCONFIGURED';
+  return JSON.stringify({
+    mode: row.mode,
+    hasStoredEntry: row.hasStoredEntry,
+    engine: row.engine,
+    maxConcurrent: row.maxConcurrent.trim(),
+    weight: row.weight.trim(),
+    model: row.model.trim(),
+    effort: row.effort.trim(),
+  });
+}
+
+function samePersistedRow(a: DraftProfileRow | null | undefined, b: DraftProfileRow | null | undefined): boolean {
+  return rowPersistedSignature(a) === rowPersistedSignature(b);
+}
+
+function normalizeGlobalValue(field: GlobalMergeField, draft: DraftState): boolean | string {
+  if (field === 'enabled') return draft.enabled;
+  return draft[field].trim();
+}
+
+function normalizeProfileField(field: ProfileMergeField, row: DraftProfileRow): boolean | string {
+  if (field === 'hasStoredEntry') return row.hasStoredEntry;
+  if (field === 'mode' || field === 'engine') return row[field];
+  return row[field].trim();
+}
+
+/**
+ * R2-01: True three-way merge between the original baseline draft, the user's local edits, and
+ * the latest persisted server snapshot. Untouched local fields automatically adopt remote changes
+ * (preventing silent overwrites of concurrent edits); genuine both-sides conflicts are reported
+ * explicitly so the user must resolve them before saving.
+ */
+export function threeWayMergeDraft(
+  baseDraft: DraftState,
+  localDraft: DraftState,
+  remoteSnapshot: WorkerPoolSettingsSnapshot,
+): { mergedDraft: DraftState; conflicts: MergeConflict[]; remoteBaselineDraft: DraftState } {
+  const persistedRemote =
+    remoteSnapshot.diskDiffersFromLive && remoteSnapshot.diskSettings
+      ? remoteSnapshot.diskSettings
+      : {
+          workerPool: remoteSnapshot.workerPool,
+          auditMaxConcurrentGlobal: remoteSnapshot.auditMaxConcurrentGlobal,
+        };
+
+  const remoteDraft = buildDraftFromSettings(
+    persistedRemote.workerPool,
+    persistedRemote.auditMaxConcurrentGlobal,
+    remoteSnapshot.discoveredProfiles,
+  );
+  const discoveredById = new Map(remoteSnapshot.discoveredProfiles.map((p) => [p.id, p]));
+  const conflicts: MergeConflict[] = [];
+
+  const mergedGlobals: Pick<
+    DraftState,
+    | 'enabled'
+    | 'maxConcurrentGlobal'
+    | 'defaultTimeoutSeconds'
+    | 'spawnJitterMinMs'
+    | 'spawnJitterMaxMs'
+    | 'auditMaxConcurrentGlobal'
+  > = {
+    enabled: remoteDraft.enabled,
+    maxConcurrentGlobal: remoteDraft.maxConcurrentGlobal,
+    defaultTimeoutSeconds: remoteDraft.defaultTimeoutSeconds,
+    spawnJitterMinMs: remoteDraft.spawnJitterMinMs,
+    spawnJitterMaxMs: remoteDraft.spawnJitterMaxMs,
+    auditMaxConcurrentGlobal: remoteDraft.auditMaxConcurrentGlobal,
+  };
+
+  const globalFields: GlobalMergeField[] = [
+    'enabled',
+    'maxConcurrentGlobal',
+    'defaultTimeoutSeconds',
+    'spawnJitterMinMs',
+    'spawnJitterMaxMs',
+    'auditMaxConcurrentGlobal',
+  ];
+
+  for (const field of globalFields) {
+    const b = normalizeGlobalValue(field, baseDraft);
+    const l = normalizeGlobalValue(field, localDraft);
+    const r = normalizeGlobalValue(field, remoteDraft);
+    if (l === r) {
+      (mergedGlobals as any)[field] = field === 'enabled' ? l : localDraft[field];
+    } else if (l === b) {
+      (mergedGlobals as any)[field] = field === 'enabled' ? r : remoteDraft[field];
+    } else if (r === b) {
+      (mergedGlobals as any)[field] = field === 'enabled' ? l : localDraft[field];
+    } else {
+      (mergedGlobals as any)[field] = field === 'enabled' ? l : localDraft[field];
+      conflicts.push({
+        kind: 'global',
+        field,
+        label: field,
+        localValue: field === 'enabled' ? l : localDraft[field],
+        remoteValue: field === 'enabled' ? r : remoteDraft[field],
+      });
+    }
+  }
+
+  const baseById = new Map(baseDraft.profiles.map((p) => [p.id, p]));
+  const localById = new Map(localDraft.profiles.map((p) => [p.id, p]));
+  const remoteById = new Map(remoteDraft.profiles.map((p) => [p.id, p]));
+
+  // Preserve remote configured tie-break order first, then append any local-only custom profiles (F11)
+  const orderedIds: string[] = [];
+  const seenIds = new Set<string>();
+  for (const row of remoteDraft.profiles) {
+    if (!seenIds.has(row.id)) {
+      seenIds.add(row.id);
+      orderedIds.push(row.id);
+    }
+  }
+  for (const row of localDraft.profiles) {
+    if (!seenIds.has(row.id)) {
+      seenIds.add(row.id);
+      orderedIds.push(row.id);
+    }
+  }
+
+  const profileFields: ProfileMergeField[] = [
+    'mode',
+    'hasStoredEntry',
+    'engine',
+    'maxConcurrent',
+    'weight',
+    'model',
+    'effort',
+  ];
+
+  const mergedProfiles: DraftProfileRow[] = [];
+  for (const id of orderedIds) {
+    const b = baseById.get(id) ?? null;
+    const l = localById.get(id) ?? null;
+    const r = remoteById.get(id) ?? null;
+    const freshDisc = discoveredById.get(id) ?? null;
+
+    const localChanged = !samePersistedRow(b, l);
+    const remoteChanged = !samePersistedRow(b, r);
+
+    if (!localChanged) {
+      if (r) mergedProfiles.push({ ...r, discovered: freshDisc });
+      continue;
+    }
+    if (!remoteChanged) {
+      // Only local edited/added/removed this row; preserve local engine untouched (R2-02).
+      if (l) mergedProfiles.push({ ...l, discovered: freshDisc });
+      continue;
+    }
+    if (samePersistedRow(l, r)) {
+      const chosen = l ?? r;
+      if (chosen) mergedProfiles.push({ ...chosen, discovered: freshDisc });
+      continue;
+    }
+
+    // Both sides changed this profile to different persisted states!
+    if (l && r) {
+      const mergedRow: DraftProfileRow = { ...r, discovered: freshDisc };
+      for (const field of profileFields) {
+        const bv = b ? normalizeProfileField(field, b) : undefined;
+        const lv = normalizeProfileField(field, l);
+        const rv = normalizeProfileField(field, r);
+        if (lv === rv) {
+          (mergedRow as any)[field] = l[field];
+        } else if (b && lv === bv) {
+          (mergedRow as any)[field] = r[field];
+        } else if (b && rv === bv) {
+          (mergedRow as any)[field] = l[field];
+        } else {
+          (mergedRow as any)[field] = l[field];
+          conflicts.push({
+            kind: 'profile_field',
+            profileId: id,
+            field,
+            label: `${id}.${field}`,
+            localValue: l[field],
+            remoteValue: r[field],
+          });
+        }
+      }
+      mergedProfiles.push(mergedRow);
+    } else {
+      // Delete-vs-modify conflict
+      if (l) mergedProfiles.push({ ...l, discovered: freshDisc });
+      conflicts.push({
+        kind: 'profile_presence',
+        profileId: id,
+        label: id,
+        localRow: l ? { ...l, discovered: freshDisc } : null,
+        remoteRow: r ? { ...r, discovered: freshDisc } : null,
+      });
+    }
+  }
+
+  return {
+    mergedDraft: {
+      ...mergedGlobals,
+      profiles: mergedProfiles,
+    },
+    conflicts,
+    remoteBaselineDraft: remoteDraft,
+  };
+}
+
+/**
+ * R2-01: Applies an explicit user conflict resolution choice ('mine' or 'server').
+ */
+export function resolveMergeConflicts(
+  draft: DraftState,
+  conflicts: readonly MergeConflict[],
+  choice: 'mine' | 'server',
+): DraftState {
+  if (choice === 'mine' || conflicts.length === 0) {
+    return draft;
+  }
+  const next: DraftState = {
+    ...draft,
+    profiles: draft.profiles.map((p) => ({ ...p })),
+  };
+  for (const conflict of conflicts) {
+    if (conflict.kind === 'global') {
+      (next as any)[conflict.field] = conflict.remoteValue;
+    } else if (conflict.kind === 'profile_field') {
+      const row = next.profiles.find((p) => p.id === conflict.profileId);
+      if (row) {
+        (row as any)[conflict.field] = conflict.remoteValue;
+      }
+    } else if (conflict.kind === 'profile_presence') {
+      const idx = next.profiles.findIndex((p) => p.id === conflict.profileId);
+      if (conflict.remoteRow) {
+        if (idx >= 0) next.profiles[idx] = { ...conflict.remoteRow };
+        else next.profiles.push({ ...conflict.remoteRow });
+      } else if (idx >= 0) {
+        next.profiles.splice(idx, 1);
+      }
+    }
+  }
+  return next;
 }
 
 export function serializeDraftComparable(draft: DraftState): string {
@@ -410,29 +699,41 @@ export function createSettingsRequestGate(): SettingsRequestGate {
 
 /**
  * Applies a newly fetched snapshot during either normal load (replace draft) or
- * CAS conflict recovery (preserve user edits while adopting the latest server base) (F7).
+ * CAS conflict recovery (true 3-way merge preserving local edits while adopting untouched
+ * concurrent remote changes and surfacing same-field conflicts) (F7 + R2-01 + R2-02).
  */
 export function applyFetchedSnapshot(
+  baseDraft: DraftState | null,
   currentDraft: DraftState | null,
   nextSnapshot: WorkerPoolSettingsSnapshot,
   preserveDraft: boolean,
-): { snapshot: WorkerPoolSettingsSnapshot; draft: DraftState; baselineKey: string } {
+): {
+  snapshot: WorkerPoolSettingsSnapshot;
+  draft: DraftState;
+  baseDraft: DraftState;
+  baselineKey: string;
+  conflicts: MergeConflict[];
+} {
   const serverDraft = buildDraftFromSettings(
     nextSnapshot.workerPool,
     nextSnapshot.auditMaxConcurrentGlobal,
     nextSnapshot.discoveredProfiles,
   );
-  const baselineKey = serializeDraftComparable(serverDraft);
-  if (preserveDraft && currentDraft) {
+  if (preserveDraft && currentDraft && baseDraft) {
+    const merged = threeWayMergeDraft(baseDraft, currentDraft, nextSnapshot);
     return {
       snapshot: nextSnapshot,
-      draft: mergeDiscoveredIntoDraft(currentDraft, nextSnapshot.discoveredProfiles),
-      baselineKey,
+      draft: merged.mergedDraft,
+      baseDraft: merged.remoteBaselineDraft,
+      baselineKey: serializeDraftComparable(serverDraft),
+      conflicts: merged.conflicts,
     };
   }
   return {
     snapshot: nextSnapshot,
     draft: serverDraft,
-    baselineKey,
+    baseDraft: serverDraft,
+    baselineKey: serializeDraftComparable(serverDraft),
+    conflicts: [],
   };
 }

@@ -4,9 +4,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readConfig, withConfigLock, type Config } from '../src/config.ts';
+import { writeShutdownFailureResponse } from '../src/manager-shutdown.ts';
 import { Store } from '../src/store.ts';
 import { WorkspaceMail } from '../src/workspace-mail.ts';
 import { OwnerTasks } from '../src/owner-tasks.ts';
@@ -518,6 +520,26 @@ test('F1 & F6: partial jitter bounds, duplicate disallowedProfiles, unknown fiel
     rawDisk.workerPool.profiles['.codex-free-1'].enabled = true;
     fs.writeFileSync(configPath, `${JSON.stringify(rawDisk, null, 2)}\n`, 'utf8');
     assert.throws(() => loadConfigFromPath(configPath), /cannot be both enabled/);
+
+    // R2-05: An invalid unrelated startup-validated field (engineAutoUpdateIntervalMs=1) on disk
+    // makes the snapshot read-only AND blocks direct POST persistence without writing!
+    rawDisk.workerPool.profiles['.codex-free-1'].enabled = false;
+    rawDisk.engineAutoUpdateIntervalMs = 1;
+    fs.writeFileSync(configPath, `${JSON.stringify(rawDisk, null, 2)}\n`, 'utf8');
+    assert.throws(() => loadConfigFromPath(configPath), /engineAutoUpdateIntervalMs/);
+    const invalidStartupSnap = readWorkerPoolSettingsSnapshot(deps);
+    assert.equal(invalidStartupSnap.writable, false);
+    assert.match(invalidStartupSnap.writableReason || '', /engineAutoUpdateIntervalMs/);
+    await assert.rejects(
+      () =>
+        applyWorkerPoolSettingsUpdate(deps, {
+          expectedConfigSha256: invalidStartupSnap.configSha256,
+          auditMaxConcurrentGlobal: 5,
+          workerPool: snap2.workerPool,
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'CONFIG_FILE_UNSAFE',
+    );
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).engineAutoUpdateIntervalMs, 1);
   } finally {
     try {
       fs.rmSync(root, { recursive: true, force: true });
@@ -567,41 +589,86 @@ test('F2, F3 & F4: shared withConfigLock recovery, replacement lock preservation
     });
     assert.equal(recoveredSave.persisted, true);
     assert.equal(recoveredSave.settings.auditMaxConcurrentGlobal, 5);
-    assert.equal(fs.existsSync(lockPath), false, 'Recovered owned lock must be cleaned up after commit');
+    // R2-03: Stable initialized SQLite lock remains on disk after close (never unlinked while other writers may acquire it)
+    assert.equal(fs.existsSync(lockPath), true, 'Stable initialized lock DB stays in place to prevent POSIX close-unlink races');
 
-    // 3. F2: If the lock pathname is replaced during commit (different inode), release MUST NOT delete the replacement lock
+    // 3. R2-03: Multi-process lock contention across 4 concurrent Node child processes writing config.json
+    // verifies zero overlapping critical sections and zero lost/corrupted updates!
+    const contentionLog = path.join(root, 'contention.log');
+    const childScript = path.join(root, 'lock-contender.mjs');
+    const configModuleUrl = new URL('../src/config.ts', import.meta.url).href;
+    fs.writeFileSync(
+      childScript,
+      `import fs from 'node:fs';
+import { withConfigLock } from ${JSON.stringify(configModuleUrl)};
+const configPath = process.argv[2];
+const logPath = process.argv[3];
+const workerId = process.argv[4];
+let done = 0;
+const deadline = Date.now() + 8000;
+while (done < 5 && Date.now() < deadline) {
+  try {
+    withConfigLock(configPath, () => {
+      fs.appendFileSync(logPath, \`ENTER:\${workerId}:\${done}\\n\`, 'utf8');
+      const end = Date.now() + 8;
+      while (Date.now() < end) {}
+      fs.appendFileSync(logPath, \`EXIT:\${workerId}:\${done}\\n\`, 'utf8');
+    });
+    done++;
+  } catch (err) {
+    if (err?.code === 'CONFIG_LOCK_BUSY') {
+      await new Promise((r) => setTimeout(r, 5));
+      continue;
+    }
+    throw err;
+  }
+}
+if (done < 5) process.exit(2);
+`,
+      'utf8',
+    );
+    await Promise.all(
+      [0, 1, 2, 3].map(
+        (idx) =>
+          new Promise<void>((resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              ['--experimental-transform-types', childScript, configPath, contentionLog, String(idx)],
+              { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+            );
+            let stderr = '';
+            child.stderr.on('data', (c) => (stderr += String(c)));
+            child.on('error', reject);
+            child.on('exit', (code) => {
+              if (code === 0) resolve();
+              else reject(new Error(`Contender ${idx} exited with code ${code}: ${stderr}`));
+            });
+          }),
+      ),
+    );
+    const lines = fs.readFileSync(contentionLog, 'utf8').trim().split(/\r?\n/);
+    assert.equal(lines.length, 40, 'All 4 processes x 5 critical sections must complete');
+    let inside: string | null = null;
+    for (const line of lines) {
+      const [evt, wid, iter] = line.split(':');
+      const tag = `${wid}:${iter}`;
+      if (evt === 'ENTER') {
+        assert.equal(inside, null, `Overlapping critical section detected: ${inside} vs ${tag}`);
+        inside = tag;
+      } else {
+        assert.equal(inside, tag, `Mismatched EXIT ${tag} while inside ${inside}`);
+        inside = null;
+      }
+    }
+    assert.equal(inside, null);
+    // Clean up stable lock only for the subsequent replacement/external lock test steps
     const snap2 = readWorkerPoolSettingsSnapshot(depsBase);
-    let replacedLockDuringCommit = false;
-    const depsReplaceLock: WorkerPoolSettingsDeps = {
-      cfg,
-      allProfiles: () => allProfs,
-      retryDelayMs: 5,
-      renameFn: (src, dst) => {
-        // Simulate external replacement of lock pathname (Windows allows moving open lock only via unlink/rename if unlocked,
-        // so test with a separate file check when unlink succeeds; if OS blocks unlink of held SQLite file, verify held protection!)
-        try {
-          const backupOld = `${lockPath}.old`;
-          fs.renameSync(lockPath, backupOld);
-          fs.writeFileSync(lockPath, 'replacement-owner-lock\n', 'utf8');
-          replacedLockDuringCommit = true;
-        } catch {
-          // On Windows, SQLite EXCLUSIVE lock prevents external rename of the open lock file itself,
-          // which enforces kernel-level lock ownership protection!
-        }
-        fs.renameSync(src, dst);
-      },
-    };
-    const afterLockTest = await applyWorkerPoolSettingsUpdate(depsReplaceLock, {
+    const afterLockTest = await applyWorkerPoolSettingsUpdate(depsBase, {
       expectedConfigSha256: snap2.configSha256,
       auditMaxConcurrentGlobal: 6,
       workerPool: snap2.workerPool,
     });
     assert.equal(afterLockTest.persisted, true);
-    if (replacedLockDuringCommit) {
-      assert.equal(fs.readFileSync(lockPath, 'utf8'), 'replacement-owner-lock\n');
-      fs.unlinkSync(lockPath);
-      try { fs.unlinkSync(`${lockPath}.old`); } catch {}
-    }
 
     // 4. F3: Rename retry MUST re-verify CAS and abort if an external edit modified config.json between rename attempts
     const snap3 = readWorkerPoolSettingsSnapshot(depsBase);
@@ -693,17 +760,8 @@ test('F2, F3 & F4: shared withConfigLock recovery, replacement lock preservation
       retryDelayMs: 15,
     };
     // Hold an external SQLite EXCLUSIVE lock on config.json.lock (simulating another process holding the lock)
-    withConfigLock(configPath, () => {
-      // Create and verify initialized lock then keep a real EXCLUSIVE lock open via a separate DB handle below
-    });
+    withConfigLock(configPath, () => {});
     const extLockDb = new DatabaseSync(lockPath);
-    extLockDb.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; PRAGMA application_id=1128809292;');
-    extLockDb.exec(
-      'CREATE TABLE cohavero_config_lock_v1(id INTEGER PRIMARY KEY CHECK(id=1), role TEXT NOT NULL, target_path TEXT NOT NULL, pid INTEGER NOT NULL, acquired_at TEXT NOT NULL) STRICT;',
-    );
-    extLockDb
-      .prepare('INSERT INTO cohavero_config_lock_v1(id,role,target_path,pid,acquired_at) VALUES(1,?,?,?,?)')
-      .run('cohavero-config-lock-v1', path.resolve(configPath), process.pid, new Date().toISOString());
     extLockDb.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;');
     const flipTimer = setTimeout(() => {
       lockContentionShutdown = true;
@@ -973,6 +1031,99 @@ test('F10 & F11: throwing profile discovery during post-commit drain reports com
     workerPool.tickRecovery();
     await waitFor(() => startedLabels.includes('w2'));
 
+    // R2-04: Changing defaultTimeoutSeconds live MUST NOT break idempotent retries of an unchanged request omitting timeoutSeconds
+    const snapBeforeTimeoutChange = readWorkerPoolSettingsSnapshot(deps);
+    await applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: snapBeforeTimeoutChange.configSha256,
+      auditMaxConcurrentGlobal: 6,
+      workerPool: { ...snapBeforeTimeoutChange.workerPool, defaultTimeoutSeconds: 900 },
+    });
+    const retryAfterLiveTimeout = await workerPool.startBatch({
+      conversationId: chat.id,
+      request: {
+        key: 'f10-wave',
+        workers: [
+          { label: 'w1', goal: 'Task 1', workspace: 'read_only' },
+          { label: 'w2', goal: 'Task 2', workspace: 'read_only' },
+        ],
+      },
+    });
+    assert.equal(retryAfterLiveTimeout.duplicate, true);
+    assert.equal(retryAfterLiveTimeout.batch.id, batch.batch.id);
+
+    // Changing from omitted timeoutSeconds to an explicit timeoutSeconds MUST still reject with 409 WORKER_BATCH_CONFLICT
+    await assert.rejects(
+      () =>
+        workerPool.startBatch({
+          conversationId: chat.id,
+          request: {
+            key: 'f10-wave',
+            workers: [
+              { label: 'w1', goal: 'Task 1', workspace: 'read_only', timeoutSeconds: 900 },
+              { label: 'w2', goal: 'Task 2', workspace: 'read_only' },
+            ],
+          },
+        }),
+      (err: any) => err?.status === 409 && err?.code === 'WORKER_BATCH_CONFLICT',
+    );
+
+    // R2-04 backward compatibility: simulate a legacy v1 batch hash (materialized timeoutSeconds=300) and verify retry still deduplicates after live timeout change
+    const legacyHash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          wakeOn: 'all',
+          workdir: '',
+          baseRef: 'HEAD',
+          workers: [
+            {
+              label: 'w1',
+              goal: 'Task 1',
+              prompt: '',
+              engine: 'auto',
+              profile: 'auto',
+              model: '',
+              effort: '',
+              workspace: 'read_only',
+              workdir: '',
+              baseRef: 'HEAD',
+              allowedPaths: [],
+              verifyCommand: null,
+              timeoutSeconds: 300,
+            },
+            {
+              label: 'w2',
+              goal: 'Task 2',
+              prompt: '',
+              engine: 'auto',
+              profile: 'auto',
+              model: '',
+              effort: '',
+              workspace: 'read_only',
+              workdir: '',
+              baseRef: 'HEAD',
+              allowedPaths: [],
+              verifyCommand: null,
+              timeoutSeconds: 300,
+            },
+          ],
+        }),
+        'utf8',
+      )
+      .digest('hex');
+    store.db.prepare('UPDATE worker_batches SET request_hash = ? WHERE id = ?').run(legacyHash, batch.batch.id);
+    const retryLegacy = await workerPool.startBatch({
+      conversationId: chat.id,
+      request: {
+        key: 'f10-wave',
+        workers: [
+          { label: 'w1', goal: 'Task 1', workspace: 'read_only' },
+          { label: 'w2', goal: 'Task 2', workspace: 'read_only' },
+        ],
+      },
+    });
+    assert.equal(retryLegacy.duplicate, true);
+    assert.equal(retryLegacy.batch.id, batch.batch.id);
+
     gates.get('w1')?.();
     gates.get('w2')?.();
     await waitFor(() => workerPool.getBatch(batch.batch.id, chat.id)?.status === 'completed');
@@ -1222,6 +1373,41 @@ test('F5 & HTTP routes: GET/POST /api/worker-pool/settings, structured 503 shutd
     assert.equal(conflictRes.json().code, 'CONFIG_CAS_CONFLICT');
     assert.equal(conflictRes.json().settings.auditMaxConcurrentGlobal, 2);
 
+    // R2-06: Top-level failed shutdown HTTP dispatch returns structured 503 MANAGER_SHUTTING_DOWN + notAccepted for POST /api/worker-pool/settings
+    const shutdownFailure = {
+      state: 'failed' as const,
+      phase: 'native_bootstrap',
+      cause: 'EIO',
+      automaticReplay: false as const,
+    };
+    const failureServer = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      writeShutdownFailureResponse(req, res, url, shutdownFailure);
+    });
+    await new Promise<void>((r) => failureServer.listen(0, '127.0.0.1', () => r()));
+    const failurePort = (failureServer.address() as any).port;
+    try {
+      const settingsResp = await fetch(`http://127.0.0.1:${failurePort}/api/worker-pool/settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(settingsResp.status, 503);
+      const settingsBody = (await settingsResp.json()) as any;
+      assert.equal(settingsBody.ok, false);
+      assert.equal(settingsBody.code, 'MANAGER_SHUTTING_DOWN');
+      assert.equal(settingsBody.notAccepted, true);
+      assert.deepEqual(settingsBody.shutdown, shutdownFailure);
+
+      const otherResp = await fetch(`http://127.0.0.1:${failurePort}/api/health`);
+      assert.equal(otherResp.status, 503);
+      const otherBody = (await otherResp.json()) as any;
+      assert.equal(otherBody.ok, false);
+      assert.deepEqual(otherBody.shutdown, shutdownFailure);
+    } finally {
+      failureServer.close();
+    }
+
     for (const release of auditGates) release();
     await waitFor(() => sidecarAudit.activeGlobalCount() === 0);
   } finally {
@@ -1282,46 +1468,51 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
   }
 
   let serverSha = 'sha-initial-1';
+  let serverEnabled = true;
   let serverAuditMax = 4;
   let serverMaxConcurrent = 12;
+  let serverProfiles: Record<string, any> = {
+    '.codex-zeta': {
+      enabled: true,
+      engine: 'codex',
+      maxConcurrent: 4,
+      weight: 50,
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+    },
+    '.codex-alpha': {
+      enabled: true,
+      engine: 'codex',
+      maxConcurrent: 4,
+      weight: 50,
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+    },
+    '.codex-blocked-keep': {
+      enabled: false,
+      engine: 'claude', // R2-02: stored engine disagrees with host discovery ('codex')
+      maxConcurrent: 2,
+      weight: 15,
+      model: 'preserved-blocked-model',
+      effort: 'low',
+    },
+  };
+  let serverDisallowed: string[] = ['.codex-blocked-keep'];
+  let serverDiskDiffers = true;
   let failNextSaveWithConflict = false;
+  let conflictKind: 'disjoint' | 'same_field' = 'disjoint';
   let lastSavedPayload: any = null;
   let getSettingsCount = 0;
 
   const buildSnapshot = () => ({
     workerPool: {
-      enabled: true,
+      enabled: serverEnabled,
       maxConcurrentGlobal: serverMaxConcurrent,
       defaultTimeoutSeconds: 300,
       spawnJitterMinMs: 1000,
       spawnJitterMaxMs: 3000,
-      profiles: {
-        '.codex-zeta': {
-          enabled: true,
-          engine: 'codex',
-          maxConcurrent: 4,
-          weight: 50,
-          model: 'gpt-6.3-astra',
-          effort: 'high',
-        },
-        '.codex-alpha': {
-          enabled: true,
-          engine: 'codex',
-          maxConcurrent: 4,
-          weight: 50,
-          model: 'gpt-6.3-astra',
-          effort: 'high',
-        },
-        '.codex-blocked-keep': {
-          enabled: false,
-          engine: 'codex',
-          maxConcurrent: 2,
-          weight: 15,
-          model: 'preserved-blocked-model',
-          effort: 'low',
-        },
-      },
-      disallowedProfiles: ['.codex-blocked-keep'],
+      profiles: structuredClone(serverProfiles),
+      disallowedProfiles: [...serverDisallowed],
     },
     auditMaxConcurrentGlobal: serverAuditMax,
     configSha256: serverSha,
@@ -1329,44 +1520,21 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
     writable: true,
     writableReason: null,
     persistedToFile: true,
-    diskDiffersFromLive: true,
-    diskSettings: {
-      workerPool: {
-        enabled: true,
-        maxConcurrentGlobal: 20,
-        defaultTimeoutSeconds: 300,
-        spawnJitterMinMs: 1000,
-        spawnJitterMaxMs: 3000,
-        profiles: {
-          '.codex-zeta': {
-            enabled: true,
-            engine: 'codex',
-            maxConcurrent: 4,
-            weight: 50,
-            model: 'gpt-6.3-astra',
-            effort: 'high',
+    diskDiffersFromLive: serverDiskDiffers,
+    diskSettings: serverDiskDiffers
+      ? {
+          workerPool: {
+            enabled: serverEnabled,
+            maxConcurrentGlobal: 20,
+            defaultTimeoutSeconds: 300,
+            spawnJitterMinMs: 1000,
+            spawnJitterMaxMs: 3000,
+            profiles: structuredClone(serverProfiles),
+            disallowedProfiles: [...serverDisallowed],
           },
-          '.codex-alpha': {
-            enabled: true,
-            engine: 'codex',
-            maxConcurrent: 4,
-            weight: 50,
-            model: 'gpt-6.3-astra',
-            effort: 'high',
-          },
-          '.codex-blocked-keep': {
-            enabled: false,
-            engine: 'codex',
-            maxConcurrent: 2,
-            weight: 15,
-            model: 'preserved-blocked-model',
-            effort: 'low',
-          },
-        },
-        disallowedProfiles: ['.codex-blocked-keep'],
-      },
-      auditMaxConcurrentGlobal: 7,
-    },
+          auditMaxConcurrentGlobal: 7,
+        }
+      : null,
     discoveredProfiles: [
       {
         id: '.codex-alpha',
@@ -1381,6 +1549,17 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
       },
       {
         id: '.codex-zeta',
+        engine: 'codex',
+        hasLogin: true,
+        authStatus: 'authenticated',
+        canAttempt: true,
+        local: true,
+        label: null,
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+      },
+      {
+        id: '.codex-blocked-keep',
         engine: 'codex',
         hasLogin: true,
         authStatus: 'authenticated',
@@ -1485,7 +1664,24 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (failNextSaveWithConflict || parsed.expectedConfigSha256 !== serverSha) {
           failNextSaveWithConflict = false;
-          serverSha = 'sha-v2-concurrent';
+          serverDiskDiffers = false;
+          if (conflictKind === 'disjoint') {
+            // R2-01: Concurrent second tab disables pool and adds .claude-peer while Tab A only edited auditMax!
+            serverEnabled = false;
+            serverProfiles['.claude-peer'] = {
+              enabled: true,
+              engine: 'claude',
+              maxConcurrent: 2,
+              weight: 30,
+              model: 'claude-opus-5-5',
+              effort: 'high',
+            };
+            serverSha = 'sha-v2-concurrent';
+          } else {
+            // R2-01: Concurrent second tab ALSO edited auditMaxConcurrentGlobal to 9!
+            serverAuditMax = 9;
+            serverSha = 'sha-v4-same-field';
+          }
           sendJson(409, {
             error: 'config.json changed on disk since this dialog was loaded.',
             code: 'CONFIG_CAS_CONFLICT',
@@ -1495,9 +1691,13 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
           return;
         }
         lastSavedPayload = parsed;
+        serverEnabled = parsed.workerPool.enabled;
         serverAuditMax = parsed.auditMaxConcurrentGlobal;
         serverMaxConcurrent = parsed.workerPool.maxConcurrentGlobal;
-        serverSha = 'sha-saved-3';
+        serverProfiles = structuredClone(parsed.workerPool.profiles || {});
+        serverDisallowed = [...(parsed.workerPool.disallowedProfiles || [])];
+        serverDiskDiffers = false;
+        serverSha = `sha-saved-${Date.now()}`;
         sendJson(200, {
           ok: true,
           appliedLive: true,
@@ -1546,6 +1746,12 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
     await geminiCard.waitFor({ state: 'visible' });
     assert.match(await geminiCard.textContent() || '', /Cached auth \(unverified\)/);
 
+    // R2-02: Blocked mismatched profile shows Host engine warning badge and keeps stored 'claude' engine
+    const blockedMismatchCard = dialog.locator('.wp-profile-card', { hasText: '.codex-blocked-keep' });
+    await blockedMismatchCard.waitFor({ state: 'visible' });
+    assert.match(await blockedMismatchCard.textContent() || '', /Host engine: codex/);
+    assert.equal(await blockedMismatchCard.locator('select').first().inputValue(), 'claude');
+
     // F8: Typing multiple characters into Max concurrent audits MUST keep focus inside the input (no focus jump!)
     const auditInput = dialog.locator('.wp-settings-field', { hasText: 'Max concurrent audits' }).locator('input');
     await auditInput.click();
@@ -1588,7 +1794,9 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
     assert.equal(await dialog.isVisible(), true);
     assert.equal(await auditInput.inputValue(), '12');
 
-    // F7 + F9 + F11: Trigger CAS conflict -> click "Refresh base (keep edits)" -> Save succeeds with edits, blocked metadata, and order intact!
+    // R2-01 + F7 + F9 + F11 + R2-02: Trigger disjoint CAS conflict -> click "Refresh base (keep edits)" ->
+    // Tab B's pool disable and .claude-peer addition are adopted, Tab A's auditMax=12 is kept, blocked claude engine & tie-break order preserved!
+    conflictKind = 'disjoint';
     failNextSaveWithConflict = true;
     await dialog.getByRole('button', { name: 'Save & apply live' }).click();
     await dialog.getByRole('button', { name: 'Refresh base (keep edits)' }).waitFor({ state: 'visible' });
@@ -1601,21 +1809,42 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
     assert.ok(lastSavedPayload);
     assert.equal(lastSavedPayload.expectedConfigSha256, 'sha-v2-concurrent');
     assert.equal(lastSavedPayload.auditMaxConcurrentGlobal, 12);
+    assert.equal(lastSavedPayload.workerPool.enabled, false, 'R2-01: Tab B concurrent pool disable MUST NOT be overwritten');
+    assert.equal(lastSavedPayload.workerPool.profiles['.claude-peer']?.enabled, true, 'R2-01: Tab B added profile MUST be adopted');
     // F11: profile insertion order preserved
     assert.deepEqual(Object.keys(lastSavedPayload.workerPool.profiles), [
       '.codex-zeta',
       '.codex-alpha',
       '.codex-blocked-keep',
+      '.claude-peer',
     ]);
-    // F9: blocked profile custom metadata preserved
+    // F9 + R2-02: blocked profile custom metadata AND mismatched 'claude' engine preserved verbatim
     assert.deepEqual(lastSavedPayload.workerPool.profiles['.codex-blocked-keep'], {
       enabled: false,
-      engine: 'codex',
+      engine: 'claude',
       maxConcurrent: 2,
       weight: 15,
       model: 'preserved-blocked-model',
       effort: 'low',
     });
+
+    // R2-01: Same-field CAS conflict blocks Save until explicit user resolution ("Keep my values")
+    await auditInput.fill('14');
+    conflictKind = 'same_field';
+    failNextSaveWithConflict = true;
+    await dialog.getByRole('button', { name: 'Save & apply live' }).click();
+    await dialog.getByRole('button', { name: 'Refresh base (keep edits)' }).waitFor({ state: 'visible' });
+    await dialog.getByRole('button', { name: 'Refresh base (keep edits)' }).click();
+    await dialog.getByRole('button', { name: 'Keep my values' }).waitFor({ state: 'visible' });
+    assert.equal(
+      await dialog.getByRole('button', { name: 'Save & apply live' }).isDisabled(),
+      true,
+      'Save must stay disabled while unresolved same-field merge conflicts exist',
+    );
+    await dialog.getByRole('button', { name: 'Keep my values' }).click();
+    await dialog.getByRole('button', { name: 'Save & apply live' }).click();
+    await dialog.locator('.wp-settings-banner.ok').waitFor({ state: 'visible' });
+    assert.equal(lastSavedPayload.auditMaxConcurrentGlobal, 14);
 
     // Escape on clean draft closes immediately without prompting
     const dialogsBeforeCleanClose = dialogCount;

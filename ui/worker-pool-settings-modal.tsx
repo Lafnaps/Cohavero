@@ -11,13 +11,16 @@ import {
   buildSavePayloadFromDraft,
   confirmDiscardIfDirty,
   createSettingsRequestGate,
+  hasProfileEngineMismatch,
   profileDiscoveryBadge,
   removeCustomProfileFromDraft,
+  resolveMergeConflicts,
   serializeDraftComparable,
   STANDARD_EFFORTS,
   updateDraftProfile,
   type DraftProfileRow,
   type DraftState,
+  type MergeConflict,
 } from './worker-pool-settings-state.ts';
 import './worker-pool-settings-modal.css';
 
@@ -43,27 +46,25 @@ export function WorkerPoolSettingsModal({
   confirmFn,
 }: WorkerPoolSettingsModalProps) {
   const { t } = useI18n();
-  const [snapshot, setSnapshot] = useState<WorkerPoolSettingsSnapshot | null>(initialSnapshot ?? null);
-  const [draft, setDraft] = useState<DraftState | null>(() =>
-    initialSnapshot
-      ? buildDraftFromSettings(
-          initialSnapshot.workerPool,
-          initialSnapshot.auditMaxConcurrentGlobal,
-          initialSnapshot.discoveredProfiles,
-        )
-      : null,
-  );
-  const [baselineKey, setBaselineKey] = useState<string>(() =>
-    initialSnapshot
-      ? serializeDraftComparable(
-          buildDraftFromSettings(
+  const initialDraft = useMemo(
+    () =>
+      initialSnapshot
+        ? buildDraftFromSettings(
             initialSnapshot.workerPool,
             initialSnapshot.auditMaxConcurrentGlobal,
             initialSnapshot.discoveredProfiles,
-          ),
-        )
-      : '',
+          )
+        : null,
+    [initialSnapshot],
   );
+
+  const [snapshot, setSnapshot] = useState<WorkerPoolSettingsSnapshot | null>(initialSnapshot ?? null);
+  const [draft, setDraft] = useState<DraftState | null>(initialDraft);
+  const [baseDraft, setBaseDraft] = useState<DraftState | null>(initialDraft);
+  const [baselineKey, setBaselineKey] = useState<string>(() =>
+    initialDraft ? serializeDraftComparable(initialDraft) : '',
+  );
+  const [mergeConflicts, setMergeConflicts] = useState<MergeConflict[]>([]);
   const [loading, setLoading] = useState(!initialSnapshot);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -73,7 +74,9 @@ export function WorkerPoolSettingsModal({
   const mountedRef = useRef(true);
   const gateRef = useRef(createSettingsRequestGate());
   const draftRef = useRef<DraftState | null>(draft);
+  const baseDraftRef = useRef<DraftState | null>(baseDraft);
   draftRef.current = draft;
+  baseDraftRef.current = baseDraft;
 
   const confirmDiscard = useCallback(
     (message: string) => (confirmFn ? confirmFn(message) : window.confirm(message)),
@@ -87,15 +90,21 @@ export function WorkerPoolSettingsModal({
     };
   }, []);
 
-  const adoptSnapshot = useCallback((next: WorkerPoolSettingsSnapshot, preserveDraft = false) => {
-    const applied = applyFetchedSnapshot(draftRef.current, next, preserveDraft);
-    setSnapshot(applied.snapshot);
-    setDraft(applied.draft);
-    setBaselineKey(applied.baselineKey);
-  }, []);
+  const adoptSnapshot = useCallback(
+    (next: WorkerPoolSettingsSnapshot, preserveDraft = false): MergeConflict[] => {
+      const applied = applyFetchedSnapshot(baseDraftRef.current, draftRef.current, next, preserveDraft);
+      setSnapshot(applied.snapshot);
+      setDraft(applied.draft);
+      setBaseDraft(applied.baseDraft);
+      setBaselineKey(applied.baselineKey);
+      setMergeConflicts(applied.conflicts);
+      return applied.conflicts;
+    },
+    [],
+  );
 
   const loadSnapshot = useCallback(
-    async (options: { preserveDraft?: boolean; successNotice?: string } = {}) => {
+    async (options: { preserveDraft?: boolean } = {}) => {
       const token = gateRef.current.beginLoad();
       if (token === null) return;
       setLoading(true);
@@ -103,9 +112,16 @@ export function WorkerPoolSettingsModal({
       try {
         const data = (await api('/worker-pool/settings')) as WorkerPoolSettingsSnapshot;
         if (!mountedRef.current || !gateRef.current.isCurrent(token)) return;
-        adoptSnapshot(data, Boolean(options.preserveDraft));
-        if (options.successNotice) {
-          setFeedback({ tone: 'warn', text: options.successNotice });
+        const conflicts = adoptSnapshot(data, Boolean(options.preserveDraft));
+        if (options.preserveDraft) {
+          if (conflicts.length > 0) {
+            setFeedback(null);
+          } else {
+            setFeedback({
+              tone: 'warn',
+              text: t('workerPoolSettings.conflictMergedClean'),
+            });
+          }
         }
       } catch (err: any) {
         if (!mountedRef.current || !gateRef.current.isCurrent(token)) return;
@@ -116,7 +132,7 @@ export function WorkerPoolSettingsModal({
         }
       }
     },
-    [api, adoptSnapshot],
+    [api, adoptSnapshot, t],
   );
 
   useEffect(() => {
@@ -166,15 +182,24 @@ export function WorkerPoolSettingsModal({
     if (loading || saving) return;
     if (!confirmDiscardIfDirty(dirty, confirmDiscard, t('workerPoolSettings.confirmDiscard'))) return;
     setFeedback(null);
+    setMergeConflicts([]);
     void loadSnapshot({ preserveDraft: false });
   }
 
   function requestRefreshPreservingDraft() {
     if (loading || saving) return;
     setFeedback(null);
-    void loadSnapshot({
-      preserveDraft: true,
-      successNotice: t('workerPoolSettings.conflictBaseRefreshed'),
+    void loadSnapshot({ preserveDraft: true });
+  }
+
+  function applyConflictResolution(choice: 'mine' | 'server') {
+    if (!draft || loading || saving) return;
+    const resolved = resolveMergeConflicts(draft, mergeConflicts, choice);
+    setDraft(resolved);
+    setMergeConflicts([]);
+    setFeedback({
+      tone: 'warn',
+      text: t('workerPoolSettings.conflictMergedClean'),
     });
   }
 
@@ -182,13 +207,14 @@ export function WorkerPoolSettingsModal({
     if (!snapshot?.diskSettings || loading || saving) return;
     if (!confirmDiscardIfDirty(dirty, confirmDiscard, t('workerPoolSettings.confirmDiscard'))) return;
     setFeedback(null);
-    setDraft(
-      buildDraftFromSettings(
-        snapshot.diskSettings.workerPool,
-        snapshot.diskSettings.auditMaxConcurrentGlobal,
-        snapshot.discoveredProfiles,
-      ),
+    setMergeConflicts([]);
+    const diskDraft = buildDraftFromSettings(
+      snapshot.diskSettings.workerPool,
+      snapshot.diskSettings.auditMaxConcurrentGlobal,
+      snapshot.discoveredProfiles,
     );
+    setDraft(diskDraft);
+    setBaseDraft(diskDraft);
   }
 
   function updateProfile(id: string, patch: Partial<DraftProfileRow>) {
@@ -224,17 +250,18 @@ export function WorkerPoolSettingsModal({
   function resetDraft() {
     if (!snapshot || loading || saving) return;
     setFeedback(null);
-    setDraft(
-      buildDraftFromSettings(
-        snapshot.workerPool,
-        snapshot.auditMaxConcurrentGlobal,
-        snapshot.discoveredProfiles,
-      ),
+    setMergeConflicts([]);
+    const fresh = buildDraftFromSettings(
+      snapshot.workerPool,
+      snapshot.auditMaxConcurrentGlobal,
+      snapshot.discoveredProfiles,
     );
+    setDraft(fresh);
+    setBaseDraft(fresh);
   }
 
   async function saveAndApply() {
-    if (!draft || !snapshot || !snapshot.writable || loading || saving) return;
+    if (!draft || !snapshot || !snapshot.writable || loading || saving || mergeConflicts.length > 0) return;
 
     const built = buildSavePayloadFromDraft(draft, snapshot.configSha256);
     if (!built.ok) {
@@ -417,6 +444,34 @@ export function WorkerPoolSettingsModal({
                 </div>
               )}
 
+              {mergeConflicts.length > 0 && (
+                <div className="wp-settings-banner error" role="alert">
+                  <span>
+                    {t('workerPoolSettings.conflictNeedsResolution', {
+                      fields: mergeConflicts.map((c) => c.label).join(', '),
+                    })}
+                  </span>
+                  <div className="wp-settings-banner-actions">
+                    <button
+                      type="button"
+                      className="wp-settings-btn small primary"
+                      disabled={loading || saving}
+                      onClick={() => applyConflictResolution('mine')}
+                    >
+                      {t('workerPoolSettings.conflictKeepMine')}
+                    </button>
+                    <button
+                      type="button"
+                      className="wp-settings-btn small"
+                      disabled={loading || saving}
+                      onClick={() => applyConflictResolution('server')}
+                    >
+                      {t('workerPoolSettings.conflictTakeServer')}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {feedback && (
                 <div
                   className={`wp-settings-banner ${feedback.tone}`}
@@ -586,6 +641,7 @@ export function WorkerPoolSettingsModal({
                       const activeCount = snapshot.runtime.activeByProfile[row.id] || 0;
                       const showFields = row.mode === 'allow' || row.hasStoredEntry;
                       const badge = profileDiscoveryBadge(row.discovered);
+                      const engineMismatch = hasProfileEngineMismatch(row);
                       return (
                         <div key={row.id} className={`wp-profile-card mode-${row.mode}`}>
                           <div className="wp-profile-top">
@@ -596,6 +652,13 @@ export function WorkerPoolSettingsModal({
                               <span className="wp-profile-badge" dir="ltr">
                                 {row.engine}
                               </span>
+                              {engineMismatch && row.discovered && (
+                                <span className="wp-profile-badge warn">
+                                  {t('workerPoolSettings.engineMismatchBadge', {
+                                    engine: row.discovered.engine,
+                                  })}
+                                </span>
+                              )}
                               {badge === 'ready' && (
                                 <span className="wp-profile-badge ready">
                                   {t('workerPoolSettings.statusReady')}
@@ -680,7 +743,7 @@ export function WorkerPoolSettingsModal({
                                 <select
                                   dir="ltr"
                                   value={row.engine}
-                                  disabled={controlsDisabled || Boolean(row.discovered)}
+                                  disabled={controlsDisabled || (Boolean(row.discovered) && !engineMismatch)}
                                   onChange={(e) =>
                                     updateProfile(row.id, { engine: e.target.value as Engine })
                                   }
@@ -786,7 +849,13 @@ export function WorkerPoolSettingsModal({
             <button
               type="button"
               className="wp-settings-btn primary"
-              disabled={(!dirty && !snapshot?.diskDiffersFromLive) || saving || loading || !snapshot?.writable}
+              disabled={
+                (!dirty && !snapshot?.diskDiffersFromLive) ||
+                saving ||
+                loading ||
+                !snapshot?.writable ||
+                mergeConflicts.length > 0
+              }
               onClick={() => void saveAndApply()}
             >
               {saving ? t('workerPoolSettings.saving') : t('workerPoolSettings.saveApply')}

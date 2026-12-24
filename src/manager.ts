@@ -56,7 +56,7 @@ import { handleHarnessRoute } from "./harness-v2/routes.ts";
 import { createSessionProjector } from "./manager-session-projection.ts";
 import { createAccountOps } from "./manager-account-ops.ts";
 import { createReconciler } from "./manager-reconcile.ts";
-import { createShutdownController } from "./manager-shutdown.ts";
+import { createShutdownController, writeShutdownFailureResponse } from "./manager-shutdown.ts";
 import { createParentWakeAdmission, createWorkspaceDispatch } from "./manager-dispatch-loop.ts";
 import { createAgentPool } from "./manager-agent-pool.ts";
 import { createTurnEngine } from "./manager-turn-engine.ts";
@@ -701,13 +701,10 @@ const server = http.createServer((req, res) =>
         });
       }
       const url = new URL(req.url || "/", `http://127.0.0.1:${cfg.managerPort}`);
-      if (state.shutdownFailure)
-        return json(res, 503, {
-          ok: false,
-          pid: process.pid,
-          service: "manager",
-          shutdown: state.shutdownFailure,
-        });
+      if (state.shutdownFailure) {
+        writeShutdownFailureResponse(req, res, url, state.shutdownFailure);
+        return;
+      }
       const parts = url.pathname.split("/").filter(Boolean);
       if (await handleHarnessRoute(req, res, url, parts, harnessDeps)) return;
       if (await handleManagerReadRoute(req, res, url, parts, ctx)) return;
