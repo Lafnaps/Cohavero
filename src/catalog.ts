@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import {readCatalogText} from './catalog-read-cache.ts';
 import { modelConnections, connectionValid } from "./models.ts";
 import type { Config } from "./config.ts";
-import {requireProjectManifest, resolveLaneKnowledge, listProjectManifestReads, resolveProjectIdentity} from './harness-runtime/project-manifest.ts';
+import {requireProjectManifest, requireProjectRoot, resolveLaneKnowledge, listProjectManifestReads, resolveProjectIdentity} from './harness-runtime/project-manifest.ts';
 import type { EntitySpec, Profile, Engine } from "./types.ts";
 import {configuredGeminiProfiles} from "./gemini-profiles.ts";
 export function header(file: string): Record<string, string> {
@@ -128,7 +128,7 @@ function buildEntitySpec(
   }
 }
 
-export function entities(cfg: Config, selected?: Pick<EntitySpec,'project'|'entity'|'charter'>): EntitySpec[] {
+export function entities(cfg: Config, selected?: Pick<EntitySpec,'project'|'entity'|'charter'>, onlyProjectId?: string): EntitySpec[] {
   if (!fs.existsSync(cfg.projects)) return [];
   if (selected) {
     // O(1) direct charter resolution without scanning sibling projects.
@@ -169,8 +169,10 @@ export function entities(cfg: Config, selected?: Pick<EntitySpec,'project'|'enti
     return spec ? [spec] : [];
   }
   const result: EntitySpec[] = [];
+  // A scoped lookup must not depend on unrelated legacy projects having manifests.
+  const only = onlyProjectId ? requireProjectRoot(cfg.projects, onlyProjectId).physicalProjectName : undefined;
   for (const dir of fs.readdirSync(cfg.projects, { withFileTypes: true })) {
-    if (!dir.isDirectory() || dir.name.startsWith("_")) continue;
+    if (!dir.isDirectory() || dir.name.startsWith("_") || (only && dir.name !== only)) continue;
     const projectDir = path.join(cfg.projects, dir.name);
     const root = path.join(projectDir, "Entities");
     if (!fs.existsSync(root)) continue;

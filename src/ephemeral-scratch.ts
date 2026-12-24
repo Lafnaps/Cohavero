@@ -109,17 +109,25 @@ function idleTree(dir: string, cutoff: number, budget: {left: number}): boolean 
   return fs.readdirSync(dir).every(name => idleTree(path.join(dir, name), cutoff, budget));
 }
 
-export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStoragePaths, now = Date.now()) {
+export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStoragePaths,
+  now = Date.now(), activeRunIds?: ReadonlySet<string>) {
   const root = storage.ephemeralScratch;
   if (!root) return 0;
   try { assertNoReparseInChain(root); } catch { return 0; }
   const cutoff = now - 86_400_000;
   const snapshot = readDurableStorageIndexStrict(cfg);
+  // The child PID can be recorded only on the temp leaf. Protect its sibling
+  // scratch allocations too, including when the manager has just restarted.
+  const protectedRuns = new Set(activeRunIds);
+  for (const rec of Object.values(snapshot.allocations)) {
+    if (rec.host === storage.hostName && rec.state !== 'purged' && rec.childPid &&
+        isWithinStorageRoot(root, rec.path) && alive(rec.childPid)) protectedRuns.add(rec.runId);
+  }
   const budget = {left: 4096};
   let purged = 0;
   const candidates: Array<{item: StorageAllocationRecord; missing: boolean}> = [];
   for (const item of Object.values(snapshot.allocations)) {
-    if (item.host !== storage.hostName || item.state === 'purged' || item.dataClass === 'task_work' ||
+    if (protectedRuns.has(item.runId) || item.host !== storage.hostName || item.state === 'purged' || item.dataClass === 'task_work' ||
         item.state === 'quarantined' || item.state === 'rollback_recovery' || !isWithinStorageRoot(root, item.path)) continue;
     if (item.childScratch ? !childLeaf(root, item) :
         !isStrictManagedCacheLeaf(root, item.projectKey, item.laneKey, item.dataClass, item.path)) continue;
@@ -127,7 +135,10 @@ export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStorage
       assertNoReparseInChain(item.path);
       const missing = !fs.lstatSync(item.path, {throwIfNoEntry: false});
       if (!missing) {
-        const abandoned = item.childScratch && item.state === 'active' && item.scratchOwnerPid && !alive(item.scratchOwnerPid);
+        // An omitted snapshot means the caller cannot certify lane inactivity.
+        const abandoned = item.childScratch
+          ? item.state === 'active' && item.scratchOwnerPid && !alive(item.scratchOwnerPid)
+          : activeRunIds !== undefined && (item.state === 'active' || item.state === 'uncertain_reconcile');
         if (!abandoned && item.state !== 'closed' && item.state !== 'closed_error') continue;
         if (alive(item.childPid) || !(Date.parse(item.closedAtUtc || item.createdAtUtc) < cutoff)) continue;
         if (!item.childScratch) {
@@ -152,8 +163,11 @@ export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStorage
         if (missing) {
           if (fs.lstatSync(rec.path, {throwIfNoEntry: false})) continue;
         } else {
-          if (!idleTree(rec.path, cutoff, budget)) continue;
+          if (alive(rec.childPid) || !idleTree(rec.path, cutoff, budget)) continue;
           fs.rmSync(rec.path, {recursive: true});
+          if (rec.childScratch === 'worker-pool') {
+            try { fs.rmdirSync(path.dirname(rec.path)); } catch { /* Other workers can still own the batch. */ }
+          }
         }
         rec.state = 'purged';
         rec.purgedAtUtc = new Date(now).toISOString();
@@ -165,10 +179,10 @@ export function reconcileEphemeralScratch(cfg: Config, storage: ValidatedStorage
   return purged;
 }
 
-export function maintainEphemeralScratch(cfg: Config) {
+export function maintainEphemeralScratch(cfg: Config, activeRunIds?: ReadonlySet<string>) {
   try {
     if (!isStrictStorageConfigured(cfg)) return;
     const loaded = loadValidatedStoragePaths(cfg);
-    if (loaded.ok) reconcileEphemeralScratch(cfg, loaded.paths);
+    if (loaded.ok) reconcileEphemeralScratch(cfg, loaded.paths, Date.now(), activeRunIds);
   } catch { console.warn('Ephemeral storage maintenance deferred.'); }
 }

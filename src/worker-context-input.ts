@@ -36,6 +36,17 @@ export function normalizeWorkerContext(raw: WorkerContextInput): WorkerContextIn
   return result;
 }
 
+// Match credentials, not the names of credential formats used in documentation.
+const credential = /AKIA[0-9A-Z]{16}|BEGIN [A-Z0-9 ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|(?:^|[^a-z0-9])sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|\bBearer[ \t]+[A-Za-z0-9._-]{16,}/i;
+const assignment = /(signature|secret|token|password|api[_-]?key|private[_-]?key)["']?[ \t]*([:=])[ \t]*["']?([^\s"'<>[\]`]+)/gi;
+const placeholder = /^(?:\$\{|process\.env(?:\.|$)|os\.environ(?:\.|$)|(?:required|placeholder|redacted|null|undefined)[,;]?$)/i;
+
 export function containsSensitiveText(text: string) {
-  return /AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|(?:signature|apikey)\s*=|ghp_|(?:^|[^a-z0-9])sk-|AIza|\bBearer\s+\S+|(?:secret|token|password|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*["']?[^\s"']{8,}/i.test(text);
+  if (credential.test(text)) return true;
+  for (const [, name, separator, value] of text.matchAll(assignment)) {
+    if (placeholder.test(value)) continue;
+    const signed = separator === '=' && /^(signature|apikey)$/i.test(name);
+    if (value.length >= (signed ? 6 : 16)) return true;
+  }
+  return false;
 }

@@ -182,6 +182,17 @@ export class LaneRuntime {
     return out;
   }
 
+  activeStorageRunIds(): ReadonlySet<string> {
+    const ids = new Set<string>();
+    for (const {agent, startingAgent} of this.states.values()) {
+      for (const current of [agent, startingAgent]) {
+        const run = (current as (Agent & {laneRunAllocation?: {runId: string} | null}) | undefined)?.laneRunAllocation;
+        if (run?.runId) ids.add(run.runId);
+      }
+    }
+    return ids;
+  }
+
   agentIds(): string[] {
     const out: string[] = [];
     for (const [id, s] of this.states) {

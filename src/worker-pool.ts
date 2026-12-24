@@ -140,6 +140,7 @@ interface QueuedWorkerItem {
   repoRoot: string | null;
   baseSha: string | null;
   normalized: NormalizedWorkerItemRequest;
+  contextEngines?: ReadonlySet<Engine>;
 }
 
 interface PendingWorkerFinalization {
@@ -823,6 +824,7 @@ export class WorkerPoolService {
     // Validate EVERY worker upfront (profile allowlist + scoped workdir + git repo/baseRef for worktree mode)
     const preparedWorkers: Array<{
       normalized: NormalizedWorkerItemRequest;
+      contextEngines?: ReadonlySet<Engine>;
       effectiveWorkdir: string;
       repoRoot: string | null;
       baseSha: string | null;
@@ -839,9 +841,22 @@ export class WorkerPoolService {
         throw Object.assign(new Error(elig.reason), {status: elig.status, code: elig.code});
       }
 
-      if (item.kbRefs || (item.skills && item.engine !== 'auto')) {
-        collectWorkerContext(this.deps.cfg, chat, item.engine === 'auto' ? chat.engine : item.engine,
-          item.engine === 'auto' ? {kbRefs: item.kbRefs} : item);
+      // Do not commit a key or create a checkout before at least one usable
+      // engine accepts the full selection. Re-read it at execution time too.
+      let contextEngines: Set<Engine> | undefined;
+      if (item.kbRefs || item.skills) {
+        contextEngines = new Set<Engine>();
+        let rejection: unknown;
+        for (const engine of elig.engines) {
+          try {
+            collectWorkerContext(this.deps.cfg, chat, engine, item);
+            contextEngines.add(engine);
+          } catch (error: any) {
+            if (error?.code !== 'INVALID_WORKER_CONTEXT') throw error;
+            rejection ??= error;
+          }
+        }
+        if (!contextEngines.size) throw rejection;
       }
       const effectiveWorkdir = resolveAuditWorkdir({
         requestedWorkdir: item.workdir || undefined,
@@ -861,7 +876,7 @@ export class WorkerPoolService {
         baseSha = await resolveGitBaseCommit(repoRoot, item.baseRef);
       }
 
-      preparedWorkers.push({normalized: item, effectiveWorkdir, repoRoot, baseSha});
+      preparedWorkers.push({normalized: item, effectiveWorkdir, repoRoot, baseSha, contextEngines});
     }
 
     const batchId = randomUUID();
@@ -946,6 +961,8 @@ export class WorkerPoolService {
           request: {
             label: pw.normalized.label,
             goal: pw.normalized.goal,
+            ...(pw.normalized.skills ? {skills: pw.normalized.skills} : {}),
+            ...(pw.normalized.kbRefs ? {kbRefs: pw.normalized.kbRefs} : {}),
             ...(pw.normalized.prompt ? {prompt: pw.normalized.prompt} : {}),
             engine: pw.normalized.engine,
             profile: pw.normalized.profile,
@@ -1119,6 +1136,7 @@ export class WorkerPoolService {
         repoRoot: preparedWorkers[i].repoRoot,
         baseSha: preparedWorkers[i].baseSha,
         normalized: preparedWorkers[i].normalized,
+        contextEngines: preparedWorkers[i].contextEngines,
       });
     }
 
@@ -1179,6 +1197,7 @@ export class WorkerPoolService {
         requestedProfile: item.normalized.profile,
         requestedModel: item.normalized.model,
         requestedEffort: item.normalized.effort,
+        contextEngines: item.contextEngines,
       });
 
       if (outcome.kind === 'busy') {
@@ -1490,13 +1509,12 @@ export class WorkerPoolService {
       rawStderr = execRes.stderr;
       exitCode = execRes.exitCode;
       exitSignal = execRes.exitSignal;
-      ({summary, learnedPitfalls} = parseWorkerReport(rawOutput));
-      if (/^##[ \t]+Learned Pitfalls[ \t]*\r?$/im.test(rawOutput)) {
-        // Keep rejected bullets out of the transcript as well as the wake and summary.
-        rawOutput = rawOutput.split(/^##[ \t]+Learned Pitfalls[ \t]*\r?$/im, 1)[0].trimEnd() +
-          (learnedPitfalls.length ? '\n## Learned Pitfalls\n- ' + learnedPitfalls.join('\n- ') : '');
-        rawStdout = '';
-      }
+      const report = parseWorkerReport(rawOutput);
+      summary = report.summary;
+      learnedPitfalls = report.learnedPitfalls;
+      // Do not reintroduce rejected bullets from stdout if the filtered block was the entire report.
+      if (rawOutput.trim()) rawStdout = '';
+      rawOutput = report.transcript;
 
       if (execRes.aborted || isCancelled()) {
         markCancelled();

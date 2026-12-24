@@ -296,23 +296,24 @@ export function threeWayMergeDraft(
   ];
 
   for (const field of globalFields) {
+    const booleanField = field === 'enabled' || field === 'useEphemeralScratch';
     const b = normalizeGlobalValue(field, baseDraft);
     const l = normalizeGlobalValue(field, localDraft);
     const r = normalizeGlobalValue(field, remoteDraft);
     if (l === r) {
-      (mergedGlobals as any)[field] = field === 'enabled' ? l : localDraft[field];
+      (mergedGlobals as any)[field] = booleanField ? l : localDraft[field];
     } else if (l === b) {
-      (mergedGlobals as any)[field] = field === 'enabled' ? r : remoteDraft[field];
+      (mergedGlobals as any)[field] = booleanField ? r : remoteDraft[field];
     } else if (r === b) {
-      (mergedGlobals as any)[field] = field === 'enabled' ? l : localDraft[field];
+      (mergedGlobals as any)[field] = booleanField ? l : localDraft[field];
     } else {
-      (mergedGlobals as any)[field] = field === 'enabled' ? l : localDraft[field];
+      (mergedGlobals as any)[field] = booleanField ? l : localDraft[field];
       conflicts.push({
         kind: 'global',
         field,
         label: field,
-        localValue: field === 'enabled' ? l : localDraft[field],
-        remoteValue: field === 'enabled' ? r : remoteDraft[field],
+        localValue: booleanField ? l : localDraft[field],
+        remoteValue: booleanField ? r : remoteDraft[field],
       });
     }
   }

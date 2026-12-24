@@ -206,7 +206,7 @@ export function validateWorkerPoolRequestEligibility(params: {
   allProfiles: readonly Profile[];
   requestedEngine: Engine | 'auto';
   requestedProfile: string;
-}): {ok: true} | {ok: false; code: string; status: number; reason: string} {
+}): {ok: true; engines: Engine[]} | {ok: false; code: string; status: number; reason: string} {
   const poolCfg = getWorkerPoolConfig(params.cfg);
   if (!poolCfg) {
     return {
@@ -264,7 +264,7 @@ export function validateWorkerPoolRequestEligibility(params: {
         reason: `Allowlisted profile "${pid}" does not have valid login credentials.`,
       };
     }
-    return {ok: true};
+    return {ok: true, engines: [entry.engine]};
   }
 
   // Auto mode: ensure at least one allowlisted, non-disallowed, usable profile matches requestedEngine
@@ -286,7 +286,7 @@ export function validateWorkerPoolRequestEligibility(params: {
           : `No enabled, logged-in "${params.requestedEngine}" profile is available in workerPool.profiles.`,
     };
   }
-  return {ok: true};
+  return {ok: true, engines: [...new Set(matching.map(([, entry]) => entry.engine))]};
 }
 
 /**
@@ -306,6 +306,7 @@ export function selectWorkerTarget(params: {
   requestedProfile: string;
   requestedModel: string;
   requestedEffort: string;
+  contextEngines?: ReadonlySet<Engine>;
   now?: number;
 }): WorkerScheduleOutcome {
   const now = params.now ?? Date.now();
@@ -381,6 +382,7 @@ export function selectWorkerTarget(params: {
       continue;
     }
     if (params.requestedEngine !== 'auto' && entry.engine !== params.requestedEngine) continue;
+    if (params.contextEngines && !params.contextEngines.has(entry.engine)) continue;
     const runtimeProf = profileMap.get(pid);
     if (!runtimeProf || runtimeProf.engine !== entry.engine || !profileIsUsable(runtimeProf)) {
       blockedReasons.push(`${pid}: profile missing or not logged in`);

@@ -3,6 +3,7 @@ import path from 'node:path';
 import type {Config} from './config.ts';
 import type {Conversation, Engine} from './types.ts';
 import {entities} from './catalog.ts';
+import {ProjectManifestError} from './harness-runtime/project-manifest.ts';
 import {findEntitySpec} from './lane-identity.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
 import {resolveWorkerHarness} from './harness-v2/resolver.ts';
@@ -24,7 +25,12 @@ function readText(root: string, relative: string, limit: number, expectedHash?: 
   const st = fs.lstatSync(file);
   if (!st.isFile() || st.nlink !== 1 || st.size > limit) rejectContext('expected a regular file within the byte limit');
   const real = fs.realpathSync.native(file);
-  if (path.relative(fs.realpathSync.native(root), real) !== path.relative(root, file)) rejectContext('noncanonical path');
+  const canonical = path.relative(fs.realpathSync.native(root), real);
+  const requested = path.relative(root, file);
+  if (!canonical || canonical === '..' || canonical.startsWith('..' + path.sep) || path.isAbsolute(canonical))
+    rejectContext('path outside selection');
+  const same = process.platform === 'win32' ? canonical.toLowerCase() === requested.toLowerCase() : canonical === requested;
+  if (!same) rejectContext('noncanonical path');
   const bytes = fs.readFileSync(file);
   if (bytes.length > limit || (expectedHash && contentHash(bytes) !== expectedHash)) rejectContext('file changed during selection');
   const text = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
@@ -36,7 +42,7 @@ export function collectWorkerContext(cfg: Config, chat: Conversation, engine: En
   const {skills, kbRefs} = normalizeWorkerContext(input);
   const explicit = !!(skills || kbRefs);
   try {
-    const spec = chat.project && chat.entity && cfg.projects && findEntitySpec(entities(cfg), chat);
+    const spec = chat.project && chat.entity && cfg.projects && findEntitySpec(entities(cfg, undefined, chat.project), chat);
     if (!spec || spec.project !== chat.project) {
       if (explicit) rejectContext('no matching caller charter');
       return '';
@@ -93,6 +99,8 @@ export function collectWorkerContext(cfg: Config, chat: Conversation, engine: En
     }
     return blocks.length ? '\n\n' + blocks.join('\n\n') : '';
   } catch (error: any) {
+    if (!explicit && error instanceof ProjectManifestError &&
+        (error.code === 'project_missing' || error.code === 'project_invalid')) return '';
     if (error?.code === 'INVALID_WORKER_CONTEXT') throw error;
     rejectContext('unavailable selection, unsafe link or invalid policy');
   }

@@ -2261,7 +2261,7 @@ test('Explicit skill and KB selection is bounded, read-only and scanned before s
   assert.match(other, /project body/);
   assert.match(other, /locked body/);
   assert.doesNotMatch(other, /blocked body|lane body|global body/);
-  const hidden = 'token=' + 'sample123456789';
+  const hidden = 'token=' + 'sample123456789Z';
   fs.writeFileSync(path.join(refs, 'bad.md'), hidden);
   assert.throws(send, e => /potential secret/.test(String(e)) && !String(e).includes(hidden));
   assert.equal(fs.existsSync(path.join(scratch, 'staged-skills')), false);
@@ -2288,4 +2288,52 @@ test('Explicit skill and KB selection is bounded, read-only and scanned before s
   createSkill(lane, 'lane', {name: 'large', description: 'large', body: '界'.repeat(4100)});
   assert.throws(() => collectWorkerContext(fx.cfg, chat, 'codex', {skills: ['large']}), /12288/);
   assert.throws(() => collectWorkerContext(fx.cfg, chat, 'codex', {kbRefs: ['missing.md']}), /rejected/);
+});
+
+test('G180 missing legacy manifests allow implicit launches but never explicit selection or broken project policy', async t => {
+  const {collectWorkerContext} = await import('../src/worker-context-delivery.ts');
+  const dir = mkTemp('legacy-context-');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const fx = createFixtureVault(dir);
+  const chat: any = {project: fx.projectId, entityId: fx.entityId, entity: fx.spec.entity};
+  const get = (input = {}) => collectWorkerContext(fx.cfg, chat, 'codex', input);
+  const harness = projectHarnessRoot(fx.cfg, fx.projectId).harnessRoot;
+  const manifest = path.join(harness, 'project.json');
+  fs.renameSync(manifest, manifest + '.saved');
+  assert.equal(get(), '');
+  assert.throws(() => get({skills: ['missing']}), /context rejected/);
+  assert.throws(() => get({kbRefs: ['one.md']}), /context rejected/);
+  fs.renameSync(manifest + '.saved', manifest);
+  // An unrelated legacy sibling must not mask a valid caller or its policy errors.
+  fs.mkdirSync(path.join(fx.cfg.projects, 'Legacy', 'Entities'), {recursive: true});
+  createRule(harness, 'project', {id: 'enabled', title: 'Visible', applyToWorkers: true, body: 'project instruction'});
+  assert.match(get(), /project instruction/);
+  fs.writeFileSync(path.join(harness, 'harness-policy.json'), '{');
+  assert.throws(() => get(), /context rejected/);
+});
+
+test('G180 realistic documentation survives rule, skill and KB checks including native filename casing', async t => {
+  const {collectWorkerContext} = await import('../src/worker-context-delivery.ts');
+  const dir = mkTemp('docs-context-');
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const fx = createFixtureVault(dir);
+  const chat: any = {project: fx.projectId, entityId: fx.entityId, entity: fx.spec.entity};
+  const global = vaultHarnessRoot(fx.cfg);
+  createRule(global, 'global', {id: 'tips', title: 'Documentation', applyToWorkers: true,
+    body: 'Do not log sk-, ghp_, AIza, Bearer <token>. Never log Signature= or apikey='});
+  const skill = createSkill(global, 'global', {name: 'notes', description: 'Notes', body: 'password: required\ntoken: [REDACTED]'});
+  fs.mkdirSync(path.join(skill.skillDir, 'scripts'), {recursive: true});
+  fs.writeFileSync(path.join(skill.skillDir, 'scripts', 'example.py'), 'api_key = os.environ["K"]');
+  const kb = path.join(fx.projectDir, 'KB', 'Design');
+  fs.mkdirSync(kb, {recursive: true});
+  fs.writeFileSync(path.join(kb, 'Overview.md'), 'sk-SK, SK-1234, secret: <env_var>');
+  const file = process.platform === 'win32' ? 'design/overview.md' : 'Design/Overview.md';
+  for (const engine of ['codex', 'claude', 'gemini'] as const) {
+    const body = collectWorkerContext(fx.cfg, chat, engine, {skills: ['notes'], kbRefs: [file]});
+    assert.match(body, /Documentation/);
+    assert.match(body, /os\.environ/);
+    assert.match(body, /SK-1234/);
+  }
+  fs.writeFileSync(path.join(kb, 'Overview.md'), 'Signature=' + 'nX25az'.repeat(4));
+  assert.throws(() => collectWorkerContext(fx.cfg, chat, 'codex', {kbRefs: [file]}), /potential secret/);
 });

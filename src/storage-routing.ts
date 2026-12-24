@@ -538,13 +538,17 @@ export function resolveEffectiveEphemeralRoot(
     reason = 'directory_unavailable';
     if (options.ensureDir !== false) fs.mkdirSync(root, {recursive: true});
     assertNoReparseInChain(root);
-    if (!fs.lstatSync(root).isDirectory()) throw Error();
+    const stat = fs.lstatSync(root, {throwIfNoEntry: false});
+    if (stat && !stat.isDirectory()) throw Error();
+    // Read-only previews can run before the first allocation on a fresh volume.
+    const probe = !stat && options.ensureDir === false ? findNearestExistingDir(root) : root;
+    if (!probe) throw Error();
     reason = 'insufficient_space';
-    const stats = fs.statfsSync(root);
+    const stats = fs.statfsSync(probe);
     if (stats.bavail * stats.bsize < (options.minFreeBytes ?? 20 * 1024 ** 3)) throw Error();
     reason = 'not_writable';
     if (options.ensureDir !== false) verifyDirectoryWritable(root);
-    else fs.accessSync(root, fs.constants.W_OK);
+    else fs.accessSync(probe, fs.constants.W_OK);
     return {root};
   } catch {
     if (options.ensureDir !== false) console.warn(`Ephemeral scratch unavailable (${reason}). Using Cache.`);
@@ -1170,10 +1174,6 @@ export function loadValidatedStoragePaths(
   // The host approves a separate directory. Availability is checked only when using it.
   const optionalRoot = resolved.ephemeralScratch;
   const approvedHost = loadedPolicy?.hosts[declaredHost];
-  if (approvedHost && (optionalRoot && normPath(optionalRoot)) !== (approvedHost.ephemeralScratch && normPath(approvedHost.ephemeralScratch))) {
-    return {ok: false, mode: 'strict', strictFailed: true, reason: 'ephemeral_policy_mismatch',
-      warning: 'EphemeralScratch differs from the approved host policy', configPath};
-  }
   if (optionalRoot && (path.parse(optionalRoot).root === optionalRoot ||
       [resolved.root, resolved.work, resolved.cache, resolved.runtime, resolved.archives, resolved.knowledge,
         resolved.helper, approvedHost?.backups].some(p => p && pathsOverlap(p, optionalRoot)))) {
@@ -1191,6 +1191,10 @@ export function loadValidatedStoragePaths(
         warning: `Host ${declaredHost} is not registered in the trusted storage policy`,
         configPath,
       };
+    }
+    if ((optionalRoot && normPath(optionalRoot)) !== (approved.ephemeralScratch && normPath(approved.ephemeralScratch))) {
+      return {ok: false, mode: 'strict', strictFailed: true, reason: 'ephemeral_policy_mismatch',
+        warning: 'EphemeralScratch differs from the approved host policy', configPath};
     }
     const mismatches: string[] = [];
     if (normPath(resolved.root) !== normPath(approved.root)) mismatches.push('Root');
@@ -2524,27 +2528,32 @@ export function allocateTaskWorkDir(
   );
   let taskScratch: {scratchDir: string; allocationId: string; metaPath: string};
   let createdFreshScratch = false;
-  if (existingTaskScratch) {
-    assertNoReparseInChain(existingTaskScratch.path);
-    verifyDirectoryWritable(existingTaskScratch.path);
-    taskScratch = {
-      scratchDir: existingTaskScratch.path,
-      allocationId: existingTaskScratch.allocationId,
-      metaPath: path.join(existingTaskScratch.path, 'workspace-meta.json'),
-    };
-  } else {
-    taskScratch = allocateTaskScratchDir(
-      cfg,
-      storage,
-      proj,
-      entityId,
-      entityName,
-      laneKey,
-      conversation.id,
-      stableTaskKey,
-      runId,
-    );
+  const freshScratch = (root: string) => {
+    const allocated = allocateTaskScratchDir(cfg, storage, proj, entityId, entityName, laneKey,
+      conversation.id, stableTaskKey, runId, root);
     createdFreshScratch = true;
+    return allocated;
+  };
+  const root = existingTaskScratch
+    ? (storage.ephemeralScratch && isWithinRoot(storage.ephemeralScratch, existingTaskScratch.path)
+        ? storage.ephemeralScratch : storage.cache)
+    : resolveEffectiveEphemeralRoot(storage, options).root;
+  try {
+    if (existingTaskScratch) {
+      assertNoReparseInChain(existingTaskScratch.path);
+      verifyDirectoryWritable(existingTaskScratch.path);
+      taskScratch = {
+        scratchDir: existingTaskScratch.path,
+        allocationId: existingTaskScratch.allocationId,
+        metaPath: path.join(existingTaskScratch.path, 'workspace-meta.json'),
+      };
+    } else {
+      taskScratch = freshScratch(root);
+    }
+  } catch (error) {
+    if (root === storage.cache) throw error;
+    console.warn('Ephemeral task scratch allocation failed. Retrying in Cache.');
+    taskScratch = freshScratch(storage.cache);
   }
   const rollbackFreshScratch = () => {
     if (!createdFreshScratch) return;
@@ -2958,7 +2967,8 @@ export function renderStorageContextBlock(
     policy: storage.policy,
   });
   const workRoot = path.join(storage.work, proj.projectKey);
-  const scratchRoot = path.join(resolveEffectiveEphemeralRoot(storage, {...options, ensureDir: false}).root, proj.projectKey, '_scratch', laneKey);
+  // Only the dynamic turn note reports volume availability and the live fallback.
+  const scratchRoot = path.join(storage.ephemeralScratch || storage.cache, proj.projectKey, '_scratch', laneKey);
   const archivesRoot = path.join(storage.archives, proj.projectKey);
   const codeDir = spec?.cwd || conversation.cwd || '';
 

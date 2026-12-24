@@ -675,8 +675,8 @@ ctx.reconciler = createReconciler(ctx);
 ctx.reconciler.reconcileOnStartup();
 sidecarAudit.reconcileStaleOnStartup();
 workerPool.reconcileStaleOnStartup();
-maintainEphemeralScratch(cfg);
-setInterval(() => { if (!state.shuttingDown) maintainEphemeralScratch(cfg); }, 6 * 3600_000).unref();
+maintainEphemeralScratch(cfg, lanes.activeStorageRunIds());
+setInterval(() => { if (!state.shuttingDown) maintainEphemeralScratch(cfg, lanes.activeStorageRunIds()); }, 6 * 3600_000).unref();
 const engineAutomation = attachManagerEngineAutomation(ctx);
 
 const harnessDeps = {

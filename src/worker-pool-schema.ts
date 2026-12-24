@@ -196,20 +196,35 @@ export function redactWorkerSecrets(text: string): string {
 }
 
 export function parseWorkerReport(raw: string) {
-  const match = /^##[ \t]+Learned Pitfalls[ \t]*\r?$/im.exec(raw);
-  const summary = match ? raw.slice(0, match.index) : raw;
   const learnedPitfalls: string[] = [];
-  if (match) {
-    for (const line of raw.slice(match.index + match[0].length).split(/\r?\n/)) {
-      if (/^#/.test(line)) break;
-      const bullet = /^\s*[-*+]\s+(.+)$/.exec(line)?.[1]?.trim();
-      if (!bullet || containsSensitiveText(bullet) || /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root)\/|%USERPROFILE%)/i.test(bullet)) continue;
-      const clean = redactWorkerSecrets(bullet).slice(0, 240).replace(/[\uD800-\uDBFF]$/, '').trim();
-      if (clean) learnedPitfalls.push(clean);
-      if (learnedPitfalls.length === 3) break;
+  const summary: string[] = [];
+  const transcript: string[] = [];
+  let inPitfalls = false;
+  let sectionStart = 0;
+  for (const line of raw.split(/(?<=\n)/)) {
+    if (line.startsWith('#')) {
+      inPitfalls = /^##[ \t]+Learned Pitfalls[ \t]*(?:\r?\n)?$/i.test(line);
+      sectionStart = learnedPitfalls.length;
     }
+    if (!inPitfalls) {
+      summary.push(line);
+      transcript.push(line);
+      continue;
+    }
+    if (learnedPitfalls.length === 3) continue;
+    const bullet = /^\s*[-*+]\s+(.+)/.exec(line)?.[1]?.trim();
+    if (!bullet || containsSensitiveText(bullet) || /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root)\/|%USERPROFILE%)/i.test(bullet)) continue;
+    const clean = redactWorkerSecrets(bullet).slice(0, 240).replace(/[\uD800-\uDBFF]$/, '').trim();
+    if (!clean) continue;
+    if (sectionStart === learnedPitfalls.length) transcript.push('## Learned Pitfalls\n');
+    learnedPitfalls.push(clean);
+    transcript.push('- ' + clean + '\n');
   }
-  return {summary: redactWorkerSecrets(summary.trim()).slice(0, MAX_WORKER_SUMMARY_CHARS), learnedPitfalls};
+  return {
+    summary: redactWorkerSecrets(summary.join('').trim()).slice(0, MAX_WORKER_SUMMARY_CHARS),
+    learnedPitfalls,
+    transcript: transcript.join(''),
+  };
 }
 
 export function installWorkerPoolSchema(db: DatabaseSync): void {

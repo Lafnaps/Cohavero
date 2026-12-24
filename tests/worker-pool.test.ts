@@ -578,7 +578,7 @@ test('WorkerPoolService runs batch in parallel worktrees, enforces allowedPaths 
         fs.writeFileSync(path.join(input.cwd, 'src', 'c.txt'), 'broken-code\n', 'utf8');
         return {rawOutput: 'Wrote src/c.txt', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
       }
-      return {rawOutput: 'Analyzed repository without writes\n## Learned Pitfalls\n- Check the selected branch.', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
+      return {rawOutput: 'Analyzed repository without writes\n## Learned Pitfalls\n- Check the selected branch.\n- token=' + 'a1B2'.repeat(6) + '\n## Verification\nChecks passed.', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
     },
   });
 
@@ -666,6 +666,11 @@ test('WorkerPoolService runs batch in parallel worktrees, enforces allowedPaths 
     assert.deepEqual(ro.learnedPitfalls, ['Check the selected branch.']);
     assert.deepEqual(h.service.formatBatchView(batch, [ro]).workers[0].learnedPitfalls, ro.learnedPitfalls);
     assert.doesNotMatch(ro.summary, /Learned Pitfalls/);
+    assert.match(ro.summary, /## Verification\nChecks passed/);
+    const {materializeAttachment} = await import('../src/attachment-storage.ts');
+    const transcript = fs.readFileSync(materializeAttachment(h.store.attachment(ro.transcriptAttachmentId!)).path, 'utf8');
+    assert.match(transcript, /Check the selected branch\.\n## Verification\nChecks passed/);
+    assert.doesNotMatch(transcript, /token=a1B2/);
     assert.equal(ro.branchName, null);
 
     assert.equal(fs.readFileSync(path.join(h.repo, 'src', 'a.txt'), 'utf8').trim(), 'init-a');
@@ -2325,16 +2330,32 @@ test('G180 context selection, request identity and safe report extraction', asyn
   }
   for (const bad of ['.env', '.ENv.local', 'auth.json', '.credentials.json', 'Options.xml', 'BASE.xml',
     'CryptoKeys.xml', 'a.pem', 'b.KEY', 'id_rsa.pub', 'id_ed25519']) assert.throws(() => checkContextPath('scripts/' + bad));
-  for (const bad of ['AK' + 'IA' + 'X'.repeat(16), 'BEGIN ' + 'PRIVATE KEY', 'Signature' + '=', 'apikey' + '=',
-    'gh' + 'p_', 's' + 'k-', 'AI' + 'za', 'Bearer ' + 'value', ...['secret','token','password','api_key','private_key']
-      .map(k => k + ': ' + 'a1B2'.repeat(6))]) assert.equal(containsSensitiveText(bad), true);
+  const sample = 'a1B2'.repeat(6);
+  for (const bad of ['AK' + 'IA' + 'X'.repeat(16), 'BEGIN ' + 'PRIVATE KEY', 'BEGIN RSA2 ' + 'PRIVATE KEY',
+    'Signature=' + sample, 'apikey="' + sample + '"', 'gh' + 'p_' + sample, 's' + 'k-' + sample, 'AI' + 'za' + sample,
+    'Authorization: Bearer ' + sample, ...['secret','token','password','api_key','private_key'].map(k => k + ': ' + sample)])
+    assert.equal(containsSensitiveText(bad), true);
+  for (const clean of ['sk-', 'ghp_', 'AIza', 'sk-SK', 'SK-1234', 'Bearer <token>', 'password: required',
+    'token: [REDACTED]', 'secret: <env_var>', 'private_key: ${PRIVATE_KEY_VALUE}', 'password: placeholder',
+    'api_key = os.environ["K"]', 'api_key = os.environ.get("PROVIDER_KEY")', 'token: process.env.SERVICE_TOKEN',
+    'never log Signature= or apikey=', 'Signature=\nDocumentation follows'])
+    assert.equal(containsSensitiveText(clean), false, clean);
   assert.throws(() => normalizeWorkerContext({skills: Array.from({length: 9}, (_, i) => 'skill-' + i)}));
   assert.throws(() => normalizeWorkerContext({kbRefs: Array.from({length: 6}, (_, i) => i + '.md')}));
   assert.throws(() => normalizeWorkerContext({kbRefs: []}));
-  assert.deepEqual(parseWorkerReport('Legacy'), {summary: 'Legacy', learnedPitfalls: []});
+  assert.deepEqual(parseWorkerReport('Legacy'), {summary: 'Legacy', learnedPitfalls: [], transcript: 'Legacy'});
   const parsed = parseWorkerReport(['Summary', '## Learned Pitfalls', '- token=' + 'X'.repeat(18),
     '- /home/example/file', '- One', '- Two', '- ' + 'x'.repeat(300), '- Four'].join('\n'));
-  assert.deepEqual(parsed, {summary: 'Summary', learnedPitfalls: ['One', 'Two', 'x'.repeat(240)]});
+  assert.equal(parsed.summary, 'Summary');
+  assert.deepEqual(parsed.learnedPitfalls, ['One', 'Two', 'x'.repeat(240)]);
+  assert.doesNotMatch(parsed.transcript, /Four|token=|\/home\//);
+  const followup = parseWorkerReport(['Done', '## Learned Pitfalls', '- Note', '- token=' + sample,
+    '## Verification', '- Passed', '# Details', 'More'].join('\r\n'));
+  assert.deepEqual(followup.learnedPitfalls, ['Note']);
+  assert.match(followup.summary, /Done[\s\S]*## Verification\r?\n- Passed\r?\n# Details\r?\nMore/);
+  assert.doesNotMatch(followup.summary, /Learned Pitfalls|token=/);
+  assert.match(followup.transcript, /## Learned Pitfalls\n- Note\n## Verification\r?\n- Passed\r?\n# Details\r?\nMore/);
+  assert.doesNotMatch(followup.transcript, /token=/);
   const {DatabaseSync} = await import('node:sqlite');
   const db = new DatabaseSync(':memory:');
   try {
@@ -2371,4 +2392,80 @@ test('G180 worker service delivers only explicit context and rejects selections 
     assert.doesNotMatch(seen[0], /LOCAL_RULE|HIDDEN_SKILL|HIDDEN_INDEX|CohaveroSkills/);
     await assert.rejects(() => start('other.md'), (e: any) => e.status === 409);
   } finally { h.cleanup(); }
+});
+
+test('G180 auto workers preflight each allowed engine before consuming a key and persist the selected context', async () => {
+  const {randomUUID} = await import('node:crypto');
+  const {makeChildContext} = await import('./fixtures/child-context.ts');
+  const {createSkill} = await import('../src/harness-v2/storage.ts');
+  const identity = {project: randomUUID(), entityId: randomUUID()};
+  const seen: string[] = [];
+  const h = createHarness({identity, execWorker: async input => {
+    seen.push(input.engine);
+    assert.match(input.prompt, /target material/);
+    return {rawOutput: 'Checked', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
+  }});
+  try {
+    makeChildContext(h.cfg, h.repo, identity.project, identity.entityId, 'Lead');
+    const root = path.join(h.cfg.projects, 'Sample', '.cohavero');
+    createSkill(root, 'project', {name: 'unlisted', description: 'Other engine', engines: ['claude'], body: 'unused'});
+    createSkill(root, 'project', {name: 'unsafe', description: 'Unsafe', body: 'token=' + 'a1B2'.repeat(6)});
+    const linked = createSkill(root, 'project', {name: 'linked', description: 'Link', body: 'linked'});
+    fs.symlinkSync(h.repo, path.join(linked.skillDir, 'references'), process.platform === 'win32' ? 'junction' : 'dir');
+    createSkill(root, 'project', {name: 'target', description: 'Target', engines: ['gemini'], body: 'target material'});
+    const start = (name: string, profile = 'auto') => h.service.startBatch({
+      conversationId: h.chat.id,
+      request: {key: 'auto-context', workers: [{goal: 'Review', profile, skills: [name], kbRefs: ['selected.md'], workspace: 'read_only'}]},
+    });
+    for (const name of ['missing','unlisted','unsafe','linked']) {
+      await assert.rejects(() => start(name), (e: any) => e.code === 'INVALID_WORKER_CONTEXT');
+    }
+    await assert.rejects(() => start('target', '.codex-primary'), (e: any) => e.code === 'INVALID_WORKER_CONTEXT');
+    assert.equal(h.service.listBatchesForConversation(h.chat.id).length, 0);
+    assert.equal(seen.length, 0);
+    const started = await start('target');
+    await waitFor(() => !h.service.hasActiveWorkers());
+    const row = h.service.getWorker(started.workers[0].id, h.chat.id)!;
+    assert.deepEqual(row.request.skills, ['target']);
+    assert.deepEqual(row.request.kbRefs, ['selected.md']);
+    assert.equal(row.request.engine, 'auto');
+    assert.deepEqual(seen, ['gemini']);
+    assert.equal(row.status, 'completed');
+    assert.equal((await start('target')).duplicate, true);
+  } finally { h.cleanup(); }
+});
+
+test('G180 queued workers revalidate selected material after admission without exposing rejected text', async () => {
+  const {randomUUID} = await import('node:crypto');
+  const {makeChildContext} = await import('./fixtures/child-context.ts');
+  const identity = {project: randomUUID(), entityId: randomUUID()};
+  const seen: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const h = createHarness({identity, execWorker: async input => {
+    seen.push(input.label);
+    await gate;
+    return {rawOutput: 'Checked', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
+  }});
+  try {
+    makeChildContext(h.cfg, h.repo, identity.project, identity.entityId, 'Lead');
+    h.cfg.workerPool!.maxConcurrentGlobal = 1;
+    const batch = await h.service.startBatch({
+      conversationId: h.chat.id,
+      request: {key: 'check-again', workers: [
+        {label: 'first', goal: 'Wait', workspace: 'read_only'},
+        {label: 'second', goal: 'Review', workspace: 'read_only', skills: ['sample'], kbRefs: ['selected.md']},
+      ]},
+    });
+    const queued = batch.workers.find(w => w.label === 'second')!;
+    assert.equal(queued.status, 'queued');
+    const material = 'a1B2'.repeat(6);
+    fs.writeFileSync(path.join(h.cfg.projects, 'Sample', 'KB', 'selected.md'), 'token=' + material);
+    release();
+    await waitFor(() => h.service.getWorker(queued.id)?.status === 'failed');
+    assert.deepEqual(seen, ['first']);
+    const failed = h.service.getWorker(queued.id)!;
+    assert.match(failed.errorMessage!, /potential secret/);
+    assert.ok(!JSON.stringify(failed).includes(material));
+  } finally { release(); h.cleanup(); }
 });
