@@ -155,6 +155,30 @@
   color: #c9d1d9;
 }
 
+.worker-pool-batch-id {
+  color: #9cb4cc;
+  letter-spacing: 0.01em;
+}
+
+.worker-pool-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted, #8b949e);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.worker-pool-time-arrow {
+  opacity: 0.72;
+}
+
+[dir="rtl"] .worker-pool-time-arrow {
+  display: inline-block;
+  transform: scaleX(-1);
+}
+
 .worker-pool-error {
   font-size: 12px;
   color: #ffa198;

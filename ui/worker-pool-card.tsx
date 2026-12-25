@@ -4,9 +4,60 @@ import type {
   WorkerBatchCardSummary,
   WorkerRunStatus,
 } from '../src/worker-pool-schema';
-import {useI18n, type I18nContextValue} from './i18n/index.ts';
+import {useI18n, type I18nContextValue, type I18nFormatter} from './i18n/index.ts';
 import {workerHint} from './worker-activity';
 import './worker-pool-card.css';
+
+export interface BatchTimeWindow {
+  start: string;
+  end: string | null;
+  title: string;
+}
+
+export function shortBatchId(batchId: string): string {
+  const trimmed = typeof batchId === 'string' ? batchId.trim() : '';
+  if (!trimmed) return '';
+  const head = trimmed.split('-')[0] || '';
+  return '#' + (head.length >= 6 ? head.slice(0, 8) : trimmed.slice(0, 8));
+}
+
+function sameLocalDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+}
+
+export function formatBatchTimeWindow(
+  createdAt: string,
+  finishedAt: string | null | undefined,
+  fmt: Pick<I18nFormatter, 'time' | 'dateTime'>,
+): BatchTimeWindow | null {
+  const startMs = Date.parse(createdAt);
+  if (!Number.isFinite(startMs)) return null;
+  const startDate = new Date(startMs);
+  const endMs = finishedAt ? Date.parse(finishedAt) : NaN;
+  if (!Number.isFinite(endMs) || endMs < startMs) {
+    const start = fmt.time(startDate, false, '');
+    if (!start) return null;
+    return {
+      start,
+      end: null,
+      title: fmt.dateTime(startDate, 'dateTimeSeconds', start),
+    };
+  }
+  const endDate = new Date(endMs);
+  const sameDay = sameLocalDay(startDate, endDate);
+  const start = sameDay ? fmt.time(startDate, false, '') : fmt.dateTime(startDate, 'monthDayTime', '');
+  const end = sameDay ? fmt.time(endDate, false, '') : fmt.dateTime(endDate, 'monthDayTime', '');
+  if (!start) return null;
+  const startFull = fmt.dateTime(startDate, 'dateTimeSeconds', start);
+  const endFull = fmt.dateTime(endDate, 'dateTimeSeconds', end || start);
+  return {
+    start,
+    end: end && end !== start ? end : null,
+    title: endFull && endFull !== startFull ? `${startFull} → ${endFull}` : startFull,
+  };
+}
 
 export function formatElapsed(
   startedAt: string,
@@ -182,6 +233,8 @@ export function WorkerBatchCard({
               : t('workers.status.failed');
 
   const elapsed = formatElapsed(value.createdAt, value.finishedAt, nowMs, i18n);
+  const batchShortId = shortBatchId(value.batchId);
+  const timeWindow = formatBatchTimeWindow(value.createdAt, value.finishedAt, i18n.fmt);
 
   async function handleCancel(workerId?: string) {
     if (!post || busyId) return;
@@ -224,10 +277,26 @@ export function WorkerBatchCard({
         <div className="worker-pool-head-left">
           <span className="worker-pool-label">{t('workers.label')}</span>
           <span className={`worker-pool-badge status-${value.status}`}>{batchStatusLabel}</span>
+          {batchShortId && (
+            <span className="worker-pool-code worker-pool-batch-id" title={value.batchId}>
+              <bdi dir="ltr">{batchShortId}</bdi>
+            </span>
+          )}
           <span className="worker-pool-meta">
             {t('workers.progress', {completed: value.completed, total: value.total})}
             {value.failed > 0 ? ` · ${t('workers.failedCount', {count: value.failed})}` : ''}
           </span>
+          {timeWindow && (
+            <span className="worker-pool-time" title={timeWindow.title}>
+              <bdi dir="ltr">{timeWindow.start}</bdi>
+              {timeWindow.end && (
+                <>
+                  <span className="worker-pool-time-arrow" aria-hidden="true">→</span>
+                  <bdi dir="ltr">{timeWindow.end}</bdi>
+                </>
+              )}
+            </span>
+          )}
           {elapsed && (
             <span className={'sidecar-audit-timer' + (isLive ? ' live' : '')}>{elapsed}</span>
           )}

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
+import React from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
 import {handleManagerWorkspaceRoute} from '../src/manager-workspace-routes.ts';
 import {WorkerPoolService} from '../src/worker-pool.ts';
-import type {ActiveWorkersSnapshot} from '../src/worker-pool-schema.ts';
+import type {ActiveWorkersSnapshot, WorkerBatchCardSummary} from '../src/worker-pool-schema.ts';
+import {defaultCatalogLoader, getFormatter, I18nProvider, SUPPORTED_LOCALES} from '../ui/i18n/index.ts';
+import {formatBatchTimeWindow, shortBatchId, WorkerBatchCard} from '../ui/worker-pool-card.tsx';
 
 test('active pool GET shares batch membership with the chat and exposes only display metadata', async t => {
   const db = new DatabaseSync(':memory:');
@@ -91,4 +95,77 @@ test('active pool GET shares batch membership with the chat and exposes only dis
   db.exec("PRAGMA query_only=OFF; UPDATE worker_runs SET status='completed'; UPDATE worker_batches SET status='completed'");
   assert.deepEqual((await get()).batches, []);
   assert.equal(workerPool.activeSummaryForConversation('a'), null);
+});
+
+test('WorkerBatchCard displays short batch ID and localized start/finish time window across all 4 locales', async () => {
+  assert.equal(shortBatchId('b8a77b67-373b-4d3f-bdc7-4e0685581cf9'), '#b8a77b67');
+  assert.equal(shortBatchId('batch-42'), '#batch-42');
+  assert.equal(shortBatchId('  '), '');
+
+  const enFmt = getFormatter('en');
+  const startIso = '2026-12-25T07:16:00.000Z';
+  const sameMinIso = '2026-12-25T07:16:35.000Z';
+  const laterIso = '2026-12-25T07:26:02.000Z';
+  const nextDayIso = '2026-12-26T08:05:00.000Z';
+
+  const runningWin = formatBatchTimeWindow(startIso, null, enFmt);
+  assert.ok(runningWin);
+  assert.equal(runningWin.end, null);
+
+  const sameMinWin = formatBatchTimeWindow(startIso, sameMinIso, enFmt);
+  assert.ok(sameMinWin);
+  assert.equal(sameMinWin.end, null);
+  assert.ok(sameMinWin.title.includes('→'));
+
+  const finishedWin = formatBatchTimeWindow(startIso, laterIso, enFmt);
+  assert.ok(finishedWin && finishedWin.end && finishedWin.start !== finishedWin.end);
+
+  const overnightWin = formatBatchTimeWindow(startIso, nextDayIso, enFmt);
+  assert.ok(overnightWin && overnightWin.end && overnightWin.start !== overnightWin.end);
+  assert.ok(overnightWin.start.length > runningWin.start.length);
+
+  assert.equal(formatBatchTimeWindow('invalid', null, enFmt), null);
+
+  const card: WorkerBatchCardSummary = {
+    version: 1,
+    batchId: 'b8a77b67-373b-4d3f-bdc7-4e0685581cf9',
+    wakeOn: 'all',
+    status: 'partial',
+    total: 2,
+    completed: 1,
+    running: 0,
+    queued: 0,
+    failed: 1,
+    cancelled: 0,
+    createdAt: startIso,
+    finishedAt: laterIso,
+    workers: [
+      {
+        workerId: 'w1', label: 'audit-a', workspace: 'read_only', status: 'completed',
+        engine: 'gemini', profile: '.gemini', model: 'gemini-4-neon', branch: null, commitSha: null,
+        changedFilesCount: 0, scopeViolationsCount: 0, verifyOk: null, summary: 'OK',
+        errorMessage: null, transcriptAttachmentId: null, startedAt: startIso, finishedAt: laterIso,
+      },
+      {
+        workerId: 'w2', label: 'audit-b', workspace: 'read_only', status: 'timeout',
+        engine: 'gemini', profile: '.gemini', model: 'gemini-4-neon', branch: null, commitSha: null,
+        changedFilesCount: 0, scopeViolationsCount: 0, verifyOk: null, summary: '',
+        errorMessage: 'Timed out after 600s.', transcriptAttachmentId: null, startedAt: startIso, finishedAt: laterIso,
+      },
+    ],
+  };
+
+  for (const locale of SUPPORTED_LOCALES) {
+    const catalog = await defaultCatalogLoader.load(locale);
+    const html = renderToStaticMarkup(React.createElement(
+      I18nProvider,
+      {initial: {choice: locale, locale, catalog, pseudo: false, loadWarning: null}},
+      React.createElement(WorkerBatchCard, {value: card, chatId: 'c1'}),
+    ));
+    assert.ok(html.includes('class="worker-pool-code worker-pool-batch-id"'), `${locale}: missing batch id class`);
+    assert.ok(html.includes('title="b8a77b67-373b-4d3f-bdc7-4e0685581cf9"'), `${locale}: missing full batch id title`);
+    assert.ok(html.includes('#b8a77b67'), `${locale}: missing short batch id`);
+    assert.ok(html.includes('class="worker-pool-time"'), `${locale}: missing time window`);
+    assert.ok(html.includes('class="worker-pool-time-arrow" aria-hidden="true">→</span>'), `${locale}: missing arrow`);
+  }
 });
