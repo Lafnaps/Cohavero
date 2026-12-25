@@ -1,5 +1,6 @@
 import {ChatHeaderControls, clearHeaderCatalogCache, GeminiContextHintChip, resolveHeaderGeminiContext} from './chat-header-controls';
 import {GeminiEphemeralProgress} from './gemini-live-status';
+import {TerminalTool} from './terminal-tool';
 import {ToolsModal} from './tools-modal';
 import {ChatErrorBoundary} from './chat-error-boundary';
 import {ChatComposer} from './chat-composer';
@@ -1771,6 +1772,7 @@ function App() {
             }}>{t('main.toolsRefreshProjects')}</button>
           </>}
           dataTools={<>
+            <TerminalTool toolsOpen={toolsOpen} openerRef={toolsTriggerRef} />
             <LanguageSwitcher />
             <StorageUsageButton api={api} post={post} onOpenChat={choose} />
             <CompletionAlerts chats={chats} projects={catalog.projects || []} entities={catalog.entities || []} onOpen={choose} />

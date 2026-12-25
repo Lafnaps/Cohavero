@@ -105,6 +105,13 @@ Press **Ctrl+C** in the terminal to perform an ordered graceful shutdown (`web` 
 
 By default, entity bootstrap prompts use neutral English (`Reply in the owner language.`). To hint a preferred reply language for agent turns (independent of the UI language selector), pass `--owner-language ru` (or any BCP-47 tag / language name) during `npm run init` or set `"ownerLanguage"` in `config.json`.
 
+### Optional live terminal
+
+To view an existing tmux pane and send input from the web UI, start from an
+interactive console with `npm start -- --terminal-pane 3` (replace 3 with your
+pane number). This is off by default. See the [local demo and phone access
+requirements](docs/live-terminal.md) before sharing a pane.
+
 ## Verification and Development
 
 ```bash

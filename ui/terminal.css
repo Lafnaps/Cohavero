@@ -1,0 +1,63 @@
+.terminal-dialog {
+  box-sizing: border-box;
+  width: min(60rem, 100vw);
+  height: min(44rem, var(--visible-height, 100dvh));
+  max-width: 100vw;
+  max-height: 100dvh;
+  inset: var(--visible-top, 0) 0 var(--visible-bottom, 0);
+  margin: auto;
+  padding: 1rem;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--cohavero-radius-lg);
+}
+.terminal-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+}
+.terminal-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.terminal-dialog button { min-height: var(--cohavero-btn-h-touch); }
+.terminal-dialog input { flex: 1; min-width: 0; font-size: 16px; }
+.terminal-pair {
+  width: min(100%, 24rem);
+  margin: auto;
+  display: grid;
+  gap: .8rem;
+}
+.terminal-pair p { margin: 0; color: var(--muted); line-height: 1.5; }
+.terminal-pair label { font-weight: 600; }
+.terminal-heading, .terminal-status, .terminal-line, .terminal-uncertain {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+}
+.terminal-heading strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.terminal-status { color: var(--muted); font-size: .9rem; }
+.terminal-uncertain, .terminal-pair [role=alert] { color: var(--accent); }
+.terminal-screen {
+  flex: 1;
+  min-height: 3rem;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--canvas);
+  border-radius: var(--cohavero-radius-md);
+  padding: .7rem;
+  font: 14px/1.35 ui-monospace, monospace;
+  white-space: pre;
+  text-align: left;
+}
+.terminal-keys { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .25rem; }
+.terminal-keys button { padding: .25rem; min-width: 0; }
+@media (max-width: 640px), (max-height: 480px) {
+  .terminal-dialog[open] {
+    border: 0;
+    border-radius: 0;
+    gap: .3rem;
+    padding: max(.45rem, env(safe-area-inset-top)) max(.45rem, env(safe-area-inset-right))
+      max(.45rem, env(safe-area-inset-bottom)) max(.45rem, env(safe-area-inset-left));
+  }
+}

@@ -11,8 +11,11 @@ import {markServiceStopping} from './service-lifecycle.ts';
 import {proxyApi,proxyTimeouts,readWebUiVersion,WEB_UI_VERSION_HEADER} from './web-proxy.ts';
 import {resolveStaticAsset} from './http-encoding.ts';
 import {checkWebRequestSecurity,isDirectLoopback,validateTlsPair,webSecurityHeaders} from './http-security.ts';
+import {bindPane, createTerminal, terminalOriginAllowed} from './terminal-pane.ts';
 const cfg = readConfig();
 const isTls = validateTlsPair(cfg);
+const terminal = process.argv[2] === '--terminal-pane' && process.send
+  ? createTerminal(await bindPane(process.argv[3])) : undefined;
 startStallDiagnostics({directory:path.join(cfg.runtime,'stall-diagnostics'),role:'web',enabled:!cfg.testMode});
 const proxyLimits=proxyTimeouts(cfg);
 const webUiVersion=readWebUiVersion(cfg.assets);
@@ -40,6 +43,13 @@ const listener: http.RequestListener = (req, res) => diagnosticRequest('web',req
       return json(res,lifecycle.draining?503:200,{ok:!lifecycle.draining,pid:process.pid,service:'web',diagnostics:diagnosticStatus()});
     }
     if (!lifecycle.observe(req, res)) return;
+    if (url.pathname === '/api/terminal') {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!terminal || !terminalOriginAllowed(req, sec.expectedOrigin, cfg.allowedHosts))
+        return req.method === 'GET' ? json(res, 200, {enabled: false}) : json(res, 404, {});
+      void terminal.handle(req, res, sec.expectedOrigin).catch(() => json(res, 503, {}));
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/document') {
       res.setHeader('Cache-Control','no-store');
       if (webUiVersion) res.setHeader(WEB_UI_VERSION_HEADER, webUiVersion);
@@ -188,6 +198,6 @@ server.listen(cfg.port, cfg.host, () => {
   };
   console.log(JSON.stringify(ready));
   try {
-    process.send?.({type: 'cohavero:web-ready', ...ready});
+    process.send?.({type: 'cohavero:web-ready', ...ready, terminalCode: terminal?.code});
   } catch {}
 });
