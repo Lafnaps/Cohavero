@@ -17,6 +17,7 @@ import {Store} from '../src/store.ts';
 import {ChatHeaderControls} from '../ui/chat-header-controls.tsx';
 import {MessageModelSignature} from '../ui/message-model-signature.tsx';
 import {effectiveSettings} from '../ui/effective-settings.ts';
+import {createTranslator, defaultCatalogLoader, I18nProvider, SUPPORTED_LOCALES} from '../ui/i18n/index.ts';
 
 test('Item 1: Codex live catalog maps per-model efforts, speedTiers, displayNames and newerInFamily hints', () => {
   const raw = [
@@ -177,6 +178,102 @@ test('Item 2: ChatHeaderControls renders native chips without redundant field pr
   assert.match(html, /class="header-control-value">(?:<bdi[^>]*>)?GPT-6\.2-Astra(?:<\/bdi>)?</);
   assert.match(html, /class="header-control-value">(?:<bdi[^>]*>)?high(?:<\/bdi>)?</);
   assert.match(html, /class="header-control-value">(?:<bdi[^>]*>)?Fast(?:<\/bdi>)?</);
+});
+
+function headerWithQueuedSettings() {
+  const chat = {
+    id: 'chat', engine: 'codex', profile: 'cloud', status: 'running',
+    model: 'gpt-6.3-astra', effort: 'xhigh', codexSpeed: 'fast',
+  };
+  const current = {
+    model: {text: 'GPT-6-Astra', value: 'gpt-6-astra', status: 'accepted', title: 'Model from turn acknowledgement'},
+    effort: {text: 'high', value: 'high', status: 'accepted', title: 'Effort'},
+    serviceTier: {text: 'standard', value: 'default', status: 'accepted', title: 'Speed'},
+  };
+  const {next} = effectiveSettings(chat, null);
+  next.model.text = 'GPT-6.3-Astra';
+  return {chat, ready: true, settings: {running: true, current, next}, hostLabel: '', onSettings: () => {}};
+}
+
+test('pending header chips show both values, keep rich titles and localize accessible names', async () => {
+  const props = headerWithQueuedSettings();
+  for (const locale of SUPPORTED_LOCALES) {
+    const catalog = await defaultCatalogLoader.load(locale);
+    const {t} = createTranslator(locale, catalog);
+    const html = renderToStaticMarkup(React.createElement(
+      I18nProvider,
+      {initial: {choice: locale, locale, catalog, pseudo: false, loadWarning: null}},
+      React.createElement(ChatHeaderControls, props),
+    ));
+    assert.equal(html.match(/class="header-pending-arrow" aria-hidden="true">→</g)?.length, 3);
+    assert.doesNotMatch(html, /header-upgrade-dot/);
+    assert.match(html, /title="Model from turn acknowledgement"/);
+    for (const [kind, field, current, next] of [
+      ['model', t('effSet.fieldModel'), 'GPT-6-Astra', 'GPT-6.3-Astra'],
+      ['effort', t('effSet.fieldEffort'), 'high', 'xhigh'],
+      ['speed', t('effSet.fieldSpeed'), 'standard', 'Fast'],
+    ]) {
+      assert.ok(html.includes(`class="header-${kind} header-chip-btn is-pending-next"`));
+      assert.ok(html.includes(`class="header-control-value">${current}</span>`));
+      assert.ok(html.includes(`class="header-control-next">${next}</span>`));
+      const label = t('headerCtrl.pendingChipAria', {field, current, next});
+      assert.ok(html.includes(`aria-label="${label}"`), `${locale} missing ${kind} pending label`);
+    }
+  }
+});
+
+test('idle, matching, unready and unacknowledged headers retain plain chips', () => {
+  const props = headerWithQueuedSettings();
+  const idle = {...props.chat, status: 'idle'};
+  const matching = {...props.chat, model: 'gpt-6-astra', effort: 'high', codexSpeed: 'standard'};
+  for (const overrides of [
+    {chat: idle, settings: effectiveSettings(idle, null)},
+    {chat: matching, settings: {...props.settings, next: effectiveSettings(matching, null).next}},
+    {ready: false},
+    {settings: effectiveSettings(props.chat, null)},
+  ]) {
+    const html = renderToStaticMarkup(React.createElement(ChatHeaderControls, {...props, ...overrides}));
+    assert.doesNotMatch(html, /is-pending-next|header-pending-arrow|header-control-next/);
+    assert.match(html, /aria-label="Model"/);
+  }
+});
+
+test('Gemini equivalent ACP-to-CLI transition stays plain while changed CLI variant marks model pending', () => {
+  const baseChat = {
+    id: 'gem-chat', nativeId: 'gem-sess', engine: 'gemini', profile: '.gemini', status: 'running',
+    model: 'gemini-4-carbon', effort: 'high',
+    geminiModelSelection: {kind: 'cli_variant', id: 'gemini-4-carbon-high'},
+  };
+  const executionSettings = {
+    version: 1, conversationId: 'gem-chat', nativeSessionId: 'gem-sess',
+    engine: 'gemini', profile: '.gemini', executionHostId: null,
+    turnId: 't1', inputId: 'i1', phase: 'running',
+    model: {value: 'gemini-4-carbon', status: 'accepted', source: 'turn_start_ack'},
+    effort: {value: 'high', status: 'accepted', source: 'turn_start_ack'},
+    serviceTier: {value: null, status: 'unknown', source: null},
+  };
+  const equivHtml = renderToStaticMarkup(React.createElement(ChatHeaderControls, {
+    chat: baseChat,
+    ready: true,
+    settings: effectiveSettings(baseChat, {executionSettings}),
+    hostLabel: '',
+    onSettings: () => {},
+  }));
+  assert.doesNotMatch(equivHtml, /is-pending-next|header-pending-arrow|header-control-next/);
+
+  const changedChat = {...baseChat, geminiModelSelection: {kind: 'cli_variant', id: 'gemini-4-argon-high'}};
+  const changedHtml = renderToStaticMarkup(React.createElement(ChatHeaderControls, {
+    chat: changedChat,
+    ready: true,
+    settings: effectiveSettings(changedChat, {executionSettings}),
+    hostLabel: '',
+    onSettings: () => {},
+  }));
+  assert.match(changedHtml, /class="header-model header-chip-btn is-pending-next"/);
+  assert.match(changedHtml, /class="header-control-value">gemini-4-carbon<\/span>/);
+  assert.match(changedHtml, /class="header-control-next">gemini-4-argon-high<\/span>/);
+  // Without a verified grouped catalog loaded, exact CLI variant hides independent effort control.
+  assert.doesNotMatch(changedHtml, /class="header-effort header-chip-btn/);
 });
 
 test('Item 1 & 2: LiveModelCatalogService reads active Codex agent listModels() in <5ms without spawning extra processes', async () => {

@@ -337,6 +337,11 @@ export const zhCNPanels = {
   'headerCtrl.selectAction': '选择',
   'headerCtrl.loadingCatalog': '正在加载引擎目录…',
   'headerCtrl.nextTurnNoPause': '将在下一轮生效，无需暂停会话',
+  'headerCtrl.badgeNow': '当前',
+  'headerCtrl.badgeNext': '下轮',
+  'headerCtrl.pendingNextSummary': '下一轮：{next}（当前：{current}）',
+  'headerCtrl.revertPending': '撤销',
+  'headerCtrl.pendingChipAria': '{field}：{current}，下一轮：{next}',
   'headerCtrl.filterModelsPlaceholder': '筛选模型…',
 
   // Project tree & folders

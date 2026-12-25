@@ -59,6 +59,52 @@
   cursor: default;
 }
 
+.chat-model-controls .header-chip-btn.is-pending-next {
+  border-color: rgba(235, 185, 85, 0.58);
+  background: rgba(91, 67, 22, 0.38);
+  color: #f6e3b6;
+}
+
+.chat-model-controls .header-chip-btn.is-pending-next:hover:not(:disabled),
+.chat-model-controls .header-chip-btn.is-pending-next[aria-expanded="true"] {
+  border-color: #d4a64a;
+  background: rgba(112, 83, 28, 0.56);
+}
+
+.header-controls-bar:has(.is-pending-next) .chat-model-controls {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.chat-model-controls:has(.is-pending-next) .header-chip-btn {
+  max-width: 100%;
+}
+
+.is-pending-next .header-pending-arrow {
+  color: #f0b84c;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+[dir="rtl"] .header-pending-arrow {
+  display: inline-block;
+  transform: scaleX(-1);
+}
+
+.chat-model-controls .is-pending-next .header-control-next {
+  font-size: inherit;
+  font-weight: 550;
+  color: #fff0cc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 76px;
+}
+
+.chat-model-controls .header-model.is-pending-next .header-control-next { max-width: 130px; }
+.chat-model-controls .header-model.is-pending-next .header-control-value { max-width: 120px; }
+.chat-model-controls .header-effort.is-pending-next .header-control-value,
+.chat-model-controls .header-speed.is-pending-next .header-control-value { max-width: 68px; }
+
 .header-account-chip {
   display: inline-flex;
   align-items: center;
@@ -397,12 +443,61 @@
   flex-shrink: 0;
 }
 
+.header-popover-item .header-popover-badge {
+  flex: none;
+  margin-inline-start: auto;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.header-popover-badge.running {
+  color: #a7f3d0;
+  background: rgba(16, 82, 62, 0.55);
+}
+
+.header-popover-badge.next {
+  color: #fff0cc;
+  background: rgba(112, 83, 28, 0.65);
+}
+
 .header-popover-footer {
   border-top: 1px solid #263949;
   padding-top: 5px;
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.header-popover-pending-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #f6e3b6;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.header-popover-revert-btn {
+  flex: none;
+  padding: 3px 9px;
+  border: 1px solid rgba(235, 185, 85, 0.58);
+  border-radius: 6px;
+  background: rgba(91, 67, 22, 0.38);
+  color: #fff0cc;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.header-popover-revert-btn:hover:not(:disabled) {
+  border-color: #d4a64a;
+  background: rgba(112, 83, 28, 0.56);
 }
 
 .header-custom-model-row {
@@ -658,6 +753,21 @@
     inset-inline-start: 0;
     inset-inline-end: auto;
   }
+  /* Anchor to the whole second row so even the last chip opens inside the viewport. */
+  .header-controls-bar:has(.is-pending-next) {
+    position: relative;
+    width: 100%;
+  }
+  .chat-model-controls .header-chip-anchor:has(.is-pending-next) {
+    position: static;
+  }
+  .is-pending-next + .header-popover {
+    inset-inline: 0;
+    margin-inline: auto;
+    max-height: calc(100dvh - 100px);
+    overflow-y: auto;
+    z-index: 140;
+  }
 }
 
 .workspace-header.has-chat .header-inline-controls.header-context-mobile-only,
@@ -666,6 +776,9 @@
 }
 
 @media (max-width: 780px) {
+  .header-controls-bar:has(.is-pending-next) .header-chip-anchor:not(:has(.is-pending-next)) {
+    display: none;
+  }
   .workspace-header.has-chat .header-inline-controls.header-context-mobile-only {
     display: inline-flex;
     flex-shrink: 0;
@@ -686,5 +799,23 @@
     min-width: 0;
     max-width: calc(100vw - 24px);
     z-index: 140;
+  }
+}
+
+@media (max-width: 560px) {
+  .chat-model-controls .header-chip-btn.is-pending-next {
+    padding-inline: 7px;
+    gap: 3px;
+    font-size: 11.5px;
+  }
+  .chat-model-controls .header-model.is-pending-next .header-control-value,
+  .chat-model-controls .header-model.is-pending-next .header-control-next {
+    max-width: 112px;
+  }
+  .chat-model-controls .header-effort.is-pending-next .header-control-value,
+  .chat-model-controls .header-effort.is-pending-next .header-control-next,
+  .chat-model-controls .header-speed.is-pending-next .header-control-value,
+  .chat-model-controls .header-speed.is-pending-next .header-control-next {
+    max-width: 64px;
   }
 }

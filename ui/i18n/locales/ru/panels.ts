@@ -337,6 +337,11 @@ export const ruPanels = {
   'headerCtrl.selectAction': 'Выбрать',
   'headerCtrl.loadingCatalog': 'Загрузка каталога движка…',
   'headerCtrl.nextTurnNoPause': 'Применится со следующего хода без паузы чата',
+  'headerCtrl.badgeNow': 'Сейчас',
+  'headerCtrl.badgeNext': 'След. ход',
+  'headerCtrl.pendingNextSummary': 'След. ход: {next} (сейчас: {current})',
+  'headerCtrl.revertPending': 'Отменить',
+  'headerCtrl.pendingChipAria': '{field}: {current}, след. ход: {next}',
   'headerCtrl.filterModelsPlaceholder': 'Фильтр моделей…',
 
   // Project tree & folders

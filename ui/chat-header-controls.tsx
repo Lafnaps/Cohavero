@@ -1,11 +1,21 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {CapacityBadge, HeaderAccount} from './capacity';
-import {effortLevels} from '../src/effort';
 import {
   findNewerInFamily,
   planModelChange,
+  type ModelCatalogEntry,
   type ModelChangeAdjustment,
 } from '../src/model-catalog-helpers';
+import {
+  buildNextEffortPayload,
+  findRunningModel,
+  matchesSpeedOption,
+  resolveCatalogModel,
+  resolveHeaderEffortState,
+  resolvePendingHeaderChanges,
+  sameSettingValue,
+  type PendingTurnChange,
+} from './pending-turn-settings';
 import {modelOptionSubtitle} from './ui-format-helpers';
 import {subscribeTopic} from './resource-refresh';
 import {captureServerError, getActiveI18n, renderStoredUiError, useI18n, type StoredUiError} from './i18n/index.ts';
@@ -324,6 +334,7 @@ export function ChatHeaderControls({
       if (hit && Date.now() - hit.at < CATALOG_TTL_MS) {
         setLiveCatalog(hit.catalog);
         setCatalogErrorState(null);
+        setPendingSwitch(null);
         return;
       }
     }
@@ -334,6 +345,7 @@ export function ChatHeaderControls({
     const seq = ++requestSeqRef.current;
     setLoadingCatalog(true);
     setCatalogErrorState(null);
+    setPendingSwitch(null);
     try {
       const res = await api(
         `/conversations/${chat.id}/model-catalog${forceRefresh ? '?refresh=1' : ''}`,
@@ -344,6 +356,7 @@ export function ChatHeaderControls({
         if (activeCacheKeyRef.current === reqCacheKey && requestSeqRef.current === seq) {
           setLiveCatalog(res.catalog);
           setCatalogErrorState(null);
+          setPendingSwitch(null);
         }
       } else if (activeCacheKeyRef.current === reqCacheKey && requestSeqRef.current === seq) {
         setCatalogErrorState({kind: 'i18n', key: 'headerCtrl.catalogEmpty'});
@@ -440,44 +453,50 @@ export function ChatHeaderControls({
     };
   }, [openMenu]);
 
-  const liveModels: any[] = liveCatalog?.models || [];
+  const liveModels: ModelCatalogEntry[] = liveCatalog?.models || [];
   const isLocal = !!currentProfile?.local || !!liveCatalog?.local;
   const selectedModelId = chat?.geminiModelSelection?.id || chat?.model || '';
   const selectedModelEntry = useMemo(
-    () => liveModels.find((m: any) => m.id === selectedModelId) || null,
-    [liveModels, selectedModelId],
+    () => resolveCatalogModel(chat?.engine, liveModels, selectedModelId) || null,
+    [chat?.engine, liveModels, selectedModelId],
   );
+  const selectedCatalogId = selectedModelEntry?.id || selectedModelId;
   // Always compute newerInFamily strictly for THIS chat's selected model.
   const newerInFamily = useMemo(
-    () => findNewerInFamily(selectedModelId, liveModels),
-    [selectedModelId, liveModels],
+    () => findNewerInFamily(selectedCatalogId, liveModels),
+    [selectedCatalogId, liveModels],
   );
 
   const currentModelSetting = settings?.current?.model;
   const currentModelValue = currentModelSetting?.value || (ready ? selectedModelId : null);
-  const currentModelEntry = currentModelValue ? liveModels.find((m: any) => m.id === currentModelValue) : null;
+  const currentModelEntry = currentModelValue ? findRunningModel(liveModels, currentModelValue) : null;
+  const runningCatalogId = (currentModelValue
+    ? resolveCatalogModel(chat?.engine, liveModels, currentModelValue)?.id
+    : undefined) || '';
   // F8: Decide inheritance strictly by value/status, never by comparing localized display strings.
   const modelChipText = !ready
     ? '…'
     : currentModelEntry?.displayName ||
-      (currentModelSetting?.value ? currentModelSetting.text : '') ||
+      (currentModelSetting?.value ? currentModelSetting.text || currentModelSetting.value : '') ||
       (currentModelSetting && currentModelSetting.status !== 'next' ? currentModelSetting.text : '') ||
       selectedModelId ||
       'default';
 
-  const effortOptions: string[] = selectedModelEntry
-    ? selectedModelEntry.efforts
-    : isLocal
-      ? []
-      : chat?.engine
-        ? effortLevels(chat.engine)
-        : [];
+  const effortState = resolveHeaderEffortState(
+    chat,
+    liveModels,
+    selectedModelEntry,
+    isLocal,
+    loadingCatalog,
+  );
+  const effortOptions = effortState.options;
   const effortSupported = effortOptions.length > 0;
   const currentEffortSetting = settings?.current?.effort;
   const effortChipText = !ready
     ? '…'
     : currentEffortSetting?.value ||
-      (currentEffortSetting?.status === 'next' ? chat?.effort || 'default' : currentEffortSetting?.text) ||
+      (currentEffortSetting?.status === 'next' ? effortState.selectedEffort || chat?.effort || 'default' : currentEffortSetting?.text) ||
+      effortState.selectedEffort ||
       chat?.effort ||
       'medium';
 
@@ -503,7 +522,7 @@ export function ChatHeaderControls({
   const currentSpeedSetting = settings?.current?.serviceTier;
   const rawSpeedVal = currentSpeedSetting?.value;
   const matchedSpeedOpt = rawSpeedVal
-    ? speedOptions.find((s: any) => s.id === rawSpeedVal || s.wireId === rawSpeedVal)
+    ? speedOptions.find(s => matchesSpeedOption(s, rawSpeedVal))
     : null;
   const speedChipText = !ready
     ? '…'
@@ -515,6 +534,10 @@ export function ChatHeaderControls({
           ? 'inherit'
           : currentSpeedSetting?.text || 'standard';
 
+  const pending = resolvePendingHeaderChanges({
+    chat, settings, liveModels, effortOptions, effortSupported, speedOptions, speedSupported, ready,
+    catalogLoading: loadingCatalog,
+  });
   const interactive = !!(ready && post && chat?.id);
 
   function toggleMenu(kind: Exclude<PopoverKind, null>, triggerEl?: HTMLElement | null) {
@@ -536,14 +559,14 @@ export function ChatHeaderControls({
     setOpenMenu(next);
   }
 
-  async function submitNextModel(modelId: string) {
+  async function submitNextModel(modelId: string, effort?: string) {
     if (!post || !chat?.id || busy) return;
     const trimmed = modelId.trim();
     if (!trimmed) return;
     setBusy(true);
     setLocalErrorState(null);
     try {
-      await post(`/conversations/${chat.id}/next-model`, {model: trimmed});
+      await post(`/conversations/${chat.id}/next-model`, {model: trimmed, ...(effort ? {effort} : {})});
       setOpenMenu(null);
       setCustomModel('');
       setPendingSwitch(null);
@@ -561,12 +584,12 @@ export function ChatHeaderControls({
   function requestModelSwitch(modelId: string) {
     const trimmed = modelId.trim();
     if (!trimmed || busy) return;
-    if (trimmed === selectedModelId) {
+    if (sameSettingValue(trimmed, selectedModelId)) {
       setOpenMenu(null);
       setPendingSwitch(null);
       return;
     }
-    const targetEntry = liveModels.find((m: any) => m.id === trimmed) || null;
+    const targetEntry = liveModels.find(m => sameSettingValue(m.id, trimmed)) || null;
     const plan = planModelChange(
       {engine: chat?.engine, effort: chat?.effort, codexSpeed: chat?.codexSpeed},
       targetEntry,
@@ -586,10 +609,13 @@ export function ChatHeaderControls({
 
   async function applyNextEffort(eff: string) {
     if (!post || !chat?.id || busy) return;
+    if (chat?.engine === 'gemini' && chat?.geminiModelSelection?.kind === 'cli_variant' && !effortState.targetModelId) {
+      return;
+    }
     setBusy(true);
     setLocalErrorState(null);
     try {
-      await post(`/conversations/${chat.id}/next-model`, {effort: eff});
+      await post(`/conversations/${chat.id}/next-model`, buildNextEffortPayload(eff, effortState.targetModelId));
       setOpenMenu(null);
       restoreMenuFocus(true);
       onApplied?.();
@@ -623,6 +649,13 @@ export function ChatHeaderControls({
     } finally {
       setBusy(false);
     }
+  }
+
+  function revertChange({model, effort, codexSpeed}: PendingTurnChange['revertPayload']) {
+    if (model && effort) void submitNextModel(model, effort);
+    else if (model) requestModelSwitch(model);
+    else if (effort) void applyNextEffort(effort);
+    else if (codexSpeed) void applyNextSpeed(codexSpeed);
   }
 
   async function switchAccount(targetProfileId: string) {
@@ -661,19 +694,85 @@ export function ChatHeaderControls({
 
   const filteredModels = useMemo(() => {
     const q = filterText.trim().toLowerCase();
-    const base = liveModels.length
+    const base: Pick<ModelCatalogEntry, 'id' | 'displayName' | 'resolvedModel' | 'description'>[] = liveModels.length
       ? liveModels
       : selectedModelId
         ? [{id: selectedModelId, displayName: selectedModelId}]
         : [];
     if (!q) return base;
     return base.filter(
-      (m: any) =>
+      m =>
         m.id.toLowerCase().includes(q) ||
         (m.displayName || '').toLowerCase().includes(q) ||
         (m.description || '').toLowerCase().includes(q),
     );
   }, [liveModels, filterText, selectedModelId]);
+
+  function renderSettingChip(
+    kind: 'model' | 'effort' | 'speed',
+    field: string,
+    chipText: string,
+    title: string,
+  ) {
+    const change = kind === 'speed' ? pending.serviceTier : pending[kind];
+    return (
+      <button
+        type="button"
+        className={`header-${kind} header-chip-btn${change ? ' is-pending-next' : ''}`}
+        disabled={!ready}
+        aria-label={change ? t('headerCtrl.pendingChipAria', {field, current: chipText, next: change.nextLabel}) : field}
+        aria-expanded={openMenu === kind}
+        title={ready ? title : t('headerCtrl.waitChatLoad')}
+        onClick={(e) => toggleMenu(kind, e.currentTarget)}
+      >
+        {kind === 'model' && newerInFamily && !change && <span className="header-upgrade-dot" aria-hidden="true" />}
+        <span className="header-control-value">{chipText}</span>
+        {change && (
+          <>
+            <span className="header-pending-arrow" aria-hidden="true">→</span>
+            <span className="header-control-next">{change.nextLabel}</span>
+          </>
+        )}
+        <span className="header-chip-caret" aria-hidden="true">▾</span>
+      </button>
+    );
+  }
+
+  function renderSelection(change: PendingTurnChange | null, isRunning: boolean, isSelected: boolean) {
+    return (
+      <>
+        {change && isRunning && !isSelected && <span className="header-popover-badge running">{t('headerCtrl.badgeNow')}</span>}
+        {change && isSelected && <span className="header-popover-badge next">{t('headerCtrl.badgeNext')}</span>}
+        {isSelected && <span className="header-popover-check">✓</span>}
+      </>
+    );
+  }
+
+  function renderTurnFooter(change: PendingTurnChange | null, children?: React.ReactNode) {
+    if (!children && !change && chat?.status !== 'running') return null;
+    return (
+      <div className="header-popover-footer">
+        {children}
+        {change ? (
+          <div className="header-popover-pending-row">
+            <span>{t('headerCtrl.pendingNextSummary', {next: change.nextLabel, current: change.currentLabel})}</span>
+            {change.canRevert && (
+              <button
+                type="button"
+                className="header-popover-revert-btn"
+                disabled={busy || (openMenu === 'model' && loadingCatalog)}
+                onClick={() => revertChange(change.revertPayload)}
+              >
+                {t('headerCtrl.revertPending')}
+              </button>
+            )}
+          </div>
+        ) : chat?.status === 'running' && (
+          <div className="header-popover-status">{t('headerCtrl.nextTurnNoPause')}</div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="header-controls-bar" ref={rootRef}>
@@ -734,24 +833,11 @@ export function ChatHeaderControls({
       <div className="chat-model-controls" aria-label={t('headerCtrl.modelControlsAria')}>
         {/* Model Chip */}
         <div className="header-chip-anchor">
-          <button
-            type="button"
-            className="header-model header-chip-btn"
-            disabled={!ready}
-            aria-label={t('effSet.fieldModel')}
-            aria-expanded={openMenu === 'model'}
-            title={
-              !ready
-                ? t('headerCtrl.waitChatLoad')
-                : (settings?.current?.model?.title || `${t('effSet.fieldModel')}: ${selectedModelId}`) +
-                  (newerInFamily ? `\n${t('headerCtrl.newerAvailable', {name: newerInFamily.displayName})}` : '')
-            }
-            onClick={(e) => toggleMenu('model', e.currentTarget)}
-          >
-            {newerInFamily && <span className="header-upgrade-dot" aria-hidden="true" />}
-            <span className="header-control-value">{modelChipText}</span>
-            <span className="header-chip-caret" aria-hidden="true">▾</span>
-          </button>
+          {renderSettingChip(
+            'model', t('effSet.fieldModel'), modelChipText,
+            (currentModelSetting?.title || `${t('effSet.fieldModel')}: ${selectedModelId}`) +
+              (newerInFamily ? `\n${t('headerCtrl.newerAvailable', {name: newerInFamily.displayName})}` : ''),
+          )}
 
           {openMenu === 'model' && (
             <div className="header-popover" role="menu" aria-label={t('effSet.fieldModel')}>
@@ -802,7 +888,7 @@ export function ChatHeaderControls({
                     <button
                       type="button"
                       className="header-popover-confirm-apply"
-                      disabled={busy}
+                      disabled={busy || loadingCatalog}
                       onClick={() => void submitNextModel(pendingSwitch.modelId)}
                     >
                       {t('common.apply')}
@@ -834,8 +920,10 @@ export function ChatHeaderControls({
                 <div className="header-popover-status">{t('headerCtrl.loadingCatalog')}</div>
               )}
               <div className="header-popover-list">
-                {filteredModels.map((m: any) => {
-                  const isSelected = m.id === selectedModelId;
+                {filteredModels.map(m => {
+                  const isSelected = sameSettingValue(m.id, selectedCatalogId);
+                  const runningModelId = runningCatalogId || pending.model?.revertPayload.model || '';
+                  const isRunning = !!pending.model && !!runningModelId && sameSettingValue(m.id, runningModelId);
                   const subtitle = modelOptionSubtitle(m);
                   const tooltip = [
                     m.id,
@@ -863,13 +951,13 @@ export function ChatHeaderControls({
                           </span>
                         ) : null}
                       </span>
-                      {isSelected && <span className="header-popover-check">✓</span>}
+                      {renderSelection(pending.model, isRunning, isSelected)}
                     </button>
                   );
                 })}
               </div>
               {localError && <div className="header-popover-error">{localError}</div>}
-              <div className="header-popover-footer">
+              {renderTurnFooter(pending.model,
                 <form
                   className="header-custom-model-row"
                   onSubmit={(e) => {
@@ -886,11 +974,8 @@ export function ChatHeaderControls({
                   <button type="submit" disabled={busy || !customModel.trim()}>
                     OK
                   </button>
-                </form>
-                {chat?.status === 'running' && (
-                  <div className="header-popover-status">{t('headerCtrl.nextTurnNoPause')}</div>
-                )}
-              </div>
+                </form>,
+              )}
             </div>
           )}
         </div>
@@ -898,24 +983,17 @@ export function ChatHeaderControls({
         {/* Effort Chip */}
         {effortSupported && (
           <div className="header-chip-anchor">
-            <button
-              type="button"
-              className="header-effort header-chip-btn"
-              disabled={!ready}
-              aria-label={t('effSet.fieldEffort')}
-              aria-expanded={openMenu === 'effort'}
-              title={!ready ? t('headerCtrl.waitChatLoad') : settings?.current?.effort?.title || `${t('effSet.fieldEffort')}: ${chat?.effort || 'medium'}`}
-              onClick={(e) => toggleMenu('effort', e.currentTarget)}
-            >
-              <span className="header-control-value">{effortChipText}</span>
-              <span className="header-chip-caret" aria-hidden="true">▾</span>
-            </button>
+            {renderSettingChip(
+              'effort', t('effSet.fieldEffort'), effortChipText,
+              currentEffortSetting?.title || `${t('effSet.fieldEffort')}: ${chat?.effort || 'medium'}`,
+            )}
 
             {openMenu === 'effort' && (
               <div className="header-popover" role="menu" aria-label={t('effSet.fieldEffort')} style={{minWidth: 168}}>
                 <div className="header-popover-list">
                   {effortOptions.map((eff) => {
-                    const isSelected = eff === (chat?.effort || '');
+                    const isSelected = sameSettingValue(eff, pending.effort?.nextValue || effortState.selectedEffort || '');
+                    const isRunning = !!pending.effort && sameSettingValue(eff, pending.effort.currentValue);
                     return (
                       <button
                         key={eff}
@@ -925,12 +1003,13 @@ export function ChatHeaderControls({
                         onClick={() => void applyNextEffort(eff)}
                       >
                         <span className="header-popover-item-title">{eff}</span>
-                        {isSelected && <span className="header-popover-check">✓</span>}
+                        {renderSelection(pending.effort, isRunning, isSelected)}
                       </button>
                     );
                   })}
                 </div>
                 {localError && <div className="header-popover-error">{localError}</div>}
+                {renderTurnFooter(pending.effort)}
               </div>
             )}
           </div>
@@ -939,26 +1018,19 @@ export function ChatHeaderControls({
         {/* Speed Chip */}
         {speedSupported && (
           <div className="header-chip-anchor">
-            <button
-              type="button"
-              className="header-speed header-chip-btn"
-              disabled={!ready}
-              aria-label={t('effSet.fieldSpeed')}
-              aria-expanded={openMenu === 'speed'}
-              title={!ready ? t('headerCtrl.waitChatLoad') : settings?.current?.serviceTier?.title || t('effSet.fieldSpeed')}
-              onClick={(e) => toggleMenu('speed', e.currentTarget)}
-            >
-              <span className="header-control-value">{speedChipText}</span>
-              <span className="header-chip-caret" aria-hidden="true">▾</span>
-            </button>
+            {renderSettingChip(
+              'speed', t('effSet.fieldSpeed'), speedChipText,
+              currentSpeedSetting?.title || t('effSet.fieldSpeed'),
+            )}
 
             {openMenu === 'speed' && (
               <div className="header-popover" role="menu" aria-label={t('effSet.fieldSpeed')} style={{minWidth: 196}}>
                 <div className="header-popover-list">
-                  {speedOptions.map((opt: any) => {
+                  {speedOptions.map(opt => {
                     const curPref = chat?.codexSpeed ?? 'inherit';
-                    const isSelected = opt.id === curPref;
-                    const desc = opt.descKey ? t(opt.descKey) : opt.description;
+                    const isSelected = matchesSpeedOption(opt, curPref);
+                    const isRunning = !!pending.serviceTier && matchesSpeedOption(opt, pending.serviceTier.currentValue);
+                    const desc = 'descKey' in opt ? t(opt.descKey) : opt.description;
                     return (
                       <button
                         key={opt.id}
@@ -974,12 +1046,13 @@ export function ChatHeaderControls({
                             <span className="header-popover-item-id">{desc}</span>
                           )}
                         </span>
-                        {isSelected && <span className="header-popover-check">✓</span>}
+                        {renderSelection(pending.serviceTier, isRunning, isSelected)}
                       </button>
                     );
                   })}
                 </div>
                 {localError && <div className="header-popover-error">{localError}</div>}
+                {renderTurnFooter(pending.serviceTier)}
               </div>
             )}
           </div>

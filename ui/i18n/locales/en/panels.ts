@@ -338,6 +338,11 @@ export const enPanels = {
   'headerCtrl.selectAction': 'Select',
   'headerCtrl.loadingCatalog': 'Loading engine catalog…',
   'headerCtrl.nextTurnNoPause': 'Applies on the next turn without pausing chat',
+  'headerCtrl.badgeNow': 'Now',
+  'headerCtrl.badgeNext': 'Next',
+  'headerCtrl.pendingNextSummary': 'Next turn: {next} (running: {current})',
+  'headerCtrl.revertPending': 'Revert',
+  'headerCtrl.pendingChipAria': '{field}: {current}, next turn: {next}',
   'headerCtrl.filterModelsPlaceholder': 'Filter models…',
 
   // Project tree & folders

@@ -337,6 +337,11 @@ export const arPanels = {
   'headerCtrl.selectAction': 'اختيار',
   'headerCtrl.loadingCatalog': 'جارٍ تحميل كتالوج المحرك…',
   'headerCtrl.nextTurnNoPause': 'يُطبّق من الدور التالي دون إيقاف المحادثة',
+  'headerCtrl.badgeNow': 'الآن',
+  'headerCtrl.badgeNext': 'التالي',
+  'headerCtrl.pendingNextSummary': 'الدور التالي: {next} (الحالي: {current})',
+  'headerCtrl.revertPending': 'تراجع',
+  'headerCtrl.pendingChipAria': '{field}: {current}، الدور التالي: {next}',
   'headerCtrl.filterModelsPlaceholder': 'تصفية النماذج…',
 
   // Project tree & folders
