@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type {Capacity, QuotaWindow} from '../src/capacity.ts';
-import type {WorkerPoolConfig} from '../src/config.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {Capacity, type QuotaWindow} from '../src/capacity.ts';
+import type {Config, WorkerPoolConfig} from '../src/config.ts';
+import {Store} from '../src/store.ts';
 import type {Profile} from '../src/types.ts';
 import {
   computeProfileScheduleMetrics,
@@ -24,7 +28,7 @@ function quotaWindow(remaining: number, hours: number, duration = 10080): QuotaW
   };
 }
 
-function setup(first: QuotaWindow[], second: QuotaWindow[] = []) {
+function setup(first: QuotaWindow[], second: QuotaWindow[] = [], store?: Store) {
   const allProfiles: Profile[] = [primary, secondary].map((id) => ({
     id, engine: 'codex', path: id, model: 'gpt-5.4', effort: 'high', hasLogin: true,
   }));
@@ -43,7 +47,7 @@ function setup(first: QuotaWindow[], second: QuotaWindow[] = []) {
     }),
   } as Capacity;
   const activeByProfile = new Map<string, number>();
-  const context = {cfg: {workerPool}, allProfiles, capacity, activeByProfile, now};
+  const context = {cfg: {workerPool}, allProfiles, capacity, store, activeByProfile, now};
   const worker = (requestedProfile = 'auto') => selectWorkerTarget({
     ...context, activeGlobalCount: 0, requestedEngine: 'codex', requestedProfile,
     requestedModel: '', requestedEffort: '',
@@ -133,6 +137,84 @@ test('the tightest window throttles workers below 16 percent without changing co
   assert.equal(metrics({state: 'local', remaining: 5}).effectiveMaxConcurrent, 6);
 });
 
+test('a stale sibling cannot hide a fresh low or exhausted quota window', () => {
+  const staleShort = {...quotaWindow(90, 3, 300), stale: true};
+  const {context, worker, activeByProfile} = setup([quotaWindow(5, 12), staleShort]);
+  const summary = inspectWorkerPoolProfileQuotas(context)[primary];
+  assert.equal(summary.state, 'low');
+  assert.equal(summary.remainingPercent, 5);
+  assert.equal(summary.fiveHourRemainingPercent, null);
+  assert.equal(summary.effectiveMaxConcurrent, 1);
+  assert.equal(worker(primary).kind, 'selected');
+  activeByProfile.set(primary, 1);
+  assert.equal(worker(primary).kind, 'busy');
+  assert.equal(setup([quotaWindow(0, 12), staleShort]).worker(primary).kind, 'unavailable');
+
+  const shortOnly = setup([{...quotaWindow(0, 12), stale: true}, quotaWindow(10, 3, 300)]);
+  assert.equal(inspectWorkerPoolProfileQuotas(shortOnly.context)[primary].effectiveMaxConcurrent, 2);
+  shortOnly.activeByProfile.set(primary, 2);
+  assert.equal(shortOnly.worker(primary).kind, 'busy');
+});
+
+test('two enabled aliases share the quota cap at 5, 10 and 15 percent remaining', () => {
+  for (const [remaining, cap] of [[5, 1], [10, 2], [15, 3]]) {
+    const {context, worker, activeByProfile, workerPool} = setup([quotaWindow(remaining, 12)]);
+    const account = context.capacity.account;
+    context.capacity.account = (p) => ({...account(p), policy: {group: 'shared'}});
+    const summaries = inspectWorkerPoolProfileQuotas(context);
+    for (const id of [primary, secondary]) {
+      assert.equal(summaries[id].effectiveMaxConcurrent, cap);
+      assert.equal(summaries[id].configuredMaxConcurrent, 6);
+    }
+    activeByProfile.set(primary, cap - 1);
+    assert.equal(worker(secondary).kind, 'selected');
+    activeByProfile.set(secondary, 1);
+    assert.equal(worker().kind, 'busy');
+    assert.equal(worker(primary).kind, 'busy');
+    assert.equal(worker(secondary).kind, 'busy');
+    workerPool.profiles![secondary].enabled = false;
+    assert.equal(worker(primary).kind, 'busy');
+    workerPool.profiles![secondary].enabled = true;
+    workerPool.disallowedProfiles = [secondary];
+    assert.equal(worker(primary).kind, 'busy');
+  }
+});
+
+test('shared load affects worker and audit scores without pooling configured profile limits', () => {
+  const {context, worker, audit, workerPool, activeByProfile} = setup([quotaWindow(80, 12)], [quotaWindow(80, 12)]);
+  const alias = '.codex-alias';
+  context.allProfiles.push({...context.allProfiles[0], id: alias});
+  const account = context.capacity.account;
+  context.capacity.account = (p) => p.id === alias ? {...account(p), policy: {group: primary}} : account(p);
+  workerPool.profiles![primary].maxConcurrent = 1;
+  assert.equal(audit(), primary);
+  activeByProfile.set(alias, 2);
+  const selected = worker();
+  assert.equal(selected.kind, 'selected');
+  assert.equal(selected.target.profileId, secondary);
+  assert.equal(audit(), secondary);
+  assert.equal(worker(primary).kind, 'selected');
+  activeByProfile.set(primary, 1);
+  assert.equal(worker(primary).kind, 'busy');
+});
+
+test('a smaller configured limit on one alias does not reduce spare quota on another', () => {
+  const {context, worker, workerPool, activeByProfile} = setup([quotaWindow(15, 12)]);
+  const account = context.capacity.account;
+  context.capacity.account = (p) => ({...account(p), policy: {group: 'shared'}});
+  workerPool.profiles![primary].maxConcurrent = 1;
+  const summaries = inspectWorkerPoolProfileQuotas(context);
+  assert.equal(summaries[primary].effectiveMaxConcurrent, 1);
+  assert.equal(summaries[secondary].effectiveMaxConcurrent, 3);
+  activeByProfile.set(secondary, 1);
+  assert.equal(worker(primary).kind, 'selected');
+  activeByProfile.set(primary, 1);
+  assert.equal(worker(primary).kind, 'busy');
+  assert.equal(worker(secondary).kind, 'selected');
+  activeByProfile.set(secondary, 2);
+  assert.equal(worker(secondary).kind, 'busy');
+});
+
 test('audits balance burn rate and load, prefer spare slots, and honor the allowlist even when full', () => {
   const {audit, activeByProfile, workerPool, context} = setup([quotaWindow(80, 60)], [quotaWindow(80, 14)]);
   workerPool.maxConcurrentGlobal = 1;
@@ -178,6 +260,79 @@ test('full worker slots never override model, quota, account or snapshot restric
   assert.equal(failedSummary.resetAt, null);
   assert.equal(failedSummary.fiveHourRemainingPercent, null);
   assert.equal(failedSummary.burnRatePerHour, null);
+});
+
+test('a real Capacity parse failure hides cached metrics and preserves known restrictions until recovery', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-quota-error-'));
+  const store = new Store(':memory:');
+  try {
+    const quotaStateFile = path.join(root, 'quota.json');
+    const window = (duration: number, used: number) => ({
+      Bucket: 'codex', WindowDurationMinutes: duration, UsedPercent: used,
+      CollectedAtUnixSeconds: now / 1000, ResetsAtUnixSeconds: (now + 3 * hour) / 1000,
+    });
+    const data = JSON.stringify({Accounts: [
+      {Provider: 'codex', Profile: primary, Windows: [window(10080, 95), window(300, 75)]},
+      {Provider: 'codex', Profile: secondary, Windows: [window(10080, 100)]},
+    ]});
+    fs.writeFileSync(quotaStateFile, data);
+    const {context, worker, audit} = setup([], [], store);
+    const capacity = new Capacity({quotaStateFile} as Config, store);
+    context.capacity = capacity;
+    assert.equal(worker().kind, 'selected');
+    assert.equal(audit(), primary);
+    const cached = inspectWorkerPoolProfileQuotas(context)[primary];
+    assert.equal(cached.effectiveMaxConcurrent, 1);
+    assert.equal(cached.fiveHourRemainingPercent, 25);
+    assert.ok(cached.burnRatePerHour);
+
+    fs.writeFileSync(quotaStateFile, '{"Accounts":[');
+    assert.equal(worker().kind, 'busy');
+    assert.ok(capacity.error);
+    assert.equal(audit(), undefined);
+    const summaries = inspectWorkerPoolProfileQuotas(context);
+    assert.deepEqual(summaries[primary], {
+      plan: null, state: 'unknown', remainingPercent: null, resetAt: null,
+      fiveHourRemainingPercent: null, fiveHourResetAt: null, burnRatePerHour: null,
+      configuredMaxConcurrent: 6, effectiveMaxConcurrent: 6, windowResetsSoon: false,
+    });
+    assert.equal(summaries[secondary].state, 'exhausted');
+    assert.equal(worker(secondary).kind, 'unavailable');
+    for (const [restriction, expected] of [
+      [{modelUnavailable: 'gpt-5.4'}, 'restricted'], [{blockedUntil: now + hour}, 'exhausted'],
+    ] as const) {
+      store.setProfileState(primary, restriction);
+      assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].state, expected);
+      assert.equal(worker(primary).kind, 'unavailable');
+    }
+    store.setProfileState(primary, {authError: true});
+    assert.equal(worker(primary).kind, 'unavailable');
+    assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].state, 'auth');
+    store.setProfileState(primary, {capacityNative: {ordinaryUsageAllowed: false}});
+    assert.equal(worker(primary).kind, 'unavailable');
+    assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].state, 'restricted');
+    store.setProfileState(primary, {});
+    fs.writeFileSync(quotaStateFile, data);
+    assert.equal(worker().kind, 'selected');
+    assert.equal(capacity.error, null);
+    assert.equal(audit(), primary);
+    assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], cached);
+  } finally {
+    store.close();
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('thrown refresh errors defer remote profiles but keep local profiles usable', () => {
+  const {context, worker, audit} = setup([]);
+  context.capacity.refresh = () => { throw new Error('refresh failed'); };
+  assert.equal(worker().kind, 'busy');
+  assert.equal(audit(), undefined);
+  context.allProfiles[1].local = true;
+  assert.equal(worker(secondary).kind, 'selected');
+  assert.equal(audit(), secondary);
+  context.capacity.error = 'unavailable';
+  assert.equal(inspectWorkerPoolProfileQuotas(context)[secondary].state, 'local');
 });
 
 test('a shared account contributes windows and quota blocks even when its alias is disallowed', () => {

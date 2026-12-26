@@ -74,6 +74,8 @@ export function BatchList({batches, busyId, cancel, onOpenChat}: {
   })}</>;
 }
 
+export const activeWorkerRefreshOptions = {topics: ['conversations', 'workspace', 'workers'], poll: false, minGap: 1000};
+
 export function ActiveWorkersModal({api, post, onClose, onOpenChat}: MonitorProps) {
   const {t} = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -100,7 +102,7 @@ export function ActiveWorkersModal({api, post, onClose, onOpenChat}: MonitorProp
         if (!controller.signal.aborted) setLoadError(true);
       }
     };
-    const resource = new ResourceRefresh(read, {topics: ['conversations','workspace'], poll: false});
+    const resource = new ResourceRefresh(read, activeWorkerRefreshOptions);
     refresh.current = resource;
     return () => {
       refresh.current = null;

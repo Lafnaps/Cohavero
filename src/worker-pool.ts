@@ -112,6 +112,7 @@ export interface WorkerPoolDeps {
   hasOtherActiveChildren?: (conversationId: string, taskId?: string) => boolean;
   stopRevision?: (c: Conversation) => string | null;
   notify: (id: string, list?: boolean, catalog?: boolean) => void;
+  notifyTelemetry?: (conversationId: string) => void;
   event: (id: string, type: string, title: string, value?: any) => void;
   triggerPump: (conversationId: string) => void;
   platform?: NodeJS.Platform;
@@ -1574,7 +1575,7 @@ export class WorkerPoolService {
           if (phaseChanged || now - runtime.lastTelemetryNotifyAt >= 2500) {
             runtime.lastTelemetryNotifyAt = now;
             try {
-              this.deps.notify(runtime.conversationId, false);
+              (this.deps.notifyTelemetry ?? (cid => this.deps.notify(cid, false)))(runtime.conversationId);
             } catch { /* A disconnected listener must not interrupt the worker stream. */ }
           }
         },
@@ -1583,7 +1584,7 @@ export class WorkerPoolService {
       });
 
       rawOutput = execRes.rawOutput;
-      rawStdout = execRes.stdout;
+      rawStdout = execRes.streaming ? '' : execRes.stdout;
       rawStderr = execRes.stderr;
       activityLog = execRes.activityLog ?? '';
       runtime.telemetry = execRes.telemetry ?? runtime.telemetry;

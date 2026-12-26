@@ -49,7 +49,8 @@ import {
   buildSidecarAuditPrompt,
   captureGitContext,
   checkGitCanary,
-  resolveAuditTarget,
+  prefetchAuditCatalogs,
+  resolveAuditTargetSync,
   resolveAuditWorkdir,
   validateGeminiPrintProfileBinding,
   type AuditTargetResolution,
@@ -1851,30 +1852,15 @@ export class SidecarAuditService {
     this.reservations.set(reservationId, reservation);
 
     try {
-      // 4. Resolve target model / engine / profile (async)
-      const profilesList = this.deps.allProfiles ? this.deps.allProfiles() : readProfiles(this.deps.cfg);
-      const activeByProfile = new Map(this.deps.getActiveProfileLoads?.());
-      for (const run of this.active.values()) {
-        if (!run.finished) activeByProfile.set(run.profileId, (activeByProfile.get(run.profileId) ?? 0) + 1);
-      }
-      const target: AuditTargetResolution = await resolveAuditTarget({
+      // 4. Only catalog I/O may yield before final selection.
+      const readLiveProfiles = () => this.deps.allProfiles ? this.deps.allProfiles() : readProfiles(this.deps.cfg);
+      const catalogs = await prefetchAuditCatalogs(() => ({
         cfg: this.deps.cfg,
-        allProfiles: profilesList,
-        capacity: this.deps.capacity,
-        store: this.deps.store,
-        activeByProfile,
+        allProfiles: readLiveProfiles(),
         liveModelCatalog: this.deps.liveModelCatalog,
         parentChat: c,
         requested: cleanRequest,
-      });
-
-      if (cleanRequest.kbRefs || cleanRequest.skills) {
-        collectWorkerContext(this.deps.cfg, c, target.engine, cleanRequest);
-      }
-      // Validate Gemini CLI profile/appDataDir binding fail-closed BEFORE persisting or passing context (G152-P1-08)
-      if (target.engine === 'gemini') {
-        validateGeminiPrintProfileBinding(target.profile);
-      }
+      }));
 
       // Re-check shutdown, Stop/StopRevision, revocation & task liveness after async catalog lookup (G153-P1-03)
       if (this.shuttingDown) {
@@ -1907,6 +1893,28 @@ export class SidecarAuditService {
             code: 'AUDIT_TASK_CHANGED',
           });
         }
+      }
+
+      // Keep selection, persistence and active.set synchronous so the next start sees this load.
+      const profilesList = readLiveProfiles();
+      const activeByProfile = new Map(this.deps.getActiveProfileLoads?.());
+      for (const run of this.active.values()) {
+        if (!run.finished) activeByProfile.set(run.profileId, (activeByProfile.get(run.profileId) ?? 0) + 1);
+      }
+      const target = resolveAuditTargetSync({
+        cfg: this.deps.cfg,
+        allProfiles: profilesList,
+        capacity: this.deps.capacity,
+        store: this.deps.store,
+        activeByProfile,
+        parentChat: freshConv,
+        requested: cleanRequest,
+      }, catalogs);
+      if (cleanRequest.kbRefs || cleanRequest.skills) {
+        collectWorkerContext(this.deps.cfg, freshConv, target.engine, cleanRequest);
+      }
+      if (target.engine === 'gemini') {
+        validateGeminiPrintProfileBinding(target.profile);
       }
 
       // 5. Persist audit row + initial timeline card message atomically, re-verifying quotas & stop state inside TX
@@ -2065,16 +2073,6 @@ export class SidecarAuditService {
       const record = committedRecord!;
       const effectiveTimeoutMs = this.resolveTimeoutMs(target.effort, cleanRequest.timeoutSeconds);
 
-      this.deps.event(conversationId, 'audit', `Audit started (${target.modelLabel})`, {
-        auditId,
-        engine: target.engine,
-        model: target.model,
-        modelLabel: target.modelLabel,
-        round: record.roundNumber,
-        maxRounds,
-        workdir: effectiveCwd,
-        timeoutMs: effectiveTimeoutMs,
-      });
       // 6. Atomically transition from reservation -> activeRun BEFORE emitting SSE notify
       // so `/api/conversations?view=summary` immediately reflects `activeAudit`.
       const controller = new AbortController();
@@ -2101,6 +2099,16 @@ export class SidecarAuditService {
       };
       this.active.set(auditId, activeRun);
       this.reservations.delete(reservationId);
+      this.deps.event(conversationId, 'audit', `Audit started (${target.modelLabel})`, {
+        auditId,
+        engine: target.engine,
+        model: target.model,
+        modelLabel: target.modelLabel,
+        round: record.roundNumber,
+        maxRounds,
+        workdir: effectiveCwd,
+        timeoutMs: effectiveTimeoutMs,
+      });
       this.deps.notify(conversationId, true);
 
       // Own background promise completely so final DB/runtime errors can NEVER trigger unhandledRejection (G152-P1-06)

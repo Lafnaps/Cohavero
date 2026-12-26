@@ -9,8 +9,7 @@ import type {Store} from './store.ts';
 import type {Conversation, Engine, Profile} from './types.ts';
 import type {LiveModelCatalogService} from './live-model-catalog.ts';
 import type {ModelCatalogEntry} from './model-catalog-helpers.ts';
-import {profileCanAttempt} from './gemini-profiles.ts';
-import {getWorkerPoolConfig, selectPreferredProfileForAudit} from './worker-pool-scheduler.ts';
+import {auditCandidateProfiles, createAuditCandidateSelector, getWorkerPoolConfig} from './worker-pool-scheduler.ts';
 import {
   AUDIT_VERDICT_JSON_SCHEMA,
   type SidecarGitCanaryStatus,
@@ -285,27 +284,6 @@ function normKey(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
-function preferredProfileForEngine(allProfiles: Profile[], engine: Engine, requestedProfileId?: string): Profile | undefined {
-  const candidates = allProfiles.filter((p) => p.engine === engine && profileCanAttempt(p));
-  if (requestedProfileId) {
-    return candidates.find((p) => p.id === requestedProfileId);
-  }
-  const nonLocal = candidates.filter((p) => !p.local);
-  const pool = nonLocal.length ? nonLocal : candidates;
-  if (!pool.length) return undefined;
-  if (engine === 'codex') {
-    return (
-      pool.find((p) => p.id === '.codex') ||
-      pool.find((p) => p.id === '.codex-work') ||
-      pool[0]
-    );
-  }
-  if (engine === 'gemini') {
-    return pool.find((p) => p.id === '.gemini') || pool[0];
-  }
-  return pool[0];
-}
-
 function executableConfigured(cfg: Config, engine: Engine): boolean {
   const bin = engine === 'codex' ? cfg.codex : engine === 'claude' ? cfg.claude : cfg.gemini;
   if (!bin || !bin.trim()) return false;
@@ -356,13 +334,15 @@ function matchModelInEntries(entries: ModelCatalogEntry[], query: string): Model
 
   // 1. Exact ID or exact displayName
   const exact = entries.find(
-    (m) => m.id.toLowerCase() === lower || (m.displayName || '').toLowerCase() === lower,
+    (m) => m.id.toLowerCase() === lower || (m.displayName || '').toLowerCase() === lower ||
+      m.resolvedModel?.toLowerCase() === lower,
   );
   if (exact) return exact;
   if (!nk) return undefined;
 
   // 2. Normalized key match (e.g. "GPT-6.2-Astra" vs "gpt-6.2-astra", "Claude Opus 5.5" vs "claude-opus-5-5")
-  const normExact = entries.find((m) => normKey(m.id) === nk || normKey(m.displayName || '') === nk);
+  const normExact = entries.find((m) => normKey(m.id) === nk || normKey(m.displayName || '') === nk ||
+    normKey(m.resolvedModel || '') === nk);
   if (normExact) return normExact;
 
   // 3. Friendly shorthand alias match (e.g. "neon", "carbon", "argon", "opus", "sonnet", "astra")
@@ -437,11 +417,7 @@ function matchModelInEntries(entries: ModelCatalogEntry[], query: string): Model
   return undefined;
 }
 
-/**
- * Resolves a human-friendly audit target (engine / profile / model / displayName / alias / "auto")
- * against real configured profiles and live model catalogs.
- */
-export async function resolveAuditTarget(params: {
+interface AuditTargetRequest {
   cfg: Config;
   allProfiles: Profile[];
   capacity?: Capacity;
@@ -450,259 +426,162 @@ export async function resolveAuditTarget(params: {
   liveModelCatalog?: LiveModelCatalogService;
   parentChat: Pick<Conversation, 'engine' | 'profile' | 'model'>;
   requested: Pick<StartSidecarAuditRequest, 'engine' | 'profile' | 'model' | 'effort'>;
-}): Promise<AuditTargetResolution> {
-  const {cfg, allProfiles, liveModelCatalog, parentChat, requested} = params;
-  const reqModelRaw = (requested.model || '').trim();
-  const reqEngineRaw = (requested.engine || '').trim().toLowerCase();
-  const reqProfileId = (requested.profile || '').trim() || undefined;
-  const reqEffort = (requested.effort || '').trim() || undefined;
+}
 
-  // Treat model="codex" / "gemini" / "claude" as an engine shorthand
+const AUDIT_DEFAULT_MODEL: Record<Engine, string> = {
+  gemini: 'gemini-4-neon',
+  codex: 'gpt-6-astra',
+  claude: 'claude-opus-4-6',
+};
+
+function auditSearch({allProfiles, requested, parentChat}: AuditTargetRequest) {
+  const requestedProfile = requested.profile?.trim() || undefined;
+  const engine = requested.engine?.trim().toLowerCase();
+  let query = requested.model?.trim() || '';
+  if (query.toLowerCase() === 'auto') query = '';
   let explicitEngine: Engine | undefined;
-  let modelQuery = reqModelRaw;
-  if (reqEngineRaw === 'codex' || reqEngineRaw === 'claude' || reqEngineRaw === 'gemini') {
-    explicitEngine = reqEngineRaw;
-  } else if (['codex', 'claude', 'gemini'].includes(reqModelRaw.toLowerCase())) {
-    explicitEngine = reqModelRaw.toLowerCase() as Engine;
-    modelQuery = '';
-  }
-
-  // If explicit profile is given, infer engine from it
-  if (!explicitEngine && reqProfileId) {
-    const p = allProfiles.find((x) => x.id === reqProfileId);
-    if (!p) {
-      throw Object.assign(new Error(`Audit profile not found: ${reqProfileId}`), {status: 400});
+  if (engine === 'codex' || engine === 'claude' || engine === 'gemini') {
+    explicitEngine = engine;
+  } else if (['codex', 'claude', 'gemini'].includes(query.toLowerCase())) {
+    explicitEngine = query.toLowerCase() as Engine;
+    query = '';
+  } else if (requestedProfile) {
+    explicitEngine = allProfiles.find((p) => p.id === requestedProfile)?.engine;
+    if (!explicitEngine) {
+      throw Object.assign(new Error(`Audit profile not found: ${requestedProfile}`), {status: 400});
     }
-    explicitEngine = p.engine;
   }
 
-  const pool = reqProfileId ? null : getWorkerPoolConfig(cfg);
-  const disallowed = new Set(pool?.disallowedProfiles?.map((id) => id.trim()));
-  const poolEngines = new Set(
-    Object.entries(pool?.profiles ?? {})
-      .filter(([id, entry]) => entry.enabled && !disallowed.has(id))
-      .map(([, entry]) => entry.engine),
-  );
-  const allowedProfiles = allProfiles.filter((p) => !disallowed.has(p.id));
-  const requestedModel = modelQuery.toLowerCase() === 'auto' ? '' : modelQuery;
-  function pickProfile(engine: Engine, model: string): Profile | undefined {
-    if (reqProfileId) return preferredProfileForEngine(allProfiles, engine, reqProfileId);
-    // A configured engine with only blocked candidates must not fall through to a blocked profile.
-    if (poolEngines.has(engine)) {
-      return selectPreferredProfileForAudit({
-        cfg, allProfiles, engine, requestedModel: model,
-        capacity: params.capacity, store: params.store, activeByProfile: params.activeByProfile,
-      });
+  let engines: Engine[] = ['codex', 'claude', 'gemini'];
+  let inferredEngine: Engine | undefined;
+  if (explicitEngine) {
+    // Native Claude requests may also match a Claude model advertised by Gemini.
+    engines = explicitEngine === 'claude' && !requestedProfile ? ['claude', 'gemini'] : [explicitEngine];
+  } else if (!query) {
+    engines = parentChat.engine === 'gemini' ? ['codex', 'claude']
+      : parentChat.engine === 'codex' ? ['gemini', 'claude'] : ['codex', 'gemini'];
+  } else {
+    const key = normKey(query);
+    engines.sort((a, b) => Number(a === parentChat.engine) - Number(b === parentChat.engine));
+    if (/gpt|codex|astra|^o[134]/.test(key)) {
+      inferredEngine = 'codex';
+    } else if (/claude|opus|sonnet|haiku/.test(key)) {
+      inferredEngine = 'claude';
+      engines = ['claude', 'gemini', 'codex'];
+    } else if (/gemini|neon|carbon|hydrogen|argon|orchestrator/.test(key)) {
+      inferredEngine = 'gemini';
     }
-    return preferredProfileForEngine(allowedProfiles, engine);
+    engines.sort((a, b) => Number(b === inferredEngine) - Number(a === inferredEngine));
+  }
+  return {engines, explicitEngine, inferredEngine, requestedProfile, query};
+}
+
+interface AuditCatalog {
+  engine: Engine;
+  path: string;
+  appDataDir?: string;
+  pooled: boolean;
+  models: ModelCatalogEntry[];
+}
+
+/** Fetch each candidate once, including replacements enabled while a lookup was pending. */
+export async function prefetchAuditCatalogs(readRequest: () => AuditTargetRequest): Promise<Map<string, AuditCatalog>> {
+  const catalogs = new Map<string, AuditCatalog>();
+  for (;;) {
+    const params = readRequest();
+    const {engines, requestedProfile} = auditSearch(params);
+    const pool = getWorkerPoolConfig(params.cfg);
+    const profiles = engines.flatMap((engine) => executableConfigured(params.cfg, engine)
+      ? auditCandidateProfiles({...params, engine, requestedProfile})
+      : []);
+    const missing = profiles.filter((profile) => !catalogs.has(profile.id));
+    if (!missing.length) return catalogs;
+    await Promise.all(missing.map(async ({id, engine, path, geminiAppDataDir}) => {
+      const entry = pool?.profiles?.[id];
+      const pooled = Boolean(entry?.enabled && entry.engine === engine);
+      const models = await readSafeCatalogModels(params.liveModelCatalog, engine, id);
+      catalogs.set(id, {engine, path, appDataDir: geminiAppDataDir, pooled, models});
+    }));
+  }
+}
+
+/** Recheck live eligibility and rank only exact profile/model pairs from the prefetched catalogs. */
+export function resolveAuditTargetSync(
+  params: AuditTargetRequest,
+  catalogs: ReadonlyMap<string, AuditCatalog>,
+): AuditTargetResolution {
+  const {cfg, parentChat, requested} = params;
+  const {engines, explicitEngine, inferredEngine, requestedProfile, query} = auditSearch(params);
+  if (explicitEngine && !executableConfigured(cfg, explicitEngine)) {
+    throw Object.assign(new Error(`Audit engine ${explicitEngine} is not configured.`), {status: 503});
   }
 
-  async function catalogTarget(engine: Engine, query = requestedModel) {
-    const profile = pickProfile(engine, query);
-    if (!profile) return;
-    const entries = await readSafeCatalogModels(liveModelCatalog, engine, profile.id);
-    const entry = query
-      ? matchModelInEntries(entries, query)
-      : entries.find((m) => m.id === profile.model) || entries.find((m) => m.isDefault) || entries[0];
-    // Display names and catalog defaults can resolve to a different model-specific quota bucket.
-    const model = entry?.id || query || profile.model;
-    const scoredModel = query || pool?.profiles?.[profile.id]?.model || profile.model;
-    if (!reqProfileId && poolEngines.has(engine) && model && model !== scoredModel) {
-      const selected = pickProfile(engine, model);
-      if (!selected) return;
-      if (selected.id !== profile.id) {
-        const catalog = await readSafeCatalogModels(liveModelCatalog, engine, selected.id);
-        const exact = catalog.find((m) => m.id === model);
-        if (catalog.length && !exact) return;
-        return {profile: selected, entry: exact ?? entry, model, hasCatalog: catalog.length > 0};
+  const selectCandidate = createAuditCandidateSelector(params);
+  let catalogMiss = false;
+  let compatible = false;
+  function select(engine: Engine, offline = false): AuditTargetResolution | undefined {
+    if (!executableConfigured(cfg, engine)) return;
+    const viaGemini = explicitEngine === 'claude' && engine === 'gemini';
+    const modelQuery = viaGemini ? query || 'claude-opus' : query;
+    return selectCandidate(engine, requestedProfile, (profile, poolEntry) => {
+      const catalog = catalogs.get(profile.id);
+      // A removed pool entry must not reappear as a legacy fallback during this admission.
+      if (!catalog || catalog.engine !== engine || catalog.path !== profile.path ||
+          catalog.appDataDir !== profile.geminiAppDataDir || (catalog.pooled && !poolEntry)) return;
+      const entries = catalog.models;
+      const direct = Boolean(profile.model && normKey(profile.model) === normKey(modelQuery));
+      const needsLiteral = Boolean(modelQuery && !entries.length && !direct);
+      if (offline !== needsLiteral) return;
+      const entry = modelQuery
+        ? matchModelInEntries(entries, modelQuery)
+        : entries.find((m) => m.id === profile.model) || entries.find((m) => m.isDefault) || entries[0];
+      if (viaGemini && !entry) return;
+      if (!entry && entries.length) {
+        catalogMiss = true;
+        return;
       }
-    }
-    return {profile, entry, model, hasCatalog: entries.length > 0};
+      const model = entry?.resolvedModel || entry?.id ||
+        (needsLiteral ? modelQuery : profile.model) || AUDIT_DEFAULT_MODEL[engine];
+      compatible = true;
+      return {
+        engine, profile, model,
+        modelLabel: (entry?.displayName || model).trim(),
+        effort: profile.local && !entry ? '' : pickEffortForEntry(entry, profile, requested.effort),
+        sameEngine: engine === parentChat.engine && model === parentChat.model,
+      };
+    });
   }
 
-  // Case A: Auto cross-engine (no explicit engine and no modelQuery, or modelQuery === 'auto')
-  if (!explicitEngine && (!modelQuery || modelQuery.toLowerCase() === 'auto')) {
-    const crossOrder: Engine[] =
-      parentChat.engine === 'gemini'
-        ? ['codex', 'claude']
-        : parentChat.engine === 'codex'
-          ? ['gemini', 'claude']
-          : ['codex', 'gemini'];
-    for (const eng of crossOrder) {
-      if (!executableConfigured(cfg, eng)) continue;
-      const target = await catalogTarget(eng);
-      if (!target) continue;
-      const {profile: prof, entry: chosenEntry} = target;
-      const modelId = target.model || (eng === 'gemini' ? 'gemini-4-neon' : eng === 'codex' ? 'gpt-6-astra' : 'claude-opus-4-6');
-      return {
-        engine: eng,
-        profile: prof,
-        model: modelId,
-        modelLabel: (chosenEntry?.displayName || modelId).trim(),
-        effort: pickEffortForEntry(chosenEntry, prof, reqEffort),
-        sameEngine: false,
-      };
+  for (const engine of engines) {
+    const target = select(engine);
+    if (target) return target;
+  }
+  // Prefer confirmed catalog matches over passing a literal model to an offline provider.
+  const fallbackEngine = explicitEngine ?? inferredEngine;
+  if (query && fallbackEngine) {
+    const offline = select(fallbackEngine, true);
+    if (offline) return offline;
+  }
+  if (explicitEngine) {
+    if (catalogMiss && !compatible && query) {
+      throw Object.assign(new Error(`Model "${query}" was not found in the ${explicitEngine} catalog.`), {status: 400});
     }
+    throw Object.assign(new Error(requestedProfile
+      ? `Profile ${requestedProfile} for engine ${explicitEngine} is unavailable for this audit.`
+      : `No eligible audit profile available for engine ${explicitEngine}.`), {status: 503});
+  }
+  if (!query) {
     throw Object.assign(
       new Error('No available profile on another engine for cross-engine audit. Specify a model or configure a second engine.'),
       {status: 503},
     );
   }
+  throw Object.assign(new Error(`Could not find an available profile/engine for model "${query}".`), {status: 400});
+}
 
-  // Case B: Explicit engine (with optional modelQuery)
-  if (explicitEngine) {
-    if (!executableConfigured(cfg, explicitEngine)) {
-      throw Object.assign(new Error(`Audit engine ${explicitEngine} is not configured.`), {status: 503});
-    }
-    const target = await catalogTarget(explicitEngine);
-    if (!target) {
-      // Special convenience: if user asked for Claude model (e.g. Claude Opus 5.5) and native Claude has no login,
-      // check whether .gemini catalog advertises it!
-      if (explicitEngine === 'claude' && !reqProfileId && executableConfigured(cfg, 'gemini')) {
-        const gem = await catalogTarget('gemini', modelQuery || 'claude-opus');
-        if (gem?.entry) {
-          return {
-            engine: 'gemini',
-            profile: gem.profile,
-            model: gem.entry.id,
-            modelLabel: (gem.entry.displayName || gem.entry.id).trim(),
-            effort: pickEffortForEntry(gem.entry, gem.profile, reqEffort),
-            sameEngine: parentChat.engine === 'gemini' && parentChat.model === gem.entry.id,
-          };
-        }
-      }
-      throw Object.assign(
-        new Error(
-          reqProfileId
-            ? `Profile ${reqProfileId} for engine ${explicitEngine} is unavailable or not authenticated.`
-            : `No authenticated profile available for engine ${explicitEngine}.`,
-        ),
-        {status: 503},
-      );
-    }
-    const {profile: prof, entry: chosenEntry} = target;
-    if (requestedModel && !chosenEntry && target.hasCatalog && explicitEngine === 'gemini') {
-      throw Object.assign(
-        new Error(`Model "${modelQuery}" was not found in the ${explicitEngine} (${prof.id}) catalog.`),
-        {status: 400},
-      );
-    }
-    const modelId = target.model || modelQuery;
-    if (!modelId) {
-      throw Object.assign(new Error(`Could not determine a model for profile ${prof.id}.`), {status: 400});
-    }
-    return {
-      engine: explicitEngine,
-      profile: prof,
-      model: modelId,
-      modelLabel: (chosenEntry?.displayName || modelId).trim(),
-      effort: pickEffortForEntry(chosenEntry, prof, reqEffort),
-      sameEngine: explicitEngine === parentChat.engine && modelId === parentChat.model,
-    };
-  }
-
-  // Case C: Only modelQuery provided (e.g. "GPT-6.2-Astra", "Claude Opus 5.5", "Gemini 4 Neon", "opus")
-  // Search across all configured engines, prioritizing engines DIFFERENT from parentChat.engine first!
-  const engineSearchOrder: Engine[] = (['codex', 'claude', 'gemini'] as Engine[]).sort((a, b) => {
-    const aDiff = a !== parentChat.engine ? 0 : 1;
-    const bDiff = b !== parentChat.engine ? 0 : 1;
-    return aDiff - bDiff;
-  });
-
-  // Also infer preferred engine from model name prefix so "claude-opus-5-5" prefers native claude before gemini
-  const nk = normKey(modelQuery);
-  if (nk.includes('gpt') || nk.includes('codex') || nk.includes('astra') || /^o[134]/.test(nk)) {
-    engineSearchOrder.sort((a, b) => (a === 'codex' ? -1 : b === 'codex' ? 1 : 0));
-  } else if (nk.includes('claude') || nk.includes('opus') || nk.includes('sonnet') || nk.includes('haiku')) {
-    engineSearchOrder.sort((a, b) => (a === 'claude' ? -1 : b === 'claude' ? 1 : a === 'gemini' ? -1 : 1));
-  } else if (
-    nk.includes('gemini') ||
-    nk.includes('neon') ||
-    nk.includes('carbon') ||
-    nk.includes('hydrogen') ||
-    nk.includes('argon') ||
-    nk.includes('orchestrator')
-  ) {
-    engineSearchOrder.sort((a, b) => (a === 'gemini' ? -1 : b === 'gemini' ? 1 : 0));
-  }
-
-  const fallbackProfiles = new Map<Engine, Profile>();
-  for (const eng of engineSearchOrder) {
-    if (!executableConfigured(cfg, eng)) continue;
-    const target = await catalogTarget(eng);
-    if (!target) continue;
-    const {profile: prof, entry: matched} = target;
-    if (matched) {
-      return {
-        engine: eng,
-        profile: prof,
-        model: matched.id,
-        modelLabel: (matched.displayName || matched.id).trim(),
-        effort: pickEffortForEntry(matched, prof, reqEffort),
-        sameEngine: eng === parentChat.engine && matched.id === parentChat.model,
-      };
-    }
-    // Check profile's own configured model (including local Codex profiles like qwen-local/glm-local)
-    const direct = allowedProfiles.filter(
-      (p) => p.engine === eng && profileCanAttempt(p) && p.model && normKey(p.model) === nk,
-    );
-    if (!direct.length) {
-      fallbackProfiles.set(eng, prof);
-      continue;
-    }
-    let directProf: Profile | undefined = direct[0];
-    if (pool && poolEngines.has(eng)) {
-      // Limit candidates to direct matches, retaining all accounts for shared quota checks.
-      const ids = new Set(direct.map((p) => p.id));
-      const profiles = Object.fromEntries(Object.entries(pool.profiles ?? {}).filter(([id]) => ids.has(id)));
-      directProf = selectPreferredProfileForAudit({
-        ...params, cfg: {workerPool: {...pool, profiles}}, engine: eng, requestedModel: direct[0].model,
-      });
-    }
-    if (directProf) {
-      return {
-        engine: eng,
-        profile: directProf,
-        model: directProf.model!,
-        modelLabel: directProf.model!,
-        effort: directProf.local ? '' : pickEffortForEntry(undefined, directProf, reqEffort),
-        sameEngine: eng === parentChat.engine && directProf.model === parentChat.model,
-      };
-    }
-  }
-
-  // Fallback for explicit known family IDs when live catalog probe wasn't populated (e.g. testMode or offline cache)
-  const inferredEngine: Engine | null =
-    nk.includes('gpt') || nk.includes('codex') || nk.includes('astra')
-      ? 'codex'
-      : nk.includes('claude') || nk.includes('opus') || nk.includes('sonnet')
-        ? 'claude'
-        : nk.includes('gemini') ||
-            nk.includes('neon') ||
-            nk.includes('carbon') ||
-            nk.includes('hydrogen') ||
-            nk.includes('argon') ||
-            nk.includes('orchestrator')
-          ? 'gemini'
-          : null;
-  if (inferredEngine && executableConfigured(cfg, inferredEngine)) {
-    const prof = fallbackProfiles.get(inferredEngine);
-    if (prof) {
-      return {
-        engine: inferredEngine,
-        profile: prof,
-        model: modelQuery,
-        modelLabel: modelQuery,
-        effort: pickEffortForEntry(undefined, prof, reqEffort),
-        sameEngine: inferredEngine === parentChat.engine && modelQuery === parentChat.model,
-      };
-    }
-  }
-
-  throw Object.assign(
-    new Error(`Could not find an available profile/engine for model "${modelQuery}".`),
-    {status: 400},
-  );
+export async function resolveAuditTarget(params: AuditTargetRequest): Promise<AuditTargetResolution> {
+  const catalogs = await prefetchAuditCatalogs(() => params);
+  return resolveAuditTargetSync(params, catalogs);
 }
 
 async function runGit(cwd: string, args: string[], timeout = 10_000): Promise<string | null> {

@@ -13,27 +13,55 @@ const GIT_TIMEOUT_MS = 30_000;
 const MAX_VERIFY_OUTPUT_BYTES = 64 * 1024;
 const DEFAULT_VERIFY_TIMEOUT_MS = 180_000;
 
-export function killWorkerProcessTree(child: ChildProcess | null | undefined): void {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const pid = child.pid;
-  try {
-    child.kill('SIGTERM');
-  } catch {}
-  if (process.platform === 'win32' && pid) {
+const teardowns = new WeakMap<ChildProcess, Promise<void>>();
+
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      child.off('exit', done);
+      child.off('error', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    child.once('exit', done);
+    child.once('error', done);
+    if (child.exitCode !== null || child.signalCode !== null) done();
+  });
+}
+
+async function terminateWorker(child: ChildProcess, pid: number): Promise<void> {
+  if (process.platform === 'win32') {
+    // taskkill needs the root PID alive to discover its descendants.
     try {
       const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
       });
-      killer.unref();
+      await waitForExit(killer, 5000);
+      if (killer.exitCode === null && killer.signalCode === null) killer.kill('SIGKILL');
     } catch {}
-  } else if (pid) {
-    setTimeout(() => {
-      try {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      } catch {}
-    }, 1200).unref();
+  } else {
+    try { child.kill('SIGTERM'); } catch {}
+    await waitForExit(child, 1200);
   }
+  if (child.exitCode === null && child.signalCode === null) {
+    try { child.kill('SIGKILL'); } catch {}
+  }
+}
+
+export function killWorkerProcessTree(child: ChildProcess | null | undefined): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  if (!child.pid) {
+    try { child.kill('SIGTERM'); } catch {}
+    return Promise.resolve();
+  }
+  // Both the abort listener and the pool may request teardown for the same child.
+  const pending = teardowns.get(child);
+  if (pending) return pending;
+  const teardown = terminateWorker(child, child.pid);
+  teardowns.set(child, teardown);
+  return teardown;
 }
 
 async function runGit(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<{stdout: string; stderr: string}> {

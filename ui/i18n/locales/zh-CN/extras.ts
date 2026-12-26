@@ -584,7 +584,7 @@ export const zhCNExtras: StrictLocaleCatalog<ExtraMessages, 'zh-CN'> = {
   'workerPoolSettings.enableLabel': '启用临时工作进程池',
   'workerPoolSettings.enableHint': '允许通道通过 start_workers 启动多个隔离的 git worktree 并行工作进程。关闭后会阻止新启动，已运行的进程会自然结束。',
   'workerPoolSettings.maxConcurrentGlobal': '全局最大并发进程',
-  'workerPoolSettings.defaultTimeoutSeconds': '最长运行时间（秒）',
+  'workerPoolSettings.defaultTimeoutSeconds': '默认最长运行时间（秒）',
   'workerPoolSettings.idleTimeoutSeconds': '空闲超时（秒）',
   'workerPoolSettings.toolIdleTimeoutSeconds': '工具空闲超时（秒）',
   'workerPoolSettings.spawnJitterMinMs': '启动抖动最小（毫秒）',

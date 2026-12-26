@@ -8,7 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {validateWorkerPoolConfig} from '../src/config.ts';
-import {normalizeStartWorkersRequest, computeLegacyWorkerBatchHash} from '../src/worker-pool-schema.ts';
+import {normalizeStartWorkersRequest, computeLegacyWorkerBatchHash, parseWorkerReport} from '../src/worker-pool-schema.ts';
 import {assertWslAllowed, runWslWorker, runWslVerify, winPathToWslPath, wslCleanupScript, wslCodexStreamScript} from '../src/worker-pool-wsl.ts';
 import type {WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
 
@@ -185,6 +185,23 @@ test('a telemetry frame alone cannot confirm WSL cleanup', async () => {
   });
 });
 
+test('a WSL tool-only stream preserves diagnostics without creating a report', async () => {
+  await withProfile(async input => {
+    const log = 'item.started command_execution\nitem.completed command_execution';
+    for (const output of [undefined, '', '  \n', ' report ']) {
+      const mock = mockLauncher(false, true, {event: 'receipt', data: {
+        code: 0, streaming: true, output, stdout: log, activity_log: log,
+      }});
+      const result = await runWslWorker(input, pool, mock.spawn);
+      assert.equal(result.stdout, log);
+      assert.equal(result.streaming, true);
+      assert.equal(result.activityLog, log);
+      assert.equal(result.rawOutput, output?.trim() || '');
+      assert.equal(parseWorkerReport(result.rawOutput).summary, output?.trim() || '');
+    }
+  });
+});
+
 test('WSL host gives Codex 15 seconds to return its cleanup receipt before closing the control pipe', async t => {
   t.mock.timers.enable({apis: ['setTimeout']});
   await withProfile(async input => {
@@ -238,6 +255,73 @@ assert b'do-not-emit' not in frames.getvalue() and b'partial' not in frames.getv
 assert 'do-not-emit' not in '\n'.join(stream.activity_lines)
 stream.feed(b'{"type":"error"}\n' * 3000)
 assert len('\n'.join(stream.activity_lines).encode()) <= 65536
+`;
+  execFileSync(python, ['-I', '-c', check], {windowsHide: true, stdio: ['ignore', 'ignore', 'inherit']});
+});
+
+test('WSL supervisor excludes repeated failures and starts from both idle deadlines and bounds retained IDs', () => {
+  const python = process.env.AW_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const check = String.raw`
+import json, sys, time
+${wslCodexStreamScript}
+events = []
+def emit(event, data): events.append(data)
+now = 10
+time.monotonic = lambda: now
+stream = CodexStream(dict(ms=10000, idle_ms=1000, tool_idle_ms=3000))
+before = stream.snapshot()
+now = 10.9
+stream.feed(b'{"type":"error","message":"private"}\n{"type":"turn.failed"}\n' * 3000)
+assert stream.streaming and not stream.plain
+assert stream.receipt('')['streaming'] and stream.receipt('')['output'] == ''
+assert stream.snapshot() == before and not events
+assert stream.last_activity == 10 and stream.remaining(11, 20)[1] == 'idle'
+log = '\n'.join(stream.activity_lines)
+assert 'error' in log and 'turn.failed' in log and 'private' not in log and len(log.encode()) <= 65536
+
+def feed(kind, action, key):
+    stream.feed((json.dumps(dict(type=kind, item=dict(id=key, type=action))) + '\n').encode())
+
+now = 11
+feed('item.started', 'reasoning', 'r')
+now = 11.9
+feed('item.started', 'reasoning', 'r')
+assert stream.seq == 1 and stream.last_activity == 11 and stream.remaining(12, 20)[1] == 'idle'
+now = 12
+feed('item.started', 'tool_call', 'a' * 200)
+now = 14.9
+feed('item.started', 'tool_call', 'a' * 128 + 'b')
+assert stream.seq == 2 and stream.tool_calls == 1 and stream.last_activity == 12
+assert stream.remaining(15, 20)[1] == 'tool_idle'
+receipt = stream.receipt('  ')
+assert receipt['streaming'] and receipt['output'] == ''
+assert receipt['stdout'] == receipt['activity_log'] and 'item.started tool_call' in receipt['activity_log']
+assert stream.receipt(' report ')['output'] == 'report'
+feed('item.completed', 'tool_call', 'a' * 200)
+assert not stream.open_tools
+done = b'{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":3}}\n'
+stream.feed(done)
+before = stream.snapshot()
+now = 15.8
+stream.feed(done * 20)
+assert stream.snapshot() == before and stream.tokens == 10 and stream.last_activity == 14.9
+stream.feed(b'{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":6}}\n')
+assert stream.tokens == 13 and stream.last_activity == now
+
+stream = CodexStream(dict(ms=10000))
+def key(i): return str(i).ljust(200, 'a')
+for i in range(5001):
+    feed('item.started', 'command_execution', key(i))
+    feed('item.started', 'reasoning', key(i))
+assert stream.tool_calls == 5001 and stream.seq == 10002 and not stream.last_agent_text
+for entries in (stream.open_tools, stream.seen_items):
+    assert len(entries) == 256 and next(iter(entries)) == key(4745)[:128]
+    assert all(len(k) <= 128 for k in entries)
+assert len('\n'.join(stream.activity_lines).encode()) <= 65536
+assert stream.streaming and not stream.plain and 'command_execution' in stream.activity_lines[-2]
+legacy = CodexStream(dict(ms=10000))
+legacy.feed(b'plain answer\n')
+assert not legacy.receipt('')['streaming'] and legacy.receipt('')['stdout'] == 'plain answer\n'
 `;
   execFileSync(python, ['-I', '-c', check], {windowsHide: true, stdio: ['ignore', 'ignore', 'inherit']});
 });

@@ -609,7 +609,7 @@ export const arExtras: StrictLocaleCatalog<ExtraMessages, 'ar'> = {
   'workerPoolSettings.enableLabel': 'تفعيل مجموعة العمال المؤقتين',
   'workerPoolSettings.enableHint': 'يتيح للمسارات تشغيل عمال متوازين في أشجار git worktree معزولة عبر start_workers. يؤدي التعطيل إلى منع التشغيل الجديد مع السماح للعمال الجارين بالاكتمال.',
   'workerPoolSettings.maxConcurrentGlobal': 'الحد الأقصى للعمال المتزامنين',
-  'workerPoolSettings.defaultTimeoutSeconds': 'المهلة القصوى (ثانية)',
+  'workerPoolSettings.defaultTimeoutSeconds': 'المهلة القصوى الافتراضية (ثانية)',
   'workerPoolSettings.idleTimeoutSeconds': 'مهلة الخمول (ثانية)',
   'workerPoolSettings.toolIdleTimeoutSeconds': 'مهلة خمول الأداة (ثانية)',
   'workerPoolSettings.spawnJitterMinMs': 'أدنى تذبذب تشغيل (مللي ثانية)',

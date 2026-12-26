@@ -1,16 +1,26 @@
 import assert from 'node:assert/strict';
-import type {ChildProcess} from 'node:child_process';
+import childProcess, {type ChildProcess} from 'node:child_process';
 import {EventEmitter} from 'node:events';
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import test, {type TestContext} from 'node:test';
 import {ChatDeltaCache} from '../src/chat-delta.ts';
-import type {Message} from '../src/types.ts';
+import type {Config} from '../src/config.ts';
+import type {Engine, Message} from '../src/types.ts';
 import {WorkerPoolService} from '../src/worker-pool.ts';
-import {runWorkerCli} from '../src/worker-pool-exec.ts';
-import type {WorkerLiveTelemetry} from '../src/worker-pool-schema.ts';
+import {createDefaultWorkerExecutor, runWorkerCli} from '../src/worker-pool-exec.ts';
+import {killWorkerProcessTree} from '../src/worker-pool-git.ts';
+import {parseWorkerReport, type WorkerLiveTelemetry} from '../src/worker-pool-schema.ts';
 import {sanitizeTelemetryLabel, WorkerStreamTelemetryTracker} from '../src/worker-stream-telemetry.ts';
 
 const line = (event: object) => JSON.stringify(event) + '\n';
+const step = (step_update: object) => line({event: 'step_update', step_update});
+const activeTool = {step_type: 'tool', step_index: 1, state: 'ACTIVE', tool_name: 'read_file'};
+const response = {step_type: 'agent_response', step_index: 2, state: 'ACTIVE'};
+const claudeTool = line({type: 'assistant', message: {content: [{type: 'tool_use', id: 't', name: 'Read'}]}});
 const startTool = {type: 'item.started', item: {type: 'command_execution', id: 'item_2', command: 'ignored argument'}};
 const endTool = {type: 'item.completed', item: {type: 'command_execution', id: 'item_2', exit_code: 0}};
 const message = (text: string, phase = 'commentary') => ({
@@ -46,7 +56,6 @@ test('Codex buffers split lines, tracks concurrent tools and favors the final an
 
 test('Gemini deduplicates active steps and recovers partial deltas before result', () => {
   const tracker = new WorkerStreamTelemetryTracker('gemini');
-  const step = (step_update: object) => line({event: 'step_update', step_update});
   tracker.feedChunk(line({event: 'init', init: {model: 'sample'}}));
   const read = {step_type: 'tool', step_index: 1, state: 'ACTIVE', tool_info: {name: 'read_file', parameters: {AbsolutePath: 'src\\sample.ts'}}};
   tracker.feedChunk(step(read) + step(read));
@@ -56,7 +65,6 @@ test('Gemini deduplicates active steps and recovers partial deltas before result
   tracker.feedChunk(step({...read, state: 'DONE'}));
   assert.equal(tracker.hasOpenTools(), false);
   assert.equal(tracker.snapshot().steps, 1);
-  const response = {step_type: 'agent_response', step_index: 2, state: 'ACTIVE'};
   tracker.feedChunk(step({...response, text_delta: 'Partial ', usage: {total_tokens: 5}}));
   tracker.feedChunk(step({...response, text_delta: 'report', usage: {total_tokens: 8}}));
   tracker.feedChunk(step({...response, step_index: 3, usage: {input_tokens: 2, output_tokens: 1}}));
@@ -68,6 +76,75 @@ test('Gemini deduplicates active steps and recovers partial deltas before result
   tracker.feedChunk(line({event: 'result', result: {response: 'Final report', usage: {total_tokens: 19}}}));
   assert.equal(tracker.extractFinalText(), 'Final report');
   assert.equal(tracker.snapshot().tokens, 19);
+});
+
+test('Codex ignores repeated item starts and turn receipts while counting new usage once per turn', () => {
+  const tracker = new WorkerStreamTelemetryTracker('codex');
+  const started = line({type: 'item.started', item: {type: 'reasoning', id: 'r'}});
+  assert.equal(tracker.feedChunk(started), true);
+  assert.equal(tracker.feedChunk(started), false);
+  assert.equal(tracker.feedChunk(line(startTool)), true);
+  assert.equal(tracker.feedChunk(line(startTool)), false);
+  assert.equal(tracker.snapshot().toolCalls, 1);
+  const done = (n: number) => line({type: 'turn.completed', usage: {output_tokens: n}});
+  assert.equal(tracker.feedChunk(done(0)), true);
+  assert.equal(tracker.hasOpenTools(), false);
+  assert.equal(tracker.feedChunk(done(0)), false);
+  assert.equal(tracker.feedChunk(done(4)), true);
+  assert.equal(tracker.feedChunk(done(4) + done(3) + done(4)), false);
+  assert.equal(tracker.feedChunk(done(6)), true);
+  tracker.feedChunk(line({type: 'turn.started'}) + done(4));
+  assert.equal(tracker.snapshot().tokens, 10);
+});
+
+test('Gemini counts one response step across deltas and filters repeated input, tool labels and usage', () => {
+  const tracker = new WorkerStreamTelemetryTracker('gemini');
+  const input = step({step_type: 'user_input', step_index: 0});
+  assert.equal(tracker.feedChunk(input), true);
+  assert.equal(tracker.feedChunk(input), false);
+  tracker.feedChunk(step(activeTool));
+  const renamed = {...activeTool, tool_name: 'write_file'};
+  assert.equal(tracker.feedChunk(step(renamed)), true);
+  assert.equal(tracker.snapshot().toolCalls, 1);
+  assert.equal(tracker.feedChunk(step(renamed)), false);
+  tracker.feedChunk(step({...renamed, state: 'DONE'}));
+  for (const text_delta of ['one', ' two', ' three']) {
+    assert.equal(tracker.feedChunk(step({...response, text_delta})), true);
+  }
+  assert.equal(tracker.snapshot().steps, 2);
+  assert.equal(tracker.extractFinalText(), 'one two three');
+  const usage = step({...response, usage: {total_tokens: 9}});
+  assert.equal(tracker.feedChunk(usage), true);
+  assert.equal(tracker.feedChunk(usage), false);
+  assert.equal(tracker.feedChunk(step({...response, text_delta: ''})), false);
+  assert.equal(tracker.snapshot().tokens, 9);
+  assert.equal(tracker.snapshot().steps, 2);
+});
+
+test('duplicate Gemini ACTIVE frames compare the label of their own open tool', () => {
+  const tracker = new WorkerStreamTelemetryTracker('gemini');
+  tracker.feedChunk(step(activeTool) + step({...activeTool, step_index: 3, tool_name: 'write_file'}));
+  const before = tracker.snapshot();
+  assert.equal(tracker.feedChunk(step(activeTool)), false);
+  assert.deepEqual(tracker.snapshot(), before);
+});
+
+test('Claude ignores repeated tool use and empty or unchanged assistant frames', () => {
+  const tracker = new WorkerStreamTelemetryTracker('claude');
+  const assistant = (content: object[], n = 0) =>
+    line({type: 'assistant', message: {id: 'm', content, usage: {output_tokens: n}}});
+  const tool = {type: 'tool_use', id: 't'.repeat(200), name: 'Read'};
+  assert.equal(tracker.feedChunk(assistant([])), false);
+  assert.equal(tracker.feedChunk(assistant([tool], 4)), true);
+  const before = tracker.snapshot();
+  assert.equal(tracker.feedChunk(assistant([tool], 4)), false);
+  assert.equal(tracker.feedChunk(assistant([{type: 'text', text: ''}], 4)), false);
+  assert.deepEqual(tracker.snapshot(), before);
+  assert.equal(tracker.feedChunk(assistant([], 5)), true);
+  assert.equal(tracker.snapshot().tokens, 5);
+  assert.equal(tracker.feedChunk(assistant([], 5)), false);
+  tracker.feedChunk(line({type: 'user', message: {content: [{type: 'tool_result', tool_use_id: tool.id}]}}));
+  assert.equal(tracker.snapshot().openTools, 0);
 });
 
 test('Claude tracks tool results, assistant text and final usage', () => {
@@ -98,6 +175,7 @@ test('legacy single JSON responses and plain text survive arbitrary chunks and m
     const tracker = new WorkerStreamTelemetryTracker(engine);
     for (const char of text) tracker.feedChunk(char);
     tracker.flush();
+    assert.equal(tracker.isStreaming(), false);
     assert.equal(tracker.extractFinalText(), 'sample');
   }
 });
@@ -124,25 +202,213 @@ test('telemetry keeps only safe labels and bounds the recent log to 64 KiB', () 
   assert.ok(!codex.formatActivityLog().includes(marker));
 });
 
-function simulatedCli(t: TestContext, timeoutMs = 5000) {
+test('large streams retain the newest 256 keys and preserve cumulative usage and step counts', () => {
+  const gemini = new WorkerStreamTelemetryTracker('gemini');
+  const codex = new WorkerStreamTelemetryTracker('codex');
+  const id = (i: number) => String(i).padEnd(200, 'a');
+  for (let i = 0; i < 5000; i++) {
+    gemini.feedChunk(step({...response, step_index: i, usage: {total_tokens: 3}}));
+    codex.feedChunk(line({type: 'item.started', item: {type: 'reasoning', id: id(i)}}));
+  }
+  for (let i = 0; i < 5001; i++) {
+    codex.feedChunk(line({type: 'item.started', item: {type: 'tool_call', id: id(i)}}));
+  }
+  assert.equal(gemini.snapshot().steps, 5000);
+  gemini.feedChunk(step({...response, step_index: 4999, usage: {total_tokens: 7}}));
+  assert.equal(gemini.snapshot().tokens, 15004);
+  for (const keys of [gemini['stepTokens'], gemini['seenResponseSteps']]) {
+    assert.equal(keys.size, 256);
+    assert.equal(keys.keys().next().value, 4744);
+  }
+  assert.equal(codex.snapshot().toolCalls, 5001);
+  assert.equal(codex.snapshot().openTools, 256);
+  assert.equal(codex['seenItemIds'].size, 256);
+  assert.equal(codex['openToolIds'].keys().next().value, id(4745).slice(0, 128));
+  assert.equal(codex['seenItemIds'].keys().next().value, id(4744).slice(0, 128));
+  for (const keys of [codex['openToolIds'], codex['seenItemIds']]) {
+    assert.ok([...keys.keys()].every(key => key.length <= 128));
+  }
+  codex.feedChunk(line({type: 'item.completed', item: {type: 'tool_call', id: id(5000)}}));
+  assert.equal(codex.snapshot().openTools, 255);
+  assert.ok(Buffer.byteLength(codex.formatActivityLog()) <= 65536);
+});
+
+function simulatedCli(t: TestContext, timeoutMs = 5000, engine: Engine = 'codex') {
   t.mock.timers.enable({apis: ['Date', 'setTimeout']});
+  const controller = new AbortController();
   const snapshots: WorkerLiveTelemetry[] = [];
   const child = Object.assign(new EventEmitter(), {
     stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
     exitCode: null, signalCode: null, kill: () => child.emit('close', null, 'SIGTERM'),
   });
   const result = runWorkerCli({
-    bin: 'mock', args: [], cwd: '.', env: {}, engine: 'codex', stdinText: '',
+    bin: 'mock', args: [], cwd: '.', env: {}, engine, stdinText: '',
     timeoutMs, idleTimeoutMs: 500, toolIdleTimeoutMs: 1500,
-    signal: new AbortController().signal, onChild() {}, onTelemetry: data => snapshots.push(data),
+    signal: controller.signal, onChild() {}, onTelemetry: data => snapshots.push(data),
   }, () => child as unknown as ChildProcess);
-  return {child, result, snapshots, tick: (ms: number) => t.mock.timers.tick(ms)};
+  return {child, result, snapshots, controller, tick: (ms: number) => t.mock.timers.tick(ms)};
 }
 
 test('silent CLI hits idle first', async t => {
   const cli = simulatedCli(t);
   cli.tick(500);
   assert.equal((await cli.result).timeoutKind, 'idle');
+});
+
+test('Codex errors and failed turns remain diagnostic and cannot postpone idle', async t => {
+  const cli = simulatedCli(t);
+  for (let i = 0; i < 4; i++) {
+    cli.tick(110);
+    cli.child.stdout.write(line({type: 'error', message: 'private'}) + line({type: 'turn.failed'}));
+  }
+  cli.tick(60);
+  const res = await cli.result;
+  assert.equal(res.timeoutKind, 'idle');
+  assert.equal(res.telemetry?.activitySeq, 0);
+  assert.equal(res.telemetry?.lastActivityAt, new Date(0).toISOString());
+  assert.deepEqual(cli.snapshots, []);
+  assert.equal(res.rawOutput, '');
+  assert.match(res.activityLog!, /error\n.*turn\.failed/);
+  assert.doesNotMatch(res.activityLog!, /private/);
+});
+
+for (const [engine, name, frame, timeoutKind] of [
+  ['codex', 'tool start', line(startTool), 'tool_idle'],
+  ['codex', 'reasoning start', line({type: 'item.started', item: {type: 'reasoning', id: 'r'}}), 'idle'],
+  ['gemini', 'ACTIVE tool', step(activeTool), 'tool_idle'],
+  ['gemini', 'empty response', step({...response, text_delta: ''}), 'idle'],
+  ['gemini', 'user input', step({step_type: 'user_input'}), 'idle'],
+  ['claude', 'tool use', claudeTool, 'tool_idle'],
+] as const) {
+  test(engine + ' repeated ' + name + ' cannot extend ' + timeoutKind, async t => {
+    const cli = simulatedCli(t, 5000, engine);
+    cli.child.stdout.write(frame);
+    const deadline = timeoutKind === 'idle' ? 500 : 1500;
+    for (let elapsed = 100; elapsed < deadline; elapsed += 100) {
+      cli.tick(100);
+      cli.child.stdout.write(frame);
+    }
+    cli.tick(100);
+    const res = await cli.result;
+    assert.equal(res.timeoutKind, timeoutKind);
+    assert.equal(res.telemetry?.activitySeq, 1);
+    assert.equal(res.telemetry?.toolCalls, timeoutKind === 'tool_idle' ? 1 : 0);
+    assert.equal(cli.snapshots.length, 1);
+    assert.equal(res.rawOutput, '');
+  });
+}
+
+for (const abort of [true, false]) {
+  test((abort ? 'abort' : 'timeout') + ' releases inherited stdio if close never arrives', async t => {
+    const cli = simulatedCli(t);
+    const kill = t.mock.method(cli.child, 'kill', () => true);
+    if (abort) cli.controller.abort();
+    else cli.tick(500);
+    assert.deepEqual(kill.mock.calls[0].arguments, ['SIGTERM']);
+    await Promise.resolve();
+    cli.tick(1999);
+    assert.equal(cli.child.stdout.destroyed, false);
+    cli.tick(1);
+    const res = await cli.result;
+    assert.equal(res.aborted, abort);
+    assert.equal(res.timedOut, !abort);
+    assert.equal(res.timeoutKind, abort ? null : 'idle');
+    assert.ok(cli.child.stdin.destroyed && cli.child.stdout.destroyed && cli.child.stderr.destroyed);
+  });
+}
+
+test('a synchronous close on timeout leaves no pending stream destruction', async t => {
+  const cli = simulatedCli(t);
+  cli.tick(500);
+  assert.equal((await cli.result).timeoutKind, 'idle');
+  cli.tick(10_000);
+  assert.equal(cli.child.stdout.destroyed, false);
+});
+
+test('the default executors never promote a tool-only activity log to a worker report', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-report-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  for (const [engine, frame, label] of [
+    ['codex', line(startTool), 'command_execution'],
+    ['gemini', step(activeTool), 'tool ACTIVE read_file'],
+    ['claude', claudeTool, 'tool_use Read'],
+  ] as const) {
+    const cfg = {codex: 'codex', claude: 'claude', gemini: 'gemini'} as Config;
+    const execute = createDefaultWorkerExecutor(cfg, bin => {
+      assert.equal(bin, engine);
+      const child = Object.assign(new EventEmitter(), {stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough()});
+      queueMicrotask(() => {
+        child.stdout.write(frame);
+        child.emit('close', 0, null);
+      });
+      return child as unknown as ChildProcess;
+    });
+    const result = await execute({
+      batchId: 'batch', workerId: 'worker', engine, label: engine, model: 'test', effort: '', prompt: 'test',
+      profile: {path: path.join(root, '.gemini'), id: 'test', engine, hasLogin: true, model: 'test', effort: ''},
+      workspaceMode: 'read_only', cwd: root, scratchRoot: root, timeoutMs: 10000,
+      signal: new AbortController().signal, onChild() {},
+    });
+    assert.ok(result.activityLog?.includes(label));
+    assert.equal(result.streaming, true);
+    assert.equal(result.stdout, result.activityLog);
+    assert.equal(result.rawOutput, '');
+    assert.equal(parseWorkerReport(result.rawOutput).summary, '');
+  }
+});
+
+test('Windows waits for taskkill before forcing the root to exit and bounds a stuck taskkill', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const killer = Object.assign(new EventEmitter(), {exitCode: null, signalCode: null, kill: t.mock.fn()});
+  const start = t.mock.method(childProcess, 'spawn', () => killer as unknown as ChildProcess);
+  syncBuiltinESMExports();
+  t.after(() => {
+    start.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const kill = t.mock.fn();
+  const root = Object.assign(new EventEmitter(), {pid: 12345, exitCode: null, signalCode: null, kill}) as unknown as ChildProcess;
+  const pending = killWorkerProcessTree(root);
+  assert.equal(killWorkerProcessTree(root), pending);
+  assert.equal(start.mock.callCount(), 1);
+  assert.deepEqual(start.mock.calls[0].arguments.slice(0, 2), ['taskkill', ['/PID', '12345', '/T', '/F']]);
+  t.mock.timers.tick(4999);
+  await Promise.resolve();
+  assert.equal(kill.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.deepEqual(killer.kill.mock.calls[0].arguments, ['SIGKILL']);
+  assert.deepEqual(kill.mock.calls[0].arguments, ['SIGKILL']);
+});
+
+test('Windows idle timeout kills the real grandchild inheriting worker stdout', {
+  skip: process.platform !== 'win32', timeout: 15_000,
+}, async () => {
+  const parent = [
+    "const child = require('node:child_process').spawn(process.execPath,",
+    "  ['-e', 'setTimeout(() => {}, 30000)'], {stdio: ['ignore', 'inherit', 'ignore'], windowsHide: true});",
+    "child.once('spawn', () => console.log(child.pid));",
+    'setTimeout(() => {}, 30000);',
+  ].join('\n');
+  const start = Date.now();
+  const result = await runWorkerCli({
+    bin: process.execPath, args: ['-e', parent], env: process.env, cwd: process.cwd(), engine: 'codex',
+    timeoutMs: 12000, idleTimeoutMs: 1500, stdinText: '', signal: new AbortController().signal, onChild() {},
+  });
+  assert.match(result.stdout.trim(), /^\d+$/, result.stderr);
+  const pid = Number(result.stdout.trim());
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  try {
+    assert.equal(result.timedOut, true);
+    assert.equal(result.timeoutKind, 'idle');
+    assert.ok(Date.now() - start < 10000);
+    assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'});
+  } catch (error) {
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+    throw error;
+  }
 });
 
 test('unrecognized stream frames and an unfinished event cannot prolong idle or expose command text', async t => {
@@ -165,6 +431,7 @@ test('legacy CLI output preserves the original stdout alongside the extracted an
   cli.child.emit('close', 0, null);
   const res = await cli.result;
   assert.equal(res.rawOutput, 'plain');
+  assert.equal(res.streaming, false);
   assert.equal(res.stdout, text);
 });
 

@@ -11,7 +11,8 @@ import type {
   ActiveWorkerBatch, ActiveWorkersSnapshot, WorkerBatchCardSummary, WorkerCardItemSummary, WorkerLiveTelemetry,
 } from '../src/worker-pool-schema.ts';
 import type {WorkerPoolSettingsSnapshot} from '../src/worker-pool-settings.ts';
-import {BatchList} from '../ui/active-workers-monitor.tsx';
+import {activeWorkerRefreshOptions, BatchList} from '../ui/active-workers-monitor.tsx';
+import {publishResourceChange, resourceChanged, ResourceRefresh} from '../ui/resource-refresh.ts';
 import {createTranslator, defaultCatalogLoader, getFormatter, I18nProvider, SUPPORTED_LOCALES, type SupportedLocale} from '../ui/i18n/index.ts';
 import {formatBatchTimeWindow, formatTelemetryAge, formatTelemetryTokens, shortBatchId, WorkerBatchCard} from '../ui/worker-pool-card.tsx';
 import {formatResetCountdown, WorkerPoolSettingsModal} from '../ui/worker-pool-settings-modal.tsx';
@@ -224,6 +225,51 @@ function liveBatch() {
   return {card, batch};
 }
 
+const telemetryChange = {topics: ['workers', 'chat:c1'], ids: ['c1'], list: false, workers: true};
+
+test('worker telemetry targets the monitor and its chat without invalidating conversation or workspace lists', () => {
+  const {topics} = activeWorkerRefreshOptions;
+  assert.deepEqual(topics, ['conversations', 'workspace', 'workers']);
+  assert.equal(resourceChanged(telemetryChange, '', false, topics), true);
+  assert.equal(resourceChanged(telemetryChange, '', false, ['conversations', 'workspace']), false);
+  assert.equal(resourceChanged(telemetryChange, '', false, ['chat:c1']), true);
+  assert.equal(resourceChanged({workers: true}, '', false, topics), true);
+  assert.equal(resourceChanged({topics: ['workers']}, '', false, topics), true);
+});
+
+test('a workers-only SSE burst refreshes the displayed telemetry once without polling', async ctx => {
+  const {render, t} = await localizedRenderer('en');
+  ctx.mock.timers.enable({apis: ['Date', 'setTimeout'], now: nowMs});
+  const target = new EventTarget();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {configurable: true, value: target});
+  ctx.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const {batch} = liveBatch();
+  batch.conversationId = 'c1';
+  const reads: string[] = [];
+  const refresh = new ResourceRefresh(async () => {
+    reads.push(render(React.createElement(BatchList, {batches: [batch], busyId: null, cancel() {}, onOpenChat() {}})));
+  }, {...activeWorkerRefreshOptions, visibility: target, visible: () => true});
+  ctx.after(() => refresh.dispose());
+  ctx.mock.timers.tick(0);
+  await Promise.resolve();
+  assert.match(reads[0], /read_file/);
+  batch.workers[0].telemetry = {...batch.workers[0].telemetry!, lastTool: 'write_file', steps: 8};
+  publishResourceChange(telemetryChange);
+  publishResourceChange(telemetryChange);
+  ctx.mock.timers.tick(999);
+  assert.equal(reads.length, 1);
+  ctx.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.match(reads[1], /write_file/);
+  assert.ok(reads[1].includes(t('workers.telemetry.steps', {count: 8})));
+  ctx.mock.timers.tick(60_000);
+  assert.equal(reads.length, 2);
+});
+
 function quotaSettings(snapshotTime = nowMs): WorkerPoolSettingsSnapshot {
   const profile = {
     id: 'main', engine: 'codex', hasLogin: true, authStatus: 'authenticated', canAttempt: true,
@@ -300,12 +346,19 @@ for (const locale of SUPPORTED_LOCALES) {
     }
   });
 
-  test(`worker settings show idle limits and read-only quota scheduling details (${locale})`, async ctx => {
+  test(`worker settings show default wall-clock and idle limits and read-only quota details (${locale})`, async ctx => {
     ctx.mock.method(Date, 'now', () => nowMs);
     const {t, fmt, render} = await localizedRenderer(locale);
     const html = render(React.createElement(WorkerPoolSettingsModal, {
       initialSnapshot: quotaSettings(), api: async () => ({}), post: async () => ({}), onClose() {},
     }));
+    const timeoutLabel = t('workerPoolSettings.defaultTimeoutSeconds');
+    if (locale === 'en') {
+      assert.equal(timeoutLabel, 'Default wall-clock timeout (sec)');
+    } else {
+      assert.ok(timeoutLabel && timeoutLabel !== 'Default wall-clock timeout (sec)');
+    }
+    assert.ok(html.includes(`<span>${timeoutLabel}</span><input type="number" min="60" max="3600" step="30" dir="ltr" value="900"`));
     for (const [field, min, value] of [['idleTimeoutSeconds', 30, 270], ['toolIdleTimeoutSeconds', 60, 510]] as const) {
       const label = t(`workerPoolSettings.${field}`);
       assert.ok(html.includes(`<span>${label}</span><input type="number" min="${min}" max="1800" step="30" dir="ltr" value="${value}"`));

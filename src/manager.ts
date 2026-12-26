@@ -156,6 +156,7 @@ let notificationList = false;
 let notificationCatalog = false;
 let notificationInsights = false;
 let notificationWorkspace = false;
+let notificationWorkers = false;
 let notificationModelCatalog = false;
 let notificationTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -170,6 +171,7 @@ function scheduleNotificationFlush() {
     if (notificationCatalog) topics.push("catalog");
     if (notificationInsights) topics.push("insights");
     if (notificationWorkspace) topics.push("workspace");
+    if (notificationWorkers) topics.push("workers");
     if (notificationModelCatalog) topics.push("model_catalog");
     for (const cid of ids) topics.push("chat:" + cid);
     for (const tid of taskIds) topics.push("tasks:" + tid);
@@ -184,6 +186,7 @@ function scheduleNotificationFlush() {
         ...(taskIds.length ? { taskIds } : {}),
         ...(notificationInsights ? { insights: true } : {}),
         ...(notificationWorkspace ? { workspace: true } : {}),
+        ...(notificationWorkers ? { workers: true } : {}),
         ...(notificationModelCatalog
           ? { modelCatalog: true, modelCatalogVersion: liveModelCatalog.revision }
           : {}),
@@ -195,6 +198,7 @@ function scheduleNotificationFlush() {
     notificationCatalog = false;
     notificationInsights = false;
     notificationWorkspace = false;
+    notificationWorkers = false;
     notificationModelCatalog = false;
     notificationTimer = undefined;
     for (const res of clients) {
@@ -214,6 +218,12 @@ function notify(id: string, list = false, catalog = false) {
   notificationList ||= list;
   notificationCatalog ||= catalog;
   if (list) notificationInsights = true;
+  scheduleNotificationFlush();
+}
+
+function notifyWorkers(id: string) {
+  if (id) notificationIds.add(id);
+  notificationWorkers = true;
   scheduleNotificationFlush();
 }
 
@@ -628,7 +638,7 @@ const workerPool = new WorkerPoolService({
   hasPendingRequests: (cid) => lanes.hasPendingRequests(cid),
   hasOtherActiveChildren: (cid, tid) => sidecarAudit.hasActiveForConversation(cid, tid),
   stopRevision: (c) => continuationStopRevision(c),
-  notify, event,
+  notify, event, notifyTelemetry: notifyWorkers,
   triggerPump: (cid) => { setImmediate(() => void ctx.turnEngine?.pump(cid)); },
 });
 ctx.workerPool = workerPool;

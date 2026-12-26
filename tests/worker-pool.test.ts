@@ -178,6 +178,7 @@ function createHarness(options: {
   cancelAwaitTimeoutMs?: number;
   timeoutMs?: number;
   notify?: (id: string, list?: boolean) => void;
+  notifyTelemetry?: (conversationId: string) => void;
 }) {
   const root = makeTempDir('cohavero-wp-');
   const repo = initTempGitRepo(root);
@@ -229,6 +230,7 @@ function createHarness(options: {
     cancelAwaitTimeoutMs: options.cancelAwaitTimeoutMs,
     timeoutMs: options.timeoutMs,
     notify: options.notify ?? (() => {}),
+    notifyTelemetry: options.notifyTelemetry,
     event: (_id, type, title, value) => {
       events.push({type, title, value});
     },
@@ -1377,6 +1379,9 @@ test('all four UI locales, task-mcp tools, and keyboard-safe WorkerBatchCard gua
   assert.deepEqual(pickKeys(ruExtras), enKeys);
   assert.deepEqual(pickKeys(arExtras), enKeys);
   assert.deepEqual(pickKeys(zhCNExtras), enKeys);
+  for (const extras of [ruExtras, arExtras, zhCNExtras]) {
+    assert.deepEqual(Object.keys(extras).sort(), Object.keys(enExtras).sort());
+  }
 
   const mcpSrc = fs.readFileSync(path.resolve('scripts/task-mcp.mjs'), 'utf8');
   for (const toolName of ['start_workers', 'start_worker', 'get_workers', 'cancel_worker']) {
@@ -2433,6 +2438,40 @@ test('G186 telemetry updates chat and active batches without writes, then preser
     await waitFor(() => !h.service.hasActiveWorkers());
     h.cleanup();
   }
+});
+
+test('tool-only telemetry uses the dedicated notifier and appears only in the activity section', async () => {
+  const {materializeAttachment} = await import('../src/attachment-storage.ts');
+  const {WorkerStreamTelemetryTracker} = await import('../src/worker-stream-telemetry.ts');
+  const notifications: string[] = [];
+  const updates: string[] = [];
+  const h = createHarness({
+    notify: (id, list) => { if (!list) notifications.push(id); },
+    notifyTelemetry: id => updates.push(id),
+    execWorker: async input => {
+      const tracker = new WorkerStreamTelemetryTracker(input.engine, input.onTelemetry);
+      tracker.feedChunk('{"type":"item.started","item":{"type":"command_execution","id":"a"}}\n');
+      return {
+        rawOutput: tracker.extractFinalText(), stdout: tracker.diagnosticOutput(), stderr: '', streaming: tracker.isStreaming(),
+        telemetry: tracker.snapshot(), activityLog: tracker.formatActivityLog(),
+        timedOut: true, timeoutKind: 'tool_idle', aborted: false, exitCode: null, exitSignal: null,
+      };
+    },
+  });
+  try {
+    const started = await h.service.startBatch({
+      conversationId: h.chat.id,
+      request: {key: 'tool-only', workers: [{goal: 'Review', workspace: 'read_only', engine: 'codex'}]},
+    });
+    await waitFor(() => !h.service.hasActiveWorkers());
+    assert.deepEqual(updates, [h.chat.id]);
+    assert.deepEqual(notifications, []);
+    const worker = h.service.getWorker(started.workers[0].id, h.chat.id)!;
+    assert.equal(worker.summary, '');
+    const transcript = fs.readFileSync(materializeAttachment(h.store.attachment(worker.transcriptAttachmentId!)).path, 'utf8');
+    assert.match(transcript, /--- TELEMETRY & ACTIVITY LOG ---[\s\S]*item.started command_execution/);
+    assert.match(transcript, /--- WORKER OUTPUT ---\n\(empty\)$/);
+  } finally { h.cleanup(); }
 });
 
 test('G186 clamps inactivity to wall time, floors tool idle, and retains legacy timeout wording', async () => {

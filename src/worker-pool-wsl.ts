@@ -61,6 +61,7 @@ def emit(event, data):
 
 class CodexStream:
     tools = ('command_execution', 'tool_call', 'mcp_tool_call', 'file_change', 'web_search')
+    max_tracked = 256
 
     def __init__(self, job):
         self.idle_sec = job.get('idle_ms', job['ms']) / 1000
@@ -68,7 +69,10 @@ class CodexStream:
         self.last_activity = time.monotonic()
         self.last_at = timestamp()
         self.last_sent = None
-        self.open_tools = set()
+        self.open_tools = {}
+        self.seen_items = {}
+        self.turn_tokens = 0
+        self.streaming = False
         self.seq = self.steps = self.tool_calls = 0
         self.tokens = self.last_tool = None
         self.phase = 'starting'
@@ -83,6 +87,13 @@ class CodexStream:
         return dict(phase=self.phase, lastActivityAt=self.last_at, activitySeq=self.seq, steps=self.steps,
                     toolCalls=self.tool_calls, openTools=len(self.open_tools), lastTool=self.last_tool, tokens=self.tokens)
 
+    def receipt(self, output):
+        log = '\n'.join(self.activity_lines)
+        plain = self.plain.decode('utf-8', 'replace')
+        return dict(streaming=self.streaming, telemetry=self.snapshot(), activity_log=log,
+                    stdout=log if self.streaming else ('' if plain.lstrip().startswith('{') else plain),
+                    output=output.strip() or self.final_text or self.last_agent_text)
+
     def remaining(self, now, max_deadline):
         if now >= max_deadline: return 0, 'wall_clock'
         wait = min(0.2, max_deadline - now)
@@ -94,13 +105,25 @@ class CodexStream:
         return wait, None
 
     def feed(self, chunk):
-        if not self.seq and len(self.plain) < 65536:
+        if not self.streaming and len(self.plain) < 65536:
             self.plain.extend(chunk[:65536-len(self.plain)])
         parts = chunk.split(b'\n')
         for index, part in enumerate(parts):
             if len(self.pending) + len(part) > 8388608: self.skipping = True
             if not self.skipping: self.pending.extend(part)
             if index < len(parts) - 1: self.flush()
+
+    def remember(self, entries, key):
+        if key in entries: return False
+        entries[key] = None
+        if len(entries) > self.max_tracked: entries.pop(next(iter(entries)))
+        return True
+
+    def log_only(self, kind, at):
+        line = at + ' ' + kind
+        self.activity_lines.append(line)
+        self.log_size += len(line) + 1
+        while self.log_size > 65536: self.log_size -= len(self.activity_lines.popleft()) + 1
 
     def flush(self):
         raw = self.pending
@@ -115,21 +138,28 @@ class CodexStream:
             return
         if not isinstance(event, dict): return
         kind = event.get('type')
+        if not isinstance(kind, str): return
+        self.streaming = True
+        self.plain.clear()
         item = event.get('item')
         if not isinstance(item, dict): item = {}
         key, action = item.get('id'), item.get('type')
+        key = key[:128] if isinstance(key, str) else None
         before = self.phase, self.last_tool, len(self.open_tools)
         # Only fixed event and tool types may leave the supervisor as telemetry.
         if kind in ('thread.started', 'turn.started'):
+            self.turn_tokens = 0
             self.phase = 'thinking'
         elif kind == 'item.started':
-            if action in self.tools and isinstance(key, str):
-                if key not in self.open_tools: self.tool_calls += 1
-                self.open_tools.add(key)
+            if key is None: return
+            if action in self.tools:
+                if not self.remember(self.open_tools, key): return
+                self.tool_calls += 1
                 self.phase, self.last_tool = 'tool', action
                 kind += ' ' + action
+            elif not self.remember(self.seen_items, key): return
         elif kind == 'item.completed':
-            if isinstance(key, str): self.open_tools.discard(key)
+            self.open_tools.pop(key, None)
             self.steps += 1
             self.phase = 'tool' if self.open_tools else 'thinking'
             if action in self.tools or action in ('agent_message', 'reasoning'): kind += ' ' + action
@@ -142,20 +172,26 @@ class CodexStream:
             if action == 'reasoning': self.phase = 'thinking'
         elif kind == 'turn.completed':
             usage = event.get('usage')
+            increased = False
             if isinstance(usage, dict):
-                counts = [usage.get(k) for k in ('input_tokens', 'output_tokens')]
-                self.tokens = (self.tokens or 0) + sum(n for n in counts if type(n) is int and n >= 0)
+                counts = [usage.get(k) for k in ('input_tokens', 'output_tokens', 'total_tokens')]
+                counts = [n if type(n) is int and 0 <= n <= 9007199254740991 else None for n in counts]
+                used = counts[2] if counts[:2] == [None, None] else sum(n or 0 for n in counts[:2])
+                if used is not None and used >= self.turn_tokens:
+                    increased = used > self.turn_tokens
+                    self.tokens = (self.tokens or 0) + used - self.turn_tokens
+                    self.turn_tokens = used
+            if not increased and self.phase == 'responding' and not self.open_tools: return
             self.open_tools.clear()
             self.phase = 'responding'
-        elif kind not in ('error', 'turn.failed'):
+        elif kind in ('error', 'turn.failed'):
+            self.log_only(kind, timestamp())
             return
+        else: return
         self.seq += 1
         self.last_activity = time.monotonic()
         self.last_at = timestamp()
-        line = self.last_at + ' ' + kind
-        self.activity_lines.append(line)
-        self.log_size += len(line) + 1
-        while self.log_size > 65536: self.log_size -= len(self.activity_lines.popleft()) + 1
+        self.log_only(kind, self.last_at)
         if (self.last_sent is None or before != (self.phase, self.last_tool, len(self.open_tools))
                 or self.last_activity - self.last_sent >= 1):
             emit('telemetry', self.snapshot())
@@ -298,12 +334,7 @@ def run():
             result['stdout'] = stdout.read(limit).decode('utf-8', 'replace')
         else:
             stream.drain(p.stdout)
-            log = '\n'.join(stream.activity_lines)
-            plain = stream.plain.decode('utf-8', 'replace')
-            result['stdout'] = log or ('' if plain.lstrip().startswith('{') else plain)
-            result['output'] = read_output(out).strip() or stream.final_text or stream.last_agent_text
-            result['telemetry'] = stream.snapshot()
-            result['activity_log'] = log
+            result.update(stream.receipt(read_output(out)))
         return result
 
 os.mkdir(base,0o700)
@@ -352,6 +383,7 @@ interface WslReceipt {
   stdout?: string;
   stderr?: string;
   output?: string;
+  streaming?: boolean;
   activity_log?: string;
   telemetry?: unknown;
 }
@@ -450,11 +482,13 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
       result.timeoutKind = !result.timedOut ? null : kind === 'idle' || kind === 'tool_idle' ? kind : 'wall_clock';
       result.telemetry = readTelemetry(receipt.telemetry) ?? result.telemetry ?? null;
       result.activityLog = redactWslText(receipt.activity_log ?? '');
+      result.streaming = receipt.streaming === true;
     }
     result.exitCode = Number.isInteger(receipt.code) ? receipt.code : null;
     result.stdout = redactWslText(receipt.stdout ?? '');
     result.stderr = redactWslText(receipt.stderr ?? '');
-    result.rawOutput = redactWslText(receipt.output ?? '').trim() || result.stdout.trim();
+    result.rawOutput = redactWslText(receipt.output ?? '').trim();
+    if (!result.rawOutput && !result.streaming) result.rawOutput = result.stdout.trim();
     return result;
   } finally {
     clearTimeout(timer);

@@ -599,7 +599,7 @@ export const ruExtras: StrictLocaleCatalog<ExtraMessages, 'ru'> = {
   'workerPoolSettings.enableLabel': 'Включить эфемерный пул воркеров',
   'workerPoolSettings.enableHint': 'Позволяет полосам запускать параллельных изолированных воркеров в git worktree через start_workers. Выключение запрещает новые запуски, давая текущим воркерам спокойно завершиться.',
   'workerPoolSettings.maxConcurrentGlobal': 'Макс. воркеров всего',
-  'workerPoolSettings.defaultTimeoutSeconds': 'Макс. таймаут (сек)',
+  'workerPoolSettings.defaultTimeoutSeconds': 'Лимит времени по умолчанию (сек)',
   'workerPoolSettings.idleTimeoutSeconds': 'Таймаут тишины (сек)',
   'workerPoolSettings.toolIdleTimeoutSeconds': 'Таймаут тишины инструмента (сек)',
   'workerPoolSettings.spawnJitterMinMs': 'Джиттер старта мин. (мс)',

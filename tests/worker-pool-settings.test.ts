@@ -1453,7 +1453,7 @@ test('F5 & HTTP routes: GET/POST /api/worker-pool/settings, structured 503 shutd
     assert.equal(postRes.json().settings.discoveredProfiles.find((p: Profile) => p.id === '.codex-secondary').quota.state, 'restricted');
     assert.equal(ctx.state.activeSettingsOps, 0);
 
-    await sidecarAudit.start({
+    const startSecondAudit = () => sidecarAudit.start({
       conversationId: chat2.id,
       initiator: 'owner',
       request: {
@@ -1462,6 +1462,11 @@ test('F5 & HTTP routes: GET/POST /api/worker-pool/settings, structured 503 shutd
         profile: '.codex-secondary',
       },
     });
+    // The newly available slot cannot override the model restriction reported by settings.
+    await assert.rejects(startSecondAudit(), { status: 503 });
+    assert.equal(sidecarAudit.activeGlobalCount(), 1);
+    store.setProfileState('.codex-secondary', {});
+    await startSecondAudit();
     await waitFor(() => auditGates.length === 2);
 
     const conflictRes = makeMockRes();

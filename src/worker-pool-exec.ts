@@ -43,6 +43,7 @@ export interface WorkerEngineExecOutput {
   timeoutKind?: WorkerTimeoutKind | null;
   telemetry?: WorkerLiveTelemetry | null;
   activityLog?: string;
+  streaming?: boolean;
   aborted: boolean;
 }
 
@@ -204,6 +205,7 @@ export function runWorkerCli(params: Pick<WorkerEngineExecInput,
     let stderr = '';
     let timeoutKind: WorkerTimeoutKind | null = null;
     let idleTimer: NodeJS.Timeout | undefined;
+    let closeTimer: NodeJS.Timeout | undefined;
     let aborted = false;
     let settled = false;
     let lastSent: WorkerLiveTelemetry | undefined;
@@ -229,25 +231,40 @@ export function runWorkerCli(params: Pick<WorkerEngineExecInput,
       settled = true;
       clearTimeout(timer);
       clearTimeout(idleTimer);
+      clearTimeout(closeTimer);
       params.signal.removeEventListener('abort', onAbort);
       tracker.flush();
       params.onChild(null);
       resolve({
         rawOutput: tracker.extractFinalText(), stdout: tracker.diagnosticOutput(), stderr,
         exitCode, exitSignal, timedOut: timeoutKind !== null, timeoutKind, aborted,
-        telemetry: tracker.snapshot(), activityLog: tracker.formatActivityLog(),
+        telemetry: tracker.snapshot(), activityLog: tracker.formatActivityLog(), streaming: tracker.isStreaming(),
       });
     };
 
+    const teardown = async () => {
+      clearTimeout(timer);
+      clearTimeout(idleTimer);
+      await killWorkerProcessTree(child);
+      if (settled) return;
+      // Inherited stdio can keep 'close' pending after the process has exited.
+      closeTimer = setTimeout(() => {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(child.exitCode, child.signalCode);
+      }, 2000);
+    };
     const onAbort = () => {
+      if (settled || aborted || timeoutKind) return;
       aborted = true;
-      killWorkerProcessTree(child);
+      void teardown();
     };
 
     const expire = (kind: WorkerTimeoutKind) => {
       if (settled || aborted || timeoutKind) return;
       timeoutKind = kind;
-      killWorkerProcessTree(child);
+      void teardown();
     };
     const timer = setTimeout(() => expire('wall_clock'), params.timeoutMs);
     timer.unref?.();
@@ -288,29 +305,7 @@ export function runWorkerCli(params: Pick<WorkerEngineExecInput,
   });
 }
 
-function extractAgyResponseText(stdout: string): string {
-  const trimmed = stdout.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (typeof parsed?.response === 'string') return parsed.response.trim();
-    if (typeof parsed?.text === 'string') return parsed.text.trim();
-  } catch {}
-  return trimmed;
-}
-
-function extractClaudeResponseText(stdout: string): string {
-  const trimmed = stdout.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (typeof parsed?.result === 'string') return parsed.result.trim();
-    if (typeof parsed?.text === 'string') return parsed.text.trim();
-  } catch {}
-  return trimmed;
-}
-
-export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
+export function createDefaultWorkerExecutor(cfg: Config, start: CliLauncher = spawn): WorkerEngineExecutor {
   return async (input) => {
     if (input.wslDistro) return runWslWorker(input, cfg.workerPool);
     const tempDir = path.join(input.scratchRoot, 'tmp');
@@ -360,12 +355,12 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
         args,
         env,
         stdinText: input.prompt,
-      });
+      }, start);
       let fileText = '';
       try {
         if (fs.existsSync(outputFile)) fileText = fs.readFileSync(outputFile, 'utf8');
       } catch {}
-      return {...res, rawOutput: fileText.trim() || res.rawOutput || res.stdout.trim()};
+      return {...res, rawOutput: fileText.trim() || res.rawOutput};
     }
 
     if (input.engine === 'claude') {
@@ -398,14 +393,13 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
         input.model,
         ...(input.effort ? ['--effort', input.effort] : []),
       ];
-      const res = await runWorkerCli({
+      return runWorkerCli({
         ...input,
         bin: cfg.claude,
         args,
         env,
         stdinText: input.prompt,
-      });
-      return {...res, rawOutput: res.rawOutput || extractClaudeResponseText(res.stdout)};
+      }, start);
     }
 
     // Gemini (`agy --no-server --print`)
@@ -459,13 +453,12 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
       '--print',
       agyPromptArg,
     ];
-    const res = await runWorkerCli({
+    return runWorkerCli({
       ...input,
       bin: cfg.gemini,
       args,
       env,
       stdinText: '',
-    });
-    return {...res, rawOutput: res.rawOutput || extractAgyResponseText(res.stdout)};
+    }, start);
   };
 }

@@ -590,7 +590,7 @@ export const enExtras = {
   'workerPoolSettings.enableLabel': 'Enable ephemeral worker pool',
   'workerPoolSettings.enableHint': 'Allows lanes to run parallel isolated git worktree workers via start_workers. Turning it off blocks new launches while letting running workers finish.',
   'workerPoolSettings.maxConcurrentGlobal': 'Max concurrent workers',
-  'workerPoolSettings.defaultTimeoutSeconds': 'Max timeout (sec)',
+  'workerPoolSettings.defaultTimeoutSeconds': 'Default wall-clock timeout (sec)',
   'workerPoolSettings.idleTimeoutSeconds': 'Idle timeout (sec)',
   'workerPoolSettings.toolIdleTimeoutSeconds': 'Tool idle timeout (sec)',
   'workerPoolSettings.spawnJitterMinMs': 'Spawn jitter min (ms)',

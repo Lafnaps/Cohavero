@@ -8,6 +8,7 @@ export type ResourceChange = {
   catalog?: boolean;
   insights?: boolean;
   workspace?: boolean;
+  workers?: boolean;
   modelCatalog?: boolean;
   modelCatalogVersion?: number;
   taskIds?: string[];
@@ -89,6 +90,7 @@ export function resourceChanged(
       if (topic === 'conversations' && (change.list || change.catalog)) return true;
       if (topic === 'insights' && (change.insights || change.list || change.catalog)) return true;
       if (topic === 'workspace' && (change.workspace || change.list || change.catalog)) return true;
+      if (topic === 'workers' && change.workers) return true;
       if (topic === 'model_catalog' && change.modelCatalog) return true;
       if (topic.startsWith('chat:')) {
         const target = topic.slice(5);

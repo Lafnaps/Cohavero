@@ -7,7 +7,7 @@ import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {Capacity} from '../src/capacity.ts';
+import {Capacity, normalizeWindows} from '../src/capacity.ts';
 import {Store} from '../src/store.ts';
 import {sqliteStorageWritesEnabled} from '../src/content-storage.ts';
 import {createStorageReadStream} from '../src/storage-codec.ts';
@@ -99,7 +99,8 @@ function makeTestEnv() {
   ];
 
   const fakeCatalog: any = {
-    async readForEngineProfile(engine: string) {
+    async readForEngineProfile(engine: string, profile?: string) {
+      if (profiles.find((p) => p.id === profile)?.local) return {source: 'fallback', models: []};
       if (engine === 'codex') {
         return {
           source: 'codex_app_server',
@@ -345,13 +346,233 @@ test('resolveAuditTarget ranks auto, engine and model requests by quota and keep
     assert.equal((await resolve({model: 'Qwen Local'})).profile.id, local.id);
     delete pool.profiles![local.id];
     await assert.rejects(resolve({model: 'Qwen Local'}), {status: 400});
+    f.profiles.pop();
     pool.disallowedProfiles = ['.codex-work'];
     assert.equal((await resolve({engine: 'codex'})).profile.id, '.codex');
     observe('.codex', 100, 5);
     await assert.rejects(resolve({engine: 'codex'}), {status: 503});
-    assert.equal((await resolve({profile: '.codex-work'})).profile.id, '.codex-work');
+    await assert.rejects(resolve({profile: '.codex-work'}), {status: 503});
     pool.enabled = false;
-    assert.equal((await resolve({engine: 'codex'})).profile.id, '.codex');
+    await assert.rejects(resolve({profile: '.codex-work'}), {status: 503});
+    await assert.rejects(resolve({engine: 'codex'}), {status: 503});
+    pool.disallowedProfiles = [];
+    assert.equal((await resolve({engine: 'codex'})).profile.id, '.codex-work');
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+const geminiParent = {engine: 'gemini', profile: '.gemini', model: 'gemini-4-neon'} as const;
+const codexParent = {engine: 'codex', profile: '.codex', model: 'gpt-6.2-astra'} as const;
+
+test('pinned audits cannot bypass login, account, model, quota or snapshot restrictions', async () => {
+  const f = makeTestEnv();
+  try {
+    const {capacity, observe, pool} = setupAuditPool(f);
+    const id = '.codex';
+    const resolve = (model = 'GPT-6.2-Astra') => resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: geminiParent, requested: {profile: id, model},
+    });
+    const original = f.store.profileState(id);
+    assert.equal((await resolve()).profile.id, id);
+    f.profiles[0].hasLogin = false;
+    await assert.rejects(resolve(), {status: 503});
+    f.profiles[0].hasLogin = true;
+    for (const restriction of [
+      {authError: true}, {blockedUntil: Date.now() + 60_000},
+      {capacityNative: {ordinaryUsageAllowed: false}}, {modelUnavailable: true},
+    ]) {
+      f.store.setProfileState(id, {...original, ...restriction});
+      await assert.rejects(resolve(), {status: 503});
+    }
+    f.store.setProfileState(id, {...original, modelUnavailable: 'gpt-6.2-astra'});
+    await assert.rejects(resolve('astra'), {status: 503});
+    assert.equal((await resolve('GPT-5.4')).model, 'gpt-5.4');
+    f.store.setProfileState(id, original);
+    observe(id, 100, 4);
+    await assert.rejects(resolve(), {status: 503});
+    observe(id, 10, 4);
+    pool.disallowedProfiles = [' .codex '];
+    await assert.rejects(resolve(), {status: 503});
+    pool.disallowedProfiles = [];
+    capacity.error = 'last refresh failed';
+    await assert.rejects(resolve(), {status: 503});
+    capacity.error = null;
+    const refresh = capacity.refresh.bind(capacity);
+    capacity.refresh = () => {
+      capacity.refresh = refresh;
+      throw new Error('one failed refresh');
+    };
+    await assert.rejects(resolve(), {status: 503});
+    let attempts = 0;
+    capacity.refresh = () => {
+      if (++attempts === 1) throw new Error('incomplete snapshot across engines');
+      return true;
+    };
+    await assert.rejects(resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: geminiParent, requested: {model: 'auto'},
+    }), {status: 503});
+    assert.equal(attempts, 1);
+    capacity.refresh = refresh;
+    const account = capacity.account.bind(capacity);
+    capacity.account = (profile) => {
+      if (profile.id === '.codex-work') throw new Error('incomplete account snapshot');
+      return account(profile);
+    };
+    await assert.rejects(resolve(), {status: 503});
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+test('legacy audits skip blocked profiles with a disabled pool or no pool entries for the engine', async () => {
+  const f = makeTestEnv();
+  try {
+    const {capacity, observe, pool} = setupAuditPool(f);
+    const resolve = () => resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: geminiParent, requested: {engine: 'codex'},
+    });
+    for (const enabled of [false, true]) {
+      pool.enabled = enabled;
+      if (enabled) pool.profiles = {'.gemini': {engine: 'gemini', enabled: true, maxConcurrent: 2, weight: 20}};
+      observe('.codex', 10, 4);
+      assert.equal((await resolve()).profile.id, '.codex');
+      const state = f.store.profileState('.codex');
+      for (const restriction of [{authError: true}, {modelUnavailable: 'gpt-6.2-astra'}, {blockedUntil: Date.now() + 60_000}]) {
+        f.store.setProfileState('.codex', {...state, ...restriction});
+        assert.equal((await resolve()).profile.id, '.codex-work');
+      }
+      f.store.setProfileState('.codex', state);
+      observe('.codex', 100, 4);
+      assert.equal((await resolve()).profile.id, '.codex-work');
+      pool.disallowedProfiles = ['.codex-work'];
+      await assert.rejects(resolve(), {status: 503});
+      pool.disallowedProfiles = [];
+      capacity.error = 'snapshot unreadable';
+      await assert.rejects(resolve(), {status: 503});
+      capacity.error = null;
+    }
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+test('empty catalogs and profile models use the exact final audit fallback for quota and model checks', async () => {
+  const f = makeTestEnv();
+  try {
+    const capacity = new Capacity(f.cfg, f.store);
+    for (const [engine, model] of [
+      ['codex', 'gpt-6-astra'], ['gemini', 'gemini-4-neon'], ['claude', 'claude-opus-4-6'],
+    ] as const) {
+      const profile = {...f.profiles.find((p) => p.engine === engine)!, model: ''};
+      f.cfg.workerPool = {enabled: true, profiles: {
+        [profile.id]: {engine, enabled: true, maxConcurrent: 2, weight: 20, model: 'worker-only'},
+      }};
+      const resolve = (auto = false) => resolveAuditTarget({
+        cfg: f.cfg, allProfiles: [profile], capacity, store: f.store,
+        parentChat: engine === 'gemini' ? codexParent : geminiParent,
+        requested: auto ? {model: 'auto'} : {engine},
+      });
+      assert.equal((await resolve()).model, model);
+      assert.equal((await resolve(true)).model, model);
+      f.store.setProfileState(profile.id, {modelUnavailable: model});
+      await assert.rejects(resolve(), {status: 503});
+      await assert.rejects(resolve(true), {status: 503});
+      f.store.setProfileState(profile.id, {});
+      capacity.observeWindows(profile.id, normalizeWindows([{
+        Bucket: engine, Window: 'model', ScopeType: 'model', Scope: model,
+        UsedPercent: 100, CollectedAtUnixSeconds: Date.now() / 1000,
+      }]));
+      await assert.rejects(resolve(), {status: 503});
+    }
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+test('audits search each profile catalog and rank only compatible, canonical model IDs', async () => {
+  const f = makeTestEnv();
+  try {
+    const second = {...f.profiles[1], id: '.gemini-work'};
+    f.profiles.push(second);
+    f.cfg.workerPool = {enabled: true, profiles: {
+      '.gemini': {engine: 'gemini', enabled: true, maxConcurrent: 3, weight: 50},
+      [second.id]: {engine: 'gemini', enabled: true, maxConcurrent: 3, weight: 20},
+    }};
+    const capacity = new Capacity(f.cfg, f.store);
+    const catalog = f.fakeCatalog.readForEngineProfile;
+    let firstHasOpus = false;
+    f.fakeCatalog.readForEngineProfile = async (engine: string, id: string) => {
+      const result = await catalog(engine);
+      if (id === '.gemini' && !firstHasOpus) result.models = result.models.slice(0, 1);
+      if (id === second.id) result.models = [{id: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: []}];
+      return result;
+    };
+    const resolve = (requested: Parameters<typeof resolveAuditTarget>[0]['requested']) => resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: codexParent, requested,
+    });
+    const request = {engine: 'gemini', model: 'opus'} as const;
+    const compatible = await resolve(request);
+    assert.equal(compatible.profile.id, second.id);
+    assert.equal(compatible.model, 'claude-opus-4-6');
+    assert.equal(compatible.effort, '');
+    await assert.rejects(resolve({...request, profile: '.gemini'}), {status: 400});
+    await assert.rejects(resolve({engine: 'codex', model: 'gpt-not-in-catalog'}), {status: 400});
+    firstHasOpus = true;
+    assert.equal((await resolve(request)).model, 'claude-opus-5-5');
+    f.store.setProfileState('.gemini', {modelUnavailable: 'claude-opus-5-5'});
+    assert.equal((await resolve(request)).profile.id, second.id);
+    f.store.setProfileState(second.id, {modelUnavailable: 'claude-opus-4-6'});
+    await assert.rejects(resolve(request), {status: 503});
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+test('Gemini opus shorthand checks the third-party quota before selecting a profile', async () => {
+  const f = makeTestEnv();
+  try {
+    f.cfg.workerPool = {enabled: true, profiles: {
+      '.gemini': {engine: 'gemini', enabled: true, maxConcurrent: 3, weight: 50},
+    }};
+    const capacity = new Capacity(f.cfg, f.store);
+    const observe = (regular: number, thirdParty: number) => {
+      const now = Date.now() / 1000;
+      capacity.observeWindows('.gemini', normalizeWindows([
+        {Bucket: 'gemini', UsedPercent: regular, CollectedAtUnixSeconds: now},
+        {Bucket: 'gemini_3p', UsedPercent: thirdParty, CollectedAtUnixSeconds: now},
+      ]));
+    };
+    const resolve = (model: string, profile?: string) => resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: codexParent, requested: {engine: 'gemini', profile, model},
+    });
+    observe(100, 25);
+    assert.equal((await resolve('opus')).model, 'claude-opus-5-5');
+    assert.equal((await resolve('Claude Opus 5.5', '.gemini')).model, 'claude-opus-5-5');
+    await assert.rejects(resolve('neon'), {status: 503});
+    f.store.setProfileState('.gemini', {});
+    observe(20, 100);
+    await assert.rejects(resolve('opus'), {status: 503});
+    await assert.rejects(resolve('opus', '.gemini'), {status: 503});
+    assert.equal((await resolve('neon')).model, 'gemini-4-neon');
+    f.fakeCatalog.readForEngineProfile = async () => ({models: [{
+      id: 'opus', isAlias: true, resolvedModel: 'claude-opus-5-5', displayName: 'Opus', efforts: ['high'],
+    }]});
+    await assert.rejects(resolve('opus'), {status: 503});
+    f.store.setProfileState('.gemini', {});
+    assert.equal((await resolve('opus')).model, 'claude-opus-5-5');
+    f.store.setProfileState('.gemini', {modelUnavailable: 'claude-opus-5-5'});
+    await assert.rejects(resolve('opus'), {status: 503});
   } finally {
     f.store.close();
     fs.rmSync(f.root, {recursive: true, force: true});
@@ -390,6 +611,112 @@ test('SidecarAuditService combines worker and active audit loads without mutatin
     fs.rmSync(f.root, {recursive: true, force: true});
   }
 });
+
+function delayedAuditPool() {
+  const f = makeTestEnv();
+  const {capacity, pool, observe} = setupAuditPool(f);
+  const workerLoads = new Map<string, number>();
+  const lookups: string[] = [];
+  let releaseCatalog!: () => void;
+  const catalogGate = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+  let releaseEngine!: () => void;
+  const engineGate = new Promise<void>((resolve) => { releaseEngine = resolve; });
+  const read = f.fakeCatalog.readForEngineProfile;
+  f.fakeCatalog.readForEngineProfile = async (engine: string, id: string) => {
+    lookups.push(id);
+    await catalogGate;
+    return read(engine, id);
+  };
+  const svc = new SidecarAuditService({
+    cfg: f.cfg, store: f.store, workspaceMail: f.mail, ownerTasks: f.ownerTasks,
+    capacity, getActiveProfileLoads: () => new Map(workerLoads), allProfiles: () => [...f.profiles],
+    liveModelCatalog: f.fakeCatalog, maxConcurrentGlobal: 2,
+    isLaneStopped: () => false, isProjectStopped: () => false,
+    notify: () => {}, event: () => {}, triggerPump: () => {},
+    execEngine: async () => {
+      await engineGate;
+      return {rawOutput: '', stdout: '', stderr: '', exitCode: 0, exitSignal: null};
+    },
+  });
+  const start = (entity: string) => svc.start({
+    conversationId: f.createBoundLane({...geminiParent, entity}).id,
+    initiator: 'owner', request: {engine: 'codex', goal: 'Review changes'},
+  });
+  const close = async () => {
+    releaseCatalog();
+    releaseEngine();
+    await svc.shutdown();
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  };
+  return {f, pool, observe, workerLoads, lookups, releaseCatalog, start, close};
+}
+
+test('concurrent audit admissions balance profiles after both catalog lookups yield', async () => {
+  const h = delayedAuditPool();
+  try {
+    h.observe('.codex', 20, 21);
+    const starts = Promise.all([h.start('ConcurrentOne'), h.start('ConcurrentTwo')]);
+    assert.deepEqual(h.lookups.sort(), ['.codex', '.codex', '.codex-work', '.codex-work']);
+    h.releaseCatalog();
+    const receipts = await starts;
+    assert.deepEqual(receipts.map((r) => r.record.profile).sort(), ['.codex', '.codex-work']);
+    assert.deepEqual(h.f.store.db.prepare('SELECT profile FROM audit_runs ORDER BY profile').all().map((r) => r.profile),
+      ['.codex', '.codex-work']);
+  } finally {
+    await h.close();
+  }
+});
+
+for (const change of ['disable', 'remove', 'replace', 'remove all', 'discovery', 'worker load', 'quota', 'model'] as const) {
+  test(`audit admission rechecks live state during catalog lookup (${change})`, async () => {
+    const h = delayedAuditPool();
+    try {
+      const profiles = h.pool.profiles!;
+      if (change === 'replace') profiles['.codex'].enabled = false;
+      const start = h.start('ChangedDuringLookup');
+      assert.ok(h.lookups.includes('.codex-work'));
+      switch (change) {
+        case 'disable':
+          profiles['.codex-work'].enabled = false;
+          break;
+        case 'remove':
+          delete profiles['.codex-work'];
+          break;
+        case 'replace':
+          assert.deepEqual(h.lookups, ['.codex-work']);
+          h.f.cfg.workerPool = {...h.pool, profiles: {'.codex': {...profiles['.codex'], enabled: true}}};
+          break;
+        case 'remove all':
+          h.f.cfg.workerPool = {...h.pool, profiles: {}};
+          break;
+        case 'discovery':
+          h.f.profiles.pop();
+          break;
+        case 'worker load':
+          h.workerLoads.set('.codex-work', 3);
+          break;
+        case 'quota':
+          h.observe('.codex-work', 100, 4);
+          break;
+        case 'model':
+          h.f.store.setProfileState('.codex-work', {modelUnavailable: 'gpt-6.2-astra'});
+          break;
+      }
+      h.releaseCatalog();
+      if (change === 'remove all') {
+        await assert.rejects(start, {status: 503});
+        assert.equal(h.f.store.db.prepare('SELECT * FROM audit_runs').all().length, 0);
+      } else {
+        const {record} = await start;
+        assert.equal(record.profile, '.codex');
+        assert.equal(record.model, 'gpt-6.2-astra');
+      }
+    } finally {
+      await h.close();
+    }
+  });
+}
 
 test('G152-3: captureGitContext captures working-tree & last-commit diffs and checkGitCanary detects dirty edits', async () => {
   const f = makeTestEnv();

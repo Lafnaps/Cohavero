@@ -5,9 +5,14 @@ import {redactWorkerSecrets, type WorkerLiveTelemetry, type WorkerTelemetryPhase
 const LOG_BYTES = 64 * 1024;
 const MAX_TEXT = 1024 * 1024;
 const MAX_LINE = 8 * MAX_TEXT;
+const MAX_TRACKED = 256;
 const CODEX_TOOLS = new Set(['command_execution', 'tool_call', 'mcp_tool_call', 'file_change', 'web_search']);
 
 type Fields = Record<string, unknown>;
+
+function boundTracked<K>(entries: Set<K> | Map<K, unknown>): void {
+  if (entries.size > MAX_TRACKED) entries.delete(entries.keys().next().value!);
+}
 
 function fields(value: unknown): Fields {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
@@ -55,8 +60,11 @@ export class WorkerStreamTelemetryTracker {
   private finalAnswerText = '';
   private lastAgentMessageText = '';
   private accumulatedResponse = '';
-  private readonly openToolIds = new Set<string>();
-  private readonly stepTokens = new Map<number, number>();
+  private readonly openToolIds = new Map<string, string>();
+  private readonly stepTokens = new Map<number | string, number>();
+  private readonly seenResponseSteps = new Set<number>();
+  private readonly seenItemIds = new Set<string>();
+  private seenUserInput = false;
   private readonly eventLog: string[] = [];
   private logBytes = 0;
   private phase: WorkerTelemetryPhase = 'starting';
@@ -79,6 +87,10 @@ export class WorkerStreamTelemetryTracker {
 
   hasOpenTools(): boolean {
     return this.openToolIds.size > 0;
+  }
+
+  isStreaming(): boolean {
+    return this.streaming;
   }
 
   acceptsPlainOutput(): boolean {
@@ -120,7 +132,7 @@ export class WorkerStreamTelemetryTracker {
         this.streaming = true;
         this.fallback = '';
       } else if (!this.streaming && !line.startsWith('{')) {
-        this.record('plain output');
+        this.recordProgress('plain output');
       }
       return;
     }
@@ -132,28 +144,49 @@ export class WorkerStreamTelemetryTracker {
     }
     this.streaming = true;
     this.fallback = '';
-    if (label) this.record(label);
+    if (label === 'error' || label === 'turn.failed') this.logOnly(label);
+    else if (label) this.recordProgress(label);
   }
 
-  private record(label: string): void {
-    this.activitySeq++;
-    this.lastActivityAt = new Date().toISOString();
-    const line = this.lastActivityAt + ' ' + label;
+  private logOnly(label: string, at = new Date().toISOString()): void {
+    const line = at + ' ' + label;
     this.eventLog.push(line);
     this.logBytes += Buffer.byteLength(line) + 1;
     while (this.logBytes > LOG_BYTES) this.logBytes -= Buffer.byteLength(this.eventLog.shift()!) + 1;
+  }
+
+  private recordProgress(label: string): void {
+    this.activitySeq++;
+    this.lastActivityAt = new Date().toISOString();
+    this.logOnly(label, this.lastActivityAt);
     this.onActivity?.(this.snapshot());
   }
 
-  private openTool(id: string, label: string): void {
-    if (!this.openToolIds.has(id)) this.toolCalls++;
-    this.openToolIds.add(id);
+  // Keep the cumulative total even when old per-step high water marks expire.
+  private trackUsage(key: number | string, used: number | null): boolean {
+    if (used === null) return false;
+    const previous = this.stepTokens.get(key) ?? 0;
+    if (used < previous) return false;
+    this.tokens = (this.tokens ?? 0) + (used - previous);
+    this.stepTokens.set(key, used);
+    boundTracked(this.stepTokens);
+    return used > previous;
+  }
+
+  private openTool(id: string, label: string, allowRename = false): boolean {
+    id = id.slice(0, 128);
+    const previous = this.openToolIds.get(id);
+    if (previous !== undefined && (!allowRename || previous === label)) return false;
+    if (previous === undefined) this.toolCalls++;
+    this.openToolIds.set(id, label);
+    boundTracked(this.openToolIds);
     this.lastTool = label;
     this.phase = 'tool';
+    return true;
   }
 
   private closeTool(id: unknown): void {
-    if (typeof id === 'string') this.openToolIds.delete(id);
+    if (typeof id === 'string') this.openToolIds.delete(id.slice(0, 128));
     this.steps++;
     this.phase = this.hasOpenTools() ? 'tool' : 'thinking';
   }
@@ -164,14 +197,21 @@ export class WorkerStreamTelemetryTracker {
     switch (event.type) {
       case 'thread.started':
       case 'turn.started':
+        this.stepTokens.clear();
         this.phase = 'thinking';
         return event.type;
-      case 'item.started':
-        if (CODEX_TOOLS.has(kind) && typeof item.id === 'string') {
-          this.openTool(item.id, toolLabel(item.tool ?? kind));
+      case 'item.started': {
+        if (typeof item.id !== 'string') return null;
+        if (CODEX_TOOLS.has(kind)) {
+          if (!this.openTool(item.id, toolLabel(item.tool ?? kind))) return null;
           return 'item.started ' + this.lastTool;
         }
+        const id = item.id.slice(0, 128);
+        if (this.seenItemIds.has(id)) return null;
+        this.seenItemIds.add(id);
+        boundTracked(this.seenItemIds);
         return 'item.started';
+      }
       case 'item.completed': {
         this.closeTool(item.id);
         if (kind === 'agent_message' && typeof item.text === 'string' && item.text) {
@@ -185,8 +225,8 @@ export class WorkerStreamTelemetryTracker {
         return 'item.completed' + type + exit;
       }
       case 'turn.completed': {
-        const used = usageTokens(event.usage, false);
-        if (used !== null) this.tokens = (this.tokens ?? 0) + used;
+        const increased = this.trackUsage('turn', usageTokens(event.usage, false));
+        if (!increased && this.phase === 'responding' && !this.hasOpenTools()) return null;
         this.openToolIds.clear();
         this.phase = 'responding';
         return event.type;
@@ -215,17 +255,12 @@ export class WorkerStreamTelemetryTracker {
     if (event.event !== 'step_update') return null;
     const step = fields(event.step_update);
     const index = count(step.step_index);
-    const used = usageTokens(step.usage);
-    if (used !== null) {
-      // Multiple deltas can carry the same cumulative usage for one step.
-      this.tokens = (this.tokens ?? 0) + used - (index === null ? 0 : this.stepTokens.get(index) ?? 0);
-      if (index !== null) this.stepTokens.set(index, used);
-    }
+    const increased = this.trackUsage(index ?? -1, usageTokens(step.usage));
     if (step.step_type === 'tool' && index !== null) {
       const id = 'step:' + index;
       if (step.state === 'ACTIVE') {
         const info = fields(step.tool_info);
-        this.openTool(id, toolLabel(step.tool_name ?? info.name, info.parameters));
+        if (!this.openTool(id, toolLabel(step.tool_name ?? info.name, info.parameters), true)) return null;
         return 'tool ACTIVE ' + this.lastTool;
       }
       if (step.state === 'DONE') {
@@ -234,12 +269,23 @@ export class WorkerStreamTelemetryTracker {
       }
     }
     if (step.step_type === 'agent_response') {
-      this.steps++;
+      const newStep = index !== null && !this.seenResponseSteps.has(index);
+      if (newStep) {
+        this.seenResponseSteps.add(index);
+        boundTracked(this.seenResponseSteps);
+        this.steps++;
+      }
+      const delta = typeof step.text_delta === 'string' ? step.text_delta : '';
+      if (!delta && !increased && !newStep && this.phase === 'responding') return null;
       this.phase = 'responding';
-      if (typeof step.text_delta === 'string') this.accumulatedResponse += step.text_delta.slice(0, MAX_TEXT - this.accumulatedResponse.length);
+      this.accumulatedResponse += delta.slice(0, MAX_TEXT - this.accumulatedResponse.length);
       return 'agent_response';
     }
-    return step.step_type === 'user_input' ? 'user_input' : null;
+    if (step.step_type === 'user_input' && !this.seenUserInput) {
+      this.seenUserInput = true;
+      return 'user_input';
+    }
+    return null;
   }
 
   private claude(event: Fields): string | null {
@@ -257,25 +303,26 @@ export class WorkerStreamTelemetryTracker {
     if (event.type !== 'assistant' && event.type !== 'user') return null;
     const message = fields(event.message);
     const assistant = event.type === 'assistant';
-    if (assistant) {
-      const used = usageTokens(message.usage);
-      if (used !== null) this.tokens = (this.tokens ?? 0) + used;
-    }
-    let label = assistant ? 'assistant' : null;
+    const messageId = typeof message.id === 'string' ? message.id.slice(0, 128) : -1;
+    if (!assistant) this.stepTokens.delete(-1);
+    const increased = assistant && this.trackUsage(messageId, usageTokens(message.usage));
+    let label = null;
+    let duplicateTool = false;
     for (const raw of Array.isArray(message.content) ? message.content : []) {
       const block = fields(raw);
       if (assistant && block.type === 'tool_use' && typeof block.id === 'string') {
-        this.openTool(block.id, toolLabel(block.name, block.input));
-        label = 'tool_use ' + this.lastTool;
-      } else if (assistant && block.type === 'text' && typeof block.text === 'string') {
+        if (this.openTool(block.id, toolLabel(block.name, block.input))) label = 'tool_use ' + this.lastTool;
+        else duplicateTool = true;
+      } else if (assistant && block.type === 'text' && typeof block.text === 'string' && block.text) {
         this.lastAgentMessageText += block.text.slice(0, MAX_TEXT - this.lastAgentMessageText.length);
         this.phase = 'responding';
+        label ??= 'assistant';
       } else if (!assistant && block.type === 'tool_result') {
         this.closeTool(block.tool_use_id);
         label = 'tool_result';
       }
     }
-    return label;
+    return label ?? (increased && !duplicateTool ? 'assistant' : null);
   }
 
   extractFinalText(): string {
