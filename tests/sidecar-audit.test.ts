@@ -7,6 +7,7 @@ import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
+import {Capacity} from '../src/capacity.ts';
 import {Store} from '../src/store.ts';
 import {sqliteStorageWritesEnabled} from '../src/content-storage.ts';
 import {createStorageReadStream} from '../src/storage-codec.ts';
@@ -296,6 +297,95 @@ test('G152-2: resolveAuditTarget resolves auto cross-engine, human names across 
     assert.equal(orch.model, 'gemini-pro-orchestrator-neon');
     assert.equal(orch.effort, '');
   } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+function setupAuditPool(f: ReturnType<typeof makeTestEnv>) {
+  f.profiles.push({...f.profiles[0], id: '.codex-work', path: path.join(f.root, '.codex-work')});
+  f.cfg.workerPool = {
+    enabled: true, maxConcurrentGlobal: 1,
+    profiles: {
+      '.codex': {engine: 'codex', enabled: true, weight: 50, maxConcurrent: 3},
+      '.codex-work': {engine: 'codex', enabled: true, weight: 20, maxConcurrent: 3},
+    },
+  };
+  const capacity = new Capacity(f.cfg, f.store);
+  const now = Math.floor(Date.now() / 1000);
+  function observe(id: string, usedPercent: number, hours: number) {
+    capacity.observe(id, {
+      rateLimits: {secondary: {usedPercent, windowDurationMins: 10080, resetsAt: now + hours * 3600}},
+    });
+  }
+  observe('.codex', 5, 144);
+  observe('.codex-work', 20, 14);
+  return {capacity, observe, pool: f.cfg.workerPool};
+}
+
+test('resolveAuditTarget ranks auto, engine and model requests by quota and keeps explicit profiles', async () => {
+  const f = makeTestEnv();
+  try {
+    const {capacity, observe, pool} = setupAuditPool(f);
+    const resolve = (requested: Parameters<typeof resolveAuditTarget>[0]['requested']) => resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: {engine: 'gemini', profile: '.gemini', model: 'gemini-4-neon'}, requested,
+    });
+    for (const request of [{model: 'auto'}, {engine: 'codex'}, {model: 'GPT-6.2-Astra'}] as const) {
+      assert.equal((await resolve(request)).profile.id, '.codex-work');
+    }
+    assert.equal((await resolve({engine: 'claude'})).profile.id, '.claude');
+    const state = f.store.profileState('.codex-work');
+    f.store.setProfileState('.codex-work', {...state, modelUnavailable: 'gpt-6.2-astra'});
+    assert.equal((await resolve({model: 'GPT-6.2-Astra'})).profile.id, '.codex');
+    f.store.setProfileState('.codex-work', state);
+    const local = {...f.profiles[0], id: '.codex-local', model: 'qwen-local', local: true};
+    f.profiles.push(local);
+    pool.profiles![local.id] = {engine: 'codex', enabled: true, weight: 1, maxConcurrent: 1};
+    assert.equal((await resolve({model: 'Qwen Local'})).profile.id, local.id);
+    delete pool.profiles![local.id];
+    await assert.rejects(resolve({model: 'Qwen Local'}), {status: 400});
+    pool.disallowedProfiles = ['.codex-work'];
+    assert.equal((await resolve({engine: 'codex'})).profile.id, '.codex');
+    observe('.codex', 100, 5);
+    await assert.rejects(resolve({engine: 'codex'}), {status: 503});
+    assert.equal((await resolve({profile: '.codex-work'})).profile.id, '.codex-work');
+    pool.enabled = false;
+    assert.equal((await resolve({engine: 'codex'})).profile.id, '.codex');
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+test('SidecarAuditService combines worker and active audit loads without mutating the worker snapshot', async () => {
+  const f = makeTestEnv();
+  const {capacity, observe} = setupAuditPool(f);
+  observe('.codex', 20, 54);
+  const workerLoads = new Map([['.codex-work', 1]]);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const svc = new SidecarAuditService({
+    cfg: f.cfg, store: f.store, workspaceMail: f.mail, ownerTasks: f.ownerTasks,
+    capacity, getActiveProfileLoads: () => workerLoads, allProfiles: () => f.profiles,
+    isLaneStopped: () => false, isProjectStopped: () => false,
+    notify: () => {}, event: () => {}, triggerPump: () => {},
+    execEngine: async () => {
+      await gate;
+      return {rawOutput: '', stdout: '', stderr: '', exitCode: 0, exitSignal: null};
+    },
+  });
+  try {
+    const start = (entity: string) => svc.start({
+      conversationId: f.createBoundLane({entity, engine: 'gemini', profile: '.gemini', model: 'gemini-4-neon'}).id,
+      initiator: 'owner', request: {engine: 'codex', goal: 'Review changes'},
+    });
+    assert.equal((await start('ReviewOne')).record.profile, '.codex');
+    assert.equal((await start('ReviewTwo')).record.profile, '.codex-work');
+    assert.deepEqual([...workerLoads], [['.codex-work', 1]]);
+  } finally {
+    release();
+    await svc.shutdown();
     f.store.close();
     fs.rmSync(f.root, {recursive: true, force: true});
   }

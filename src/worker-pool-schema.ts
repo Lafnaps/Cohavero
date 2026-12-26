@@ -65,6 +65,19 @@ export type WorkerBatchStatus =
 export type WorkerWorkspaceMode = 'worktree' | 'read_only';
 export type WorkerWakeMode = 'all' | 'each';
 export type WorkerWakeState = 'none' | 'pending' | 'delivered' | 'skipped';
+export type WorkerTelemetryPhase = 'starting' | 'thinking' | 'tool' | 'responding';
+export type WorkerTimeoutKind = 'idle' | 'tool_idle' | 'wall_clock';
+
+export interface WorkerLiveTelemetry {
+  phase: WorkerTelemetryPhase;
+  lastActivityAt: string;
+  activitySeq: number;
+  steps: number;
+  toolCalls: number;
+  openTools: number;
+  lastTool: string | null;
+  tokens: number | null;
+}
 
 export interface StartWorkerItemRequest extends WorkerContextInput {
   linkIgnoredDirs?: string[];
@@ -83,6 +96,7 @@ export interface StartWorkerItemRequest extends WorkerContextInput {
   allowedPaths?: string[];
   verifyCommand?: string;
   timeoutSeconds?: number;
+  idleTimeoutSeconds?: number;
 }
 
 export interface StartWorkersBatchRequest {
@@ -162,6 +176,7 @@ export interface WorkerBatchRecord {
 }
 
 export interface WorkerCardItemSummary {
+  telemetry?: WorkerLiveTelemetry | null;
   workerId: string;
   label: string;
   workspace: WorkerWorkspaceMode;
@@ -210,7 +225,7 @@ export interface ActiveWorkerPoolSummary {
 }
 
 export interface ActiveWorker extends Pick<WorkerCardItemSummary,
-  'workerId' | 'label' | 'workspace' | 'status' | 'engine' | 'profile' | 'model' | 'errorMessage' | 'startedAt' | 'finishedAt'> {
+  'workerId' | 'label' | 'workspace' | 'status' | 'engine' | 'profile' | 'model' | 'errorMessage' | 'startedAt' | 'finishedAt' | 'telemetry'> {
   effort: string;
   wslDistro: string | null;
   createdAt: string;
@@ -248,6 +263,12 @@ export const DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL = 12;
 export const DEFAULT_WORKER_TIMEOUT_SECONDS = 900;
 export const MIN_WORKER_TIMEOUT_SECONDS = 60;
 export const MAX_WORKER_TIMEOUT_SECONDS = 3600;
+export const DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS = 240;
+export const MIN_WORKER_IDLE_TIMEOUT_SECONDS = 30;
+export const MAX_WORKER_IDLE_TIMEOUT_SECONDS = 1800;
+export const DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS = 480;
+export const MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS = 60;
+export const MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS = 1800;
 export const DEFAULT_SPAWN_JITTER_MIN_MS = 1000;
 export const DEFAULT_SPAWN_JITTER_MAX_MS = 3000;
 export const MAX_WORKER_ALLOWED_PATHS = 64;
@@ -408,6 +429,7 @@ export interface NormalizedWorkerItemRequest extends WorkerContextInput {
   verifyCommand: string | null;
   timeoutSeconds: number;
   timeoutSecondsExplicit: boolean;
+  idleTimeoutSeconds?: number;
 }
 
 export interface NormalizedWorkersBatchRequest {
@@ -597,6 +619,15 @@ export function normalizeStartWorkersRequest(
         {status: 400, code: 'WORKER_REQUEST_INVALID'});
     }
 
+    const idleTimeout = item.idleTimeoutSeconds;
+    if (idleTimeout !== undefined && (!Number.isSafeInteger(idleTimeout) ||
+        idleTimeout < MIN_WORKER_IDLE_TIMEOUT_SECONDS || idleTimeout > MAX_WORKER_IDLE_TIMEOUT_SECONDS)) {
+      const range = `${MIN_WORKER_IDLE_TIMEOUT_SECONDS} and ${MAX_WORKER_IDLE_TIMEOUT_SECONDS}`;
+      throw Object.assign(new Error(`workers[${idx}].idleTimeoutSeconds must be an integer between ${range}`), {
+        status: 400, code: 'WORKER_REQUEST_INVALID',
+      });
+    }
+
     let timeoutSeconds = defaultTimeoutSeconds;
     let timeoutSecondsExplicit = false;
     if (item.timeoutSeconds !== undefined) {
@@ -634,6 +665,7 @@ export function normalizeStartWorkersRequest(
       ...(linkIgnoredDirs.length && {linkIgnoredDirs}),
       ...(wslDistro && {wslDistro}),
       ...(verifyTimeout !== undefined && {verifyTimeoutSeconds: verifyTimeout}),
+      ...(idleTimeout !== undefined && {idleTimeoutSeconds: idleTimeout}),
       timeoutSeconds,
       timeoutSecondsExplicit,
     };
@@ -670,6 +702,7 @@ export function normalizeStartWorkersRequest(
       ...(w.linkIgnoredDirs?.length && {linkIgnoredDirs: w.linkIgnoredDirs}),
       wslDistro: w.wslDistro,
       verifyTimeoutSeconds: w.verifyTimeoutSeconds,
+      idleTimeoutSeconds: w.idleTimeoutSeconds,
       ...normalizeWorkerContext(w),
       timeoutSeconds: w.timeoutSecondsExplicit ? w.timeoutSeconds : null,
     })),
@@ -696,7 +729,8 @@ export function computeLegacyWorkerBatchHash(
   normalized: NormalizedWorkersBatchRequest,
   storedTimeouts: readonly number[],
 ): string | null {
-  if (normalized.workers.some(w => w.linkIgnoredDirs?.length || w.wslDistro || w.verifyTimeoutSeconds !== undefined)) return null;
+  if (normalized.workers.some(w => w.linkIgnoredDirs?.length || w.wslDistro ||
+      w.verifyTimeoutSeconds !== undefined || w.idleTimeoutSeconds !== undefined)) return null;
   if (storedTimeouts.length !== normalized.workers.length) return null;
   const legacyWorkers = normalized.workers.map((w, idx) => ({
     label: w.label,

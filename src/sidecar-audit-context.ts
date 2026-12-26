@@ -3,11 +3,14 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
+import type {Capacity} from './capacity.ts';
 import type {Config} from './config.ts';
+import type {Store} from './store.ts';
 import type {Conversation, Engine, Profile} from './types.ts';
 import type {LiveModelCatalogService} from './live-model-catalog.ts';
 import type {ModelCatalogEntry} from './model-catalog-helpers.ts';
 import {profileCanAttempt} from './gemini-profiles.ts';
+import {getWorkerPoolConfig, selectPreferredProfileForAudit} from './worker-pool-scheduler.ts';
 import {
   AUDIT_VERDICT_JSON_SCHEMA,
   type SidecarGitCanaryStatus,
@@ -441,6 +444,9 @@ function matchModelInEntries(entries: ModelCatalogEntry[], query: string): Model
 export async function resolveAuditTarget(params: {
   cfg: Config;
   allProfiles: Profile[];
+  capacity?: Capacity;
+  store?: Pick<Store, 'profileState'>;
+  activeByProfile?: ReadonlyMap<string, number>;
   liveModelCatalog?: LiveModelCatalogService;
   parentChat: Pick<Conversation, 'engine' | 'profile' | 'model'>;
   requested: Pick<StartSidecarAuditRequest, 'engine' | 'profile' | 'model' | 'effort'>;
@@ -470,6 +476,50 @@ export async function resolveAuditTarget(params: {
     explicitEngine = p.engine;
   }
 
+  const pool = reqProfileId ? null : getWorkerPoolConfig(cfg);
+  const disallowed = new Set(pool?.disallowedProfiles?.map((id) => id.trim()));
+  const poolEngines = new Set(
+    Object.entries(pool?.profiles ?? {})
+      .filter(([id, entry]) => entry.enabled && !disallowed.has(id))
+      .map(([, entry]) => entry.engine),
+  );
+  const allowedProfiles = allProfiles.filter((p) => !disallowed.has(p.id));
+  const requestedModel = modelQuery.toLowerCase() === 'auto' ? '' : modelQuery;
+  function pickProfile(engine: Engine, model: string): Profile | undefined {
+    if (reqProfileId) return preferredProfileForEngine(allProfiles, engine, reqProfileId);
+    // A configured engine with only blocked candidates must not fall through to a blocked profile.
+    if (poolEngines.has(engine)) {
+      return selectPreferredProfileForAudit({
+        cfg, allProfiles, engine, requestedModel: model,
+        capacity: params.capacity, store: params.store, activeByProfile: params.activeByProfile,
+      });
+    }
+    return preferredProfileForEngine(allowedProfiles, engine);
+  }
+
+  async function catalogTarget(engine: Engine, query = requestedModel) {
+    const profile = pickProfile(engine, query);
+    if (!profile) return;
+    const entries = await readSafeCatalogModels(liveModelCatalog, engine, profile.id);
+    const entry = query
+      ? matchModelInEntries(entries, query)
+      : entries.find((m) => m.id === profile.model) || entries.find((m) => m.isDefault) || entries[0];
+    // Display names and catalog defaults can resolve to a different model-specific quota bucket.
+    const model = entry?.id || query || profile.model;
+    const scoredModel = query || pool?.profiles?.[profile.id]?.model || profile.model;
+    if (!reqProfileId && poolEngines.has(engine) && model && model !== scoredModel) {
+      const selected = pickProfile(engine, model);
+      if (!selected) return;
+      if (selected.id !== profile.id) {
+        const catalog = await readSafeCatalogModels(liveModelCatalog, engine, selected.id);
+        const exact = catalog.find((m) => m.id === model);
+        if (catalog.length && !exact) return;
+        return {profile: selected, entry: exact ?? entry, model, hasCatalog: catalog.length > 0};
+      }
+    }
+    return {profile, entry, model, hasCatalog: entries.length > 0};
+  }
+
   // Case A: Auto cross-engine (no explicit engine and no modelQuery, or modelQuery === 'auto')
   if (!explicitEngine && (!modelQuery || modelQuery.toLowerCase() === 'auto')) {
     const crossOrder: Engine[] =
@@ -480,14 +530,10 @@ export async function resolveAuditTarget(params: {
           : ['codex', 'gemini'];
     for (const eng of crossOrder) {
       if (!executableConfigured(cfg, eng)) continue;
-      const prof = preferredProfileForEngine(allProfiles, eng);
-      if (!prof) continue;
-      const entries = await readSafeCatalogModels(liveModelCatalog, eng, prof.id);
-      const chosenEntry =
-        entries.find((m) => m.id === prof.model) ||
-        entries.find((m) => m.isDefault) ||
-        entries[0];
-      const modelId = chosenEntry?.id || prof.model || (eng === 'gemini' ? 'gemini-4-neon' : eng === 'codex' ? 'gpt-6-astra' : 'claude-opus-4-6');
+      const target = await catalogTarget(eng);
+      if (!target) continue;
+      const {profile: prof, entry: chosenEntry} = target;
+      const modelId = target.model || (eng === 'gemini' ? 'gemini-4-neon' : eng === 'codex' ? 'gpt-6-astra' : 'claude-opus-4-6');
       return {
         engine: eng,
         profile: prof,
@@ -508,25 +554,21 @@ export async function resolveAuditTarget(params: {
     if (!executableConfigured(cfg, explicitEngine)) {
       throw Object.assign(new Error(`Audit engine ${explicitEngine} is not configured.`), {status: 503});
     }
-    const prof = preferredProfileForEngine(allProfiles, explicitEngine, reqProfileId);
-    if (!prof) {
+    const target = await catalogTarget(explicitEngine);
+    if (!target) {
       // Special convenience: if user asked for Claude model (e.g. Claude Opus 5.5) and native Claude has no login,
       // check whether .gemini catalog advertises it!
       if (explicitEngine === 'claude' && !reqProfileId && executableConfigured(cfg, 'gemini')) {
-        const gemProf = preferredProfileForEngine(allProfiles, 'gemini');
-        if (gemProf) {
-          const gemEntries = await readSafeCatalogModels(liveModelCatalog, 'gemini', gemProf.id);
-          const matched = matchModelInEntries(gemEntries, modelQuery || 'claude-opus');
-          if (matched) {
-            return {
-              engine: 'gemini',
-              profile: gemProf,
-              model: matched.id,
-              modelLabel: (matched.displayName || matched.id).trim(),
-              effort: pickEffortForEntry(matched, gemProf, reqEffort),
-              sameEngine: parentChat.engine === 'gemini' && parentChat.model === matched.id,
-            };
-          }
+        const gem = await catalogTarget('gemini', modelQuery || 'claude-opus');
+        if (gem?.entry) {
+          return {
+            engine: 'gemini',
+            profile: gem.profile,
+            model: gem.entry.id,
+            modelLabel: (gem.entry.displayName || gem.entry.id).trim(),
+            effort: pickEffortForEntry(gem.entry, gem.profile, reqEffort),
+            sameEngine: parentChat.engine === 'gemini' && parentChat.model === gem.entry.id,
+          };
         }
       }
       throw Object.assign(
@@ -538,31 +580,14 @@ export async function resolveAuditTarget(params: {
         {status: 503},
       );
     }
-    const entries = await readSafeCatalogModels(liveModelCatalog, explicitEngine, prof.id);
-    let chosenEntry: ModelCatalogEntry | undefined;
-    if (modelQuery && modelQuery.toLowerCase() !== 'auto') {
-      chosenEntry = matchModelInEntries(entries, modelQuery);
-      if (!chosenEntry) {
-        // Accept exact ID if catalog unavailable or fallback; otherwise fail clearly for unknown Gemini models
-        if (entries.length > 0 && explicitEngine === 'gemini') {
-          throw Object.assign(
-            new Error(`Model "${modelQuery}" was not found in the ${explicitEngine} (${prof.id}) catalog.`),
-            {status: 400},
-          );
-        }
-        return {
-          engine: explicitEngine,
-          profile: prof,
-          model: modelQuery,
-          modelLabel: modelQuery,
-          effort: pickEffortForEntry(undefined, prof, reqEffort),
-          sameEngine: explicitEngine === parentChat.engine && modelQuery === parentChat.model,
-        };
-      }
-    } else {
-      chosenEntry = entries.find((m) => m.id === prof.model) || entries.find((m) => m.isDefault) || entries[0];
+    const {profile: prof, entry: chosenEntry} = target;
+    if (requestedModel && !chosenEntry && target.hasCatalog && explicitEngine === 'gemini') {
+      throw Object.assign(
+        new Error(`Model "${modelQuery}" was not found in the ${explicitEngine} (${prof.id}) catalog.`),
+        {status: 400},
+      );
     }
-    const modelId = chosenEntry?.id || prof.model || modelQuery;
+    const modelId = target.model || modelQuery;
     if (!modelId) {
       throw Object.assign(new Error(`Could not determine a model for profile ${prof.id}.`), {status: 400});
     }
@@ -601,12 +626,12 @@ export async function resolveAuditTarget(params: {
     engineSearchOrder.sort((a, b) => (a === 'gemini' ? -1 : b === 'gemini' ? 1 : 0));
   }
 
+  const fallbackProfiles = new Map<Engine, Profile>();
   for (const eng of engineSearchOrder) {
     if (!executableConfigured(cfg, eng)) continue;
-    const prof = preferredProfileForEngine(allProfiles, eng);
-    if (!prof) continue;
-    const entries = await readSafeCatalogModels(liveModelCatalog, eng, prof.id);
-    const matched = matchModelInEntries(entries, modelQuery);
+    const target = await catalogTarget(eng);
+    if (!target) continue;
+    const {profile: prof, entry: matched} = target;
     if (matched) {
       return {
         engine: eng,
@@ -618,9 +643,22 @@ export async function resolveAuditTarget(params: {
       };
     }
     // Check profile's own configured model (including local Codex profiles like qwen-local/glm-local)
-    const directProf = allProfiles.find(
+    const direct = allowedProfiles.filter(
       (p) => p.engine === eng && profileCanAttempt(p) && p.model && normKey(p.model) === nk,
     );
+    if (!direct.length) {
+      fallbackProfiles.set(eng, prof);
+      continue;
+    }
+    let directProf: Profile | undefined = direct[0];
+    if (pool && poolEngines.has(eng)) {
+      // Limit candidates to direct matches, retaining all accounts for shared quota checks.
+      const ids = new Set(direct.map((p) => p.id));
+      const profiles = Object.fromEntries(Object.entries(pool.profiles ?? {}).filter(([id]) => ids.has(id)));
+      directProf = selectPreferredProfileForAudit({
+        ...params, cfg: {workerPool: {...pool, profiles}}, engine: eng, requestedModel: direct[0].model,
+      });
+    }
     if (directProf) {
       return {
         engine: eng,
@@ -648,7 +686,7 @@ export async function resolveAuditTarget(params: {
           ? 'gemini'
           : null;
   if (inferredEngine && executableConfigured(cfg, inferredEngine)) {
-    const prof = preferredProfileForEngine(allProfiles, inferredEngine);
+    const prof = fallbackProfiles.get(inferredEngine);
     if (prof) {
       return {
         engine: inferredEngine,

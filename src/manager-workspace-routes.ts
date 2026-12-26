@@ -1292,6 +1292,8 @@ export async function handleManagerWorkspaceRoute(
   if (req.method === "GET" && url.pathname === "/api/worker-pool/settings") {
     const snap = readWorkerPoolSettingsSnapshot({
       cfg,
+      capacity,
+      store,
       allProfiles: () => (ctx.allProfiles ? ctx.allProfiles() : profiles(cfg)),
       workerPool: ctx.workerPool,
       sidecarAudit: ctx.sidecarAudit,
@@ -1325,6 +1327,8 @@ export async function handleManagerWorkspaceRoute(
       const updated = await applyWorkerPoolSettingsUpdate(
         {
           cfg,
+          capacity,
+          store,
           allProfiles: () => (ctx.allProfiles ? ctx.allProfiles() : profiles(cfg)),
           workerPool: ctx.workerPool,
           sidecarAudit: ctx.sidecarAudit,

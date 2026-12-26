@@ -10,6 +10,10 @@ import {
   isWslDistro,
   DEFAULT_SPAWN_JITTER_MAX_MS,
   DEFAULT_SPAWN_JITTER_MIN_MS,
+  MIN_WORKER_IDLE_TIMEOUT_SECONDS,
+  MAX_WORKER_IDLE_TIMEOUT_SECONDS,
+  MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
+  MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
 } from './worker-pool-schema.ts';
 export interface BackupNativeSource {
   hostId: string;
@@ -40,6 +44,8 @@ export interface WorkerPoolConfig {
   enabled: boolean;
   maxConcurrentGlobal?: number;
   defaultTimeoutSeconds?: number;
+  idleTimeoutSeconds?: number;
+  toolIdleTimeoutSeconds?: number;
   spawnJitterMinMs?: number;
   spawnJitterMaxMs?: number;
   profiles?: Record<string, WorkerPoolProfileConfig>;
@@ -169,6 +175,8 @@ const WORKER_POOL_ALLOWED_KEYS = new Set([
   'wslCodexPath',
   'maxConcurrentGlobal',
   'defaultTimeoutSeconds',
+  'idleTimeoutSeconds',
+  'toolIdleTimeoutSeconds',
   'spawnJitterMinMs',
   'spawnJitterMaxMs',
   'profiles',
@@ -230,6 +238,19 @@ export function validateWorkerPoolConfig(
     (!Number.isSafeInteger(wp.defaultTimeoutSeconds) || wp.defaultTimeoutSeconds < 60 || wp.defaultTimeoutSeconds > 3600)
   ) {
     throw Error('workerPool.defaultTimeoutSeconds must be an integer between 60 and 3600');
+  }
+  for (const [key, min, max] of [
+    ['idleTimeoutSeconds', MIN_WORKER_IDLE_TIMEOUT_SECONDS, MAX_WORKER_IDLE_TIMEOUT_SECONDS],
+    ['toolIdleTimeoutSeconds', MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS, MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS],
+  ] as const) {
+    const seconds = wp[key];
+    if (seconds !== undefined && (!Number.isSafeInteger(seconds) || seconds < min || seconds > max)) {
+      throw Error(`workerPool.${key} must be an integer between ${min} and ${max}`);
+    }
+  }
+  if (wp.idleTimeoutSeconds !== undefined && wp.toolIdleTimeoutSeconds !== undefined &&
+      wp.toolIdleTimeoutSeconds < wp.idleTimeoutSeconds) {
+    throw Error('workerPool.toolIdleTimeoutSeconds cannot be less than workerPool.idleTimeoutSeconds');
   }
   if (
     wp.spawnJitterMinMs !== undefined &&
@@ -351,6 +372,8 @@ export function validateWorkerPoolConfig(
     wslCodexPath: binary,
     ...(wp.maxConcurrentGlobal !== undefined ? { maxConcurrentGlobal: wp.maxConcurrentGlobal } : {}),
     ...(wp.defaultTimeoutSeconds !== undefined ? { defaultTimeoutSeconds: wp.defaultTimeoutSeconds } : {}),
+    ...(wp.idleTimeoutSeconds !== undefined && { idleTimeoutSeconds: wp.idleTimeoutSeconds }),
+    ...(wp.toolIdleTimeoutSeconds !== undefined && { toolIdleTimeoutSeconds: wp.toolIdleTimeoutSeconds }),
     ...(wp.spawnJitterMinMs !== undefined ? { spawnJitterMinMs: wp.spawnJitterMinMs } : {}),
     ...(wp.spawnJitterMaxMs !== undefined ? { spawnJitterMaxMs: wp.spawnJitterMaxMs } : {}),
     ...(normalizedProfiles !== undefined ? { profiles: normalizedProfiles } : {}),

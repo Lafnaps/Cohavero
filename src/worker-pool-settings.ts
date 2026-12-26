@@ -17,10 +17,13 @@ import {
   type WorkerPoolProfileConfig,
 } from './config.ts';
 import { profileCanAttempt } from './gemini-profiles.ts';
+import type { Capacity } from './capacity.ts';
+import type { Store } from './store.ts';
 import type { Engine, Profile } from './types.ts';
 import type { SidecarAuditService } from './sidecar-audit.ts';
 import { assertNoReparseInChain } from './storage-routing.ts';
 import type { WorkerPoolService } from './worker-pool.ts';
+import { inspectWorkerPoolProfileQuotas, type ProfileQuotaSchedulingSummary } from './worker-pool-scheduler.ts';
 import {
   DEFAULT_WSL_CODEX_PATH,
   DEFAULT_SPAWN_JITTER_MAX_MS,
@@ -41,6 +44,7 @@ export interface DiscoveredWorkerProfile {
   label: string | null;
   model: string;
   effort: string;
+  quota?: ProfileQuotaSchedulingSummary | null;
 }
 
 export interface NormalizedWorkerPoolSettings {
@@ -87,6 +91,8 @@ export interface WorkerPoolSettingsSnapshot {
 export interface WorkerPoolSettingsDeps {
   cfg: Config;
   allProfiles: () => Profile[];
+  capacity?: Capacity;
+  store?: Pick<Store, 'profileState'>;
   workerPool?: WorkerPoolService;
   sidecarAudit?: SidecarAuditService;
   notify?: (id: string, list?: boolean, catalog?: boolean) => void;
@@ -362,8 +368,11 @@ export function readWorkerPoolSettingsSnapshot(deps: WorkerPoolSettingsDeps): Wo
 
   let discoveredProfiles: DiscoveredWorkerProfile[] = [];
   try {
-    discoveredProfiles = deps
-      .allProfiles()
+    const allProfiles = deps.allProfiles();
+    const quotas = deps.capacity
+      ? inspectWorkerPoolProfileQuotas({ cfg: deps.cfg, allProfiles, capacity: deps.capacity, store: deps.store })
+      : undefined;
+    discoveredProfiles = allProfiles
       .map((p) => {
         const authStatus: ProfileAuthStatus =
           p.authStatus === 'unknown'
@@ -381,6 +390,7 @@ export function readWorkerPoolSettingsSnapshot(deps: WorkerPoolSettingsDeps): Wo
           label: p.label ?? null,
           model: p.model || '',
           effort: p.effort || '',
+          ...(quotas ? { quota: quotas[p.id] } : {}),
         };
       })
       .sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));

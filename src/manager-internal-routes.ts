@@ -1101,6 +1101,7 @@ export async function handleManagerInternalRoute(
                   skills: data.skills,
                   kbRefs: data.kbRefs,
                   timeoutSeconds: data.timeoutSeconds,
+                  idleTimeoutSeconds: data.idleTimeoutSeconds,
                 },
               ],
             }

@@ -9,7 +9,7 @@ import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {validateWorkerPoolConfig} from '../src/config.ts';
 import {normalizeStartWorkersRequest, computeLegacyWorkerBatchHash} from '../src/worker-pool-schema.ts';
-import {assertWslAllowed, runWslWorker, runWslVerify, winPathToWslPath, wslCleanupScript} from '../src/worker-pool-wsl.ts';
+import {assertWslAllowed, runWslWorker, runWslVerify, winPathToWslPath, wslCleanupScript, wslCodexStreamScript} from '../src/worker-pool-wsl.ts';
 import type {WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
 
 const pool = {enabled: true, allowedWslDistros: ['dev.1', 'ci-2'], wslCodexPath: '/opt/cli/codex'};
@@ -133,6 +133,113 @@ test('Codex uses a private pipe, LF prompt, explicit sandbox and mandatory clean
     await assert.rejects(runWslWorker({...input, workerId: '../other'}, pool, mock.spawn), /worker ID/);
     await assert.rejects(runWslWorker(input, pool, mockLauncher(false, false).spawn), /cleanup/);
   });
+});
+
+test('WSL Codex separates split telemetry frames from wrapped and legacy receipts', async () => {
+  await withProfile(async input => {
+    const marker = 'aB7C'.repeat(6);
+    for (const kind of ['idle', 'tool_idle', 'wall_clock', null]) {
+      const data = {
+        phase: kind === 'tool_idle' ? 'tool' : 'thinking', openTools: kind === 'tool_idle' ? 1 : 0,
+        activitySeq: 4, steps: 2, toolCalls: 1, tokens: 22, lastActivityAt: new Date().toISOString(),
+        lastTool: 'command_execution',
+      };
+      const receipt = {
+        code: kind ? -15 : 0, timeout: !!kind, timeout_kind: kind,
+        output: 'partial text', stdout: 'events', stderr: '', telemetry: data, activity_log: 'tool Bearer ' + marker,
+      };
+      const mock = mockLauncher(false, true, kind ? {event: 'receipt', data: receipt} : receipt);
+      const seen: unknown[] = [];
+      const result = await runWslWorker({...input, idleTimeoutMs: 200, toolIdleTimeoutMs: 600,
+        onTelemetry: t => seen.push(t)}, pool, (file, args, options) => {
+        const encoded = /b64decode\('([^']+)'\)/.exec(args.at(-1)!)![1];
+        const supervisor = Buffer.from(encoded, 'base64').toString();
+        assert.ok(supervisor.includes("'exec','--json'"));
+        assert.ok(supervisor.includes('subprocess.PIPE'));
+        assert.ok(supervisor.lastIndexOf('cleanup(base)') < supervisor.indexOf("emit('receipt'"));
+        const child = mock.spawn(file, args, options);
+        const stdout = child.stdout as PassThrough;
+        const frame = JSON.stringify({event: 'telemetry', data: {...data, lastTool: 'dir/auth.json', command: marker}});
+        stdout.write(frame.slice(0, 15));
+        stdout.write(frame.slice(15) + '\r\n' + JSON.stringify({event: 'telemetry', data}) + '\n');
+        return child;
+      });
+      const header = JSON.parse(mock.read()[0]);
+      assert.equal(header.idle_ms, 200);
+      assert.equal(header.tool_idle_ms, 600);
+      assert.deepEqual(seen, [{...data, lastTool: null}, data]);
+      assert.equal(result.timedOut, !!kind);
+      assert.equal(result.timeoutKind, kind);
+      assert.equal(result.stdout, 'events');
+      assert.equal(result.rawOutput, 'partial text');
+      assert.deepEqual(result.telemetry, data);
+      assert.equal(result.activityLog, 'tool Bearer [REDACTED]');
+    }
+  });
+});
+
+test('a telemetry frame alone cannot confirm WSL cleanup', async () => {
+  await withProfile(async input => {
+    const mock = mockLauncher(false, true, {event: 'telemetry', data: {}});
+    await assert.rejects(runWslWorker(input, pool, mock.spawn), /cleanup/);
+  });
+});
+
+test('WSL host gives Codex 15 seconds to return its cleanup receipt before closing the control pipe', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  await withProfile(async input => {
+    const mock = mockLauncher(true);
+    let control!: PassThrough;
+    const pending = runWslWorker(input, pool, (file, args, options) => {
+      const child = mock.spawn(file, args, options);
+      control = child.stdin as PassThrough;
+      return child;
+    });
+    t.mock.timers.tick(input.timeoutMs + 14999);
+    assert.equal(control.writableEnded, false);
+    t.mock.timers.tick(1);
+    assert.equal(control.writableEnded, true);
+    const result = await pending;
+    assert.equal(result.timedOut, true);
+    assert.equal(result.timeoutKind, 'wall_clock');
+  });
+});
+
+test('WSL supervisor parses partial Codex bytes, emits safe snapshots and selects both deadlines', () => {
+  const python = process.env.AW_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const check = String.raw`
+import io, json, sys, time
+${wslCodexStreamScript}
+frames = io.BytesIO()
+class Output:
+    buffer = frames
+    def flush(self): pass
+sys.stdout = Output()
+stream = CodexStream(dict(ms=10000, idle_ms=1000, tool_idle_ms=3000))
+stream.feed(b'{"type":"thread.started"}\r\n{"type":"item.st')
+stream.feed(b'arted","item":{"id":"a","type":"command_execution","command":"do-not-emit"}}\n')
+now = stream.last_activity
+assert stream.remaining(now + 2, now + 10)[1] is None
+assert stream.remaining(now + 3, now + 10)[1] == 'tool_idle'
+assert stream.remaining(now + 3, now + 3)[1] == 'wall_clock'
+assert stream.snapshot()['openTools'] == 1
+stream.feed(b'{"type":"item.completed","item":{"id":"a","type":"command_execution"}}\n')
+assert stream.remaining(stream.last_activity + 1.5, now + 10)[1] == 'idle'
+stream.feed(b'{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}\n')
+assert stream.last_agent_text == 'partial'
+stream.feed(b'{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"done"}}\n')
+stream.feed(b'{"type":"turn.completed","usage":{"input_tokens":8,"output_tokens":5}}')
+stream.flush()
+assert stream.final_text == 'done' and stream.tokens == 13 and stream.steps == 3
+events = [json.loads(line) for line in frames.getvalue().splitlines()]
+assert all(e['event'] == 'telemetry' for e in events)
+assert [e['data']['phase'] for e in events][:4] == ['thinking', 'tool', 'thinking', 'responding']
+assert b'do-not-emit' not in frames.getvalue() and b'partial' not in frames.getvalue()
+assert 'do-not-emit' not in '\n'.join(stream.activity_lines)
+stream.feed(b'{"type":"error"}\n' * 3000)
+assert len('\n'.join(stream.activity_lines).encode()) <= 65536
+`;
+  execFileSync(python, ['-I', '-c', check], {windowsHide: true, stdio: ['ignore', 'ignore', 'inherit']});
 });
 
 test('WSL verification strips CR, receives no profile and waits for Linux cleanup on cancel and timeout', async () => {

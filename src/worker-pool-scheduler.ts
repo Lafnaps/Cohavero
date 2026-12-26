@@ -3,7 +3,9 @@ import {
   evaluateWindows,
   groupKey,
   mergeWindows,
+  relevantWindows,
   sharedPermission,
+  windowFresh,
   type Capacity,
   type QuotaWindow,
 } from './capacity.ts';
@@ -32,6 +34,34 @@ export interface WorkerPoolQuotaView {
   blockedUntil: number;
   ordinaryUsageAllowed: boolean | null;
   modelUnavailable: boolean;
+  plan?: string | null;
+  longRemaining?: number | null;
+  longResetAt?: number | null;
+  longDurationMinutes?: number | null;
+  shortRemaining?: number | null;
+  shortResetAt?: number | null;
+}
+
+export interface ProfileQuotaSchedulingSummary {
+  plan: string | null;
+  state: WorkerPoolQuotaView['state'];
+  remainingPercent: number | null;
+  resetAt: number | null;
+  fiveHourRemainingPercent: number | null;
+  fiveHourResetAt: number | null;
+  effectiveMaxConcurrent: number;
+  configuredMaxConcurrent: number;
+  burnRatePerHour: number | null;
+  windowResetsSoon: boolean;
+}
+
+interface ProfileSchedulingContext {
+  cfg: Pick<Config, 'workerPool'>;
+  allProfiles: readonly Profile[];
+  capacity?: Capacity;
+  store?: Pick<Store, 'profileState'>;
+  activeByProfile?: ReadonlyMap<string, number>;
+  now?: number;
 }
 
 export type WorkerScheduleOutcome =
@@ -45,6 +75,42 @@ const DEFAULT_MODEL_BY_ENGINE: Record<Engine, string> = {
   claude: 'claude-sonnet-4-5',
 };
 
+const DEFAULT_LONG_WINDOW_HOURS = 168;
+const SOON_RESET_THRESHOLD_HOURS = 2;
+
+export function computeProfileScheduleMetrics(params: {
+  weight: number;
+  maxConcurrent: number;
+  activeCount: number;
+  quota: WorkerPoolQuotaView;
+  now: number;
+}) {
+  const {weight, maxConcurrent, activeCount, quota, now} = params;
+  const windowDurationHours = Math.max(2, (quota.longDurationMinutes ?? DEFAULT_LONG_WINDOW_HOURS * 60) / 60);
+  let effectiveHoursLeft = windowDurationHours;
+  let windowResetsSoon = false;
+  if (quota.longResetAt && quota.longResetAt > now) {
+    const rawHoursLeft = (quota.longResetAt - now) / 3_600_000;
+    // OD-080: Treat a nearly expired window as refreshed since a long run may cross the reset.
+    windowResetsSoon = rawHoursLeft < SOON_RESET_THRESHOLD_HOURS;
+    if (!windowResetsSoon) effectiveHoursLeft = Math.min(windowDurationHours, Math.max(2, rawHoursLeft));
+  }
+
+  const remFraction = Math.min(1, Math.max(0, (quota.longRemaining ?? 100) / 100));
+  const burnRatePerHour = (weight * remFraction) / effectiveHoursLeft;
+  let fiveHourFactor = quota.state === 'low' ? 0.5 : 1;
+  if (quota.shortRemaining != null) {
+    fiveHourFactor = quota.shortRemaining <= 10 ? 0.25 : quota.shortRemaining <= 20 ? 0.5 : 1;
+  }
+
+  let effectiveMaxConcurrent = maxConcurrent;
+  if (quota.state !== 'unknown' && quota.state !== 'local' && quota.remaining !== null && quota.remaining < 16) {
+    effectiveMaxConcurrent = Math.min(maxConcurrent, Math.max(1, Math.floor(quota.remaining / 4)));
+  }
+  const score = (burnRatePerHour / (activeCount + 1)) * fiveHourFactor;
+  return {score, burnRatePerHour, effectiveHoursLeft, effectiveMaxConcurrent, fiveHourFactor, windowResetsSoon};
+}
+
 function defaultEffortFor(poolEntry: WorkerPoolProfileConfig, profile: Profile, requestedEffort: string): string {
   if (requestedEffort) return requestedEffort;
   if (poolEntry.effort) return poolEntry.effort;
@@ -52,11 +118,11 @@ function defaultEffortFor(poolEntry: WorkerPoolProfileConfig, profile: Profile, 
   return 'high';
 }
 
-function defaultModelFor(poolEntry: WorkerPoolProfileConfig, profile: Profile, requestedModel: string): string {
+function defaultModelFor(poolEntry: WorkerPoolProfileConfig | undefined, profile: Profile, requestedModel: string): string {
   if (requestedModel) return requestedModel;
-  if (poolEntry.model) return poolEntry.model;
+  if (poolEntry?.model) return poolEntry.model;
   if (profile.model) return profile.model;
-  return DEFAULT_MODEL_BY_ENGINE[poolEntry.engine];
+  return DEFAULT_MODEL_BY_ENGINE[profile.engine];
 }
 
 export function getWorkerPoolConfig(cfg: Pick<Config, 'workerPool'>): WorkerPoolConfig | null {
@@ -81,6 +147,40 @@ function profileIsUsable(profile: Profile): boolean {
   return Boolean(profile.hasLogin);
 }
 
+function readQuotaAccounts({capacity, allProfiles}: ProfileSchedulingContext) {
+  const accounts: ReturnType<Capacity['account']>[] = [];
+  const snapshotFailedEngines = new Set<Engine>();
+  // Read siblings independently. A failed read can hide a block on an alias of the same engine.
+  if (capacity) {
+    for (const profile of allProfiles) {
+      try {
+        accounts.push(capacity.account(profile));
+      } catch {
+        snapshotFailedEngines.add(profile.engine);
+      }
+    }
+  }
+  return {accounts, snapshotFailedEngines};
+}
+
+function quotaWindowDetails(windows: QuotaWindow[], profile: Profile, targetModel: string, now: number) {
+  const fresh = relevantWindows(windows, profile.engine, targetModel).filter((w) => windowFresh(w, now));
+  const earliestReset = (a: QuotaWindow, b: QuotaWindow) =>
+    (a.resetAt ?? Number.MAX_SAFE_INTEGER) - (b.resetAt ?? Number.MAX_SAFE_INTEGER);
+  // The longest window wins, including when all observed windows are shorter than a day.
+  const long = fresh.sort((a, b) => (b.duration ?? 0) - (a.duration ?? 0) || earliestReset(a, b))[0];
+  const short = fresh
+    .filter((w) => w.duration !== null && w.duration > 0 && w.duration <= 360)
+    .sort((a, b) => b.used! - a.used! || earliestReset(a, b))[0];
+  return {
+    longRemaining: long ? 100 - long.used! : null,
+    longResetAt: long?.resetAt ?? null,
+    longDurationMinutes: long?.duration ?? null,
+    shortRemaining: short ? 100 - short.used! : null,
+    shortResetAt: short?.resetAt ?? null,
+  };
+}
+
 /**
  * Evaluates a candidate profile against BOTH runtime profile state (`blockedUntil`, `modelUnavailable`)
  * and `Capacity` quota windows for the ACTUAL target model (including aliased account groups),
@@ -95,10 +195,13 @@ function evaluateProfileQuotaForModel(params: {
 }): WorkerPoolQuotaView {
   const {profile, targetModel, accounts, store, now} = params;
   const rawState = store ? store.profileState(profile.id) || {} : {};
+  const acc = accounts.find((a) => a.id === profile.id);
+  const plan = typeof acc?.plan === 'string' && acc.plan.trim() ? acc.plan.trim() : null;
   const modelUnavailable =
     rawState.modelUnavailable === true || rawState.modelUnavailable === targetModel;
   if (modelUnavailable) {
     return {
+      plan,
       state: 'restricted',
       remaining: null,
       blockedUntil: 0,
@@ -107,10 +210,10 @@ function evaluateProfileQuotaForModel(params: {
     };
   }
 
-  const acc = accounts.find((a) => a.id === profile.id);
   if (!acc) {
     const stateDue = Number(rawState.blockedUntil || 0);
     return {
+      plan,
       state: stateDue > now ? 'exhausted' : 'unknown',
       remaining: null,
       blockedUntil: stateDue > now ? stateDue : 0,
@@ -121,6 +224,7 @@ function evaluateProfileQuotaForModel(params: {
 
   if (acc.authError) {
     return {
+      plan,
       state: 'auth',
       remaining: null,
       blockedUntil: 0,
@@ -133,6 +237,7 @@ function evaluateProfileQuotaForModel(params: {
   const permission = sharedPermission(aliases);
   if (permission?.ordinaryUsageAllowed === false) {
     return {
+      plan,
       state: 'restricted',
       remaining: null,
       blockedUntil: 0,
@@ -146,6 +251,7 @@ function evaluateProfileQuotaForModel(params: {
     [] as QuotaWindow[],
   );
   const q = evaluateWindows(groupWindows, profile.engine, targetModel, now);
+  const details = quotaWindowDetails(groupWindows, profile, targetModel, now);
 
   // Mirror manager-dispatch-loop.ts: clear a runtime quota block ONLY when fresh quota observation
   // collected AFTER quotaFailedAt proves the window is no longer exhausted.
@@ -168,6 +274,8 @@ function evaluateProfileQuotaForModel(params: {
   const due = Math.max(q.blockedUntil || 0, ...aliases.map(effectiveStateBlockedUntil));
   if (due > now) {
     return {
+      plan,
+      ...details,
       state: 'exhausted',
       remaining: q.remaining,
       blockedUntil: due,
@@ -186,12 +294,62 @@ function evaluateProfileQuotaForModel(params: {
         : 'available';
 
   return {
+    plan,
+    ...details,
     state,
     remaining: q.remaining,
     blockedUntil: 0,
     ordinaryUsageAllowed: permission?.ordinaryUsageAllowed ?? null,
     modelUnavailable: false,
   };
+}
+
+export function inspectWorkerPoolProfileQuotas(
+  params: ProfileSchedulingContext,
+): Record<string, ProfileQuotaSchedulingSummary> {
+  const now = params.now ?? Date.now();
+  const {accounts, snapshotFailedEngines} = readQuotaAccounts(params);
+  const configured = params.cfg.workerPool?.profiles;
+  const summaries: Record<string, ProfileQuotaSchedulingSummary> = Object.create(null);
+  for (const profile of params.allProfiles) {
+    const entry = configured && Object.hasOwn(configured, profile.id) ? configured[profile.id] : undefined;
+    const maxConcurrent = entry?.maxConcurrent ?? 3;
+    let quota: WorkerPoolQuotaView;
+    try {
+      quota = evaluateProfileQuotaForModel({
+        profile,
+        targetModel: defaultModelFor(entry, profile, ''),
+        accounts,
+        store: params.store,
+        now,
+      });
+      if (snapshotFailedEngines.has(profile.engine) && (quota.state === 'available' || quota.state === 'low')) {
+        quota = {...quota, state: 'unknown', remaining: null};
+      }
+    } catch {
+      quota = {state: 'unknown', remaining: null, blockedUntil: 0, ordinaryUsageAllowed: null, modelUnavailable: false};
+    }
+    const metrics = computeProfileScheduleMetrics({
+      weight: entry?.weight ?? 20,
+      maxConcurrent,
+      activeCount: params.activeByProfile?.get(profile.id) ?? 0,
+      quota,
+      now,
+    });
+    summaries[profile.id] = {
+      plan: quota.plan ?? null,
+      state: quota.state,
+      remainingPercent: quota.longRemaining ?? quota.remaining,
+      resetAt: quota.longResetAt ?? null,
+      fiveHourRemainingPercent: quota.shortRemaining ?? null,
+      fiveHourResetAt: quota.shortResetAt ?? null,
+      effectiveMaxConcurrent: metrics.effectiveMaxConcurrent,
+      configuredMaxConcurrent: maxConcurrent,
+      burnRatePerHour: entry && quota.state !== 'unknown' && quota.longRemaining != null ? metrics.burnRatePerHour : null,
+      windowResetsSoon: metrics.windowResetsSoon,
+    };
+  }
+  return summaries;
 }
 
 /**
@@ -289,27 +447,18 @@ export function validateWorkerPoolRequestEligibility(params: {
   return {ok: true, engines: [...new Set(matching.map(([, entry]) => entry.engine))]};
 }
 
-/**
- * Weighted least-loaded profile selector (`weight / (activeCount + 1)`) strictly constrained
- * to `workerPool.profiles` (excluding `disallowedProfiles`), per-profile `maxConcurrent`,
- * `maxConcurrentGlobal`, runtime `profileState` (`blockedUntil` / `modelUnavailable`), and
- * live `Capacity` quota windows for the resolved target model.
- */
-export function selectWorkerTarget(params: {
-  cfg: Pick<Config, 'workerPool'>;
-  allProfiles: readonly Profile[];
-  capacity?: Capacity;
-  store?: Pick<Store, 'profileState'>;
-  activeByProfile: ReadonlyMap<string, number>;
-  activeGlobalCount: number;
+interface PoolTargetRequest extends ProfileSchedulingContext {
   requestedEngine: Engine | 'auto';
   requestedProfile: string;
   requestedModel: string;
   requestedEffort: string;
   contextEngines?: ReadonlySet<Engine>;
-  now?: number;
+}
+
+export function selectWorkerTarget(params: PoolTargetRequest & {
+  activeByProfile: ReadonlyMap<string, number>;
+  activeGlobalCount: number;
 }): WorkerScheduleOutcome {
-  const now = params.now ?? Date.now();
   const poolCfg = getWorkerPoolConfig(params.cfg);
   if (!poolCfg) {
     return {
@@ -324,13 +473,37 @@ export function selectWorkerTarget(params: {
   if (params.activeGlobalCount >= maxGlobal) {
     return {kind: 'busy', reason: `Global worker concurrency limit (${maxGlobal}) reached.`};
   }
+  return selectPoolTarget(poolCfg, params, 'worker');
+}
 
+export function selectPreferredProfileForAudit(params: ProfileSchedulingContext & {
+  engine: Engine;
+  requestedModel?: string;
+}): Profile | undefined {
+  const poolCfg = getWorkerPoolConfig(params.cfg);
+  if (!poolCfg || !Object.values(poolCfg.profiles ?? {}).some((e) => e.enabled && e.engine === params.engine)) {
+    return undefined;
+  }
+  const outcome = selectPoolTarget(poolCfg, {
+    ...params,
+    requestedEngine: params.engine,
+    requestedProfile: 'auto',
+    requestedModel: params.requestedModel ?? '',
+    requestedEffort: '',
+  }, 'audit');
+  return outcome.kind === 'selected' ? outcome.target.profile : undefined;
+}
+
+function selectPoolTarget(
+  poolCfg: WorkerPoolConfig,
+  params: PoolTargetRequest,
+  mode: 'worker' | 'audit',
+): WorkerScheduleOutcome {
+  const now = params.now ?? Date.now();
   const disallowed = new Set((poolCfg.disallowedProfiles || []).map((p) => p.trim()));
   const configured = poolCfg.profiles || {};
   const profileMap = new Map(params.allProfiles.map((p) => [p.id, p]));
 
-  let accounts: any[] = [];
-  const snapshotFailedEngines = new Set<Engine>();
   let snapshotRefreshFailed = false;
   if (params.capacity) {
     try {
@@ -338,17 +511,8 @@ export function selectWorkerTarget(params: {
     } catch {
       snapshotRefreshFailed = true;
     }
-    // F3 (P1-04): Read each profile individually so an error on a sibling profile NEVER
-    // wipes out already-loaded restrictions on other profiles, and fail closed (busy) if
-    // any profile sharing a candidate's engine failed to read (group aliases may hold blocks).
-    for (const p of params.allProfiles) {
-      try {
-        accounts.push(params.capacity.account(p));
-      } catch {
-        snapshotFailedEngines.add(p.engine);
-      }
-    }
   }
+  const {accounts, snapshotFailedEngines} = readQuotaAccounts(params);
 
   const entries =
     params.requestedProfile && params.requestedProfile !== 'auto'
@@ -359,11 +523,13 @@ export function selectWorkerTarget(params: {
     order: number;
     target: ResolvedWorkerTarget;
     score: number;
+    effectiveHoursLeft: number;
     activeCount: number;
     remaining: number;
   }
 
   const candidates: ScoredCandidate[] = [];
+  const auditFallbacks: ScoredCandidate[] = [];
   let sawAtCapacity = false;
   let sawIncompleteSnapshot = false;
   const blockedReasons: string[] = [];
@@ -428,19 +594,26 @@ export function selectWorkerTarget(params: {
       continue;
     }
 
-    const activeCount = params.activeByProfile.get(pid) || 0;
-    if (activeCount >= entry.maxConcurrent) {
+    const activeCount = params.activeByProfile?.get(pid) ?? 0;
+    const metrics = computeProfileScheduleMetrics({
+      weight: entry.weight,
+      maxConcurrent: entry.maxConcurrent,
+      activeCount,
+      quota,
+      now,
+    });
+    const atCapacity = activeCount >= metrics.effectiveMaxConcurrent;
+    if (atCapacity && mode === 'worker') {
       sawAtCapacity = true;
       continue;
     }
 
-    // Weighted least-loaded score: weight / (activeCount + 1), mildly penalizing low quota
-    const quotaFactor = quota.state === 'low' ? 0.5 : 1;
-    const score = (entry.weight / (activeCount + 1)) * quotaFactor;
-
-    candidates.push({
+    // Audits have their own global limit. Prefer spare worker slots, but do not require one.
+    const eligible = atCapacity ? auditFallbacks : candidates;
+    eligible.push({
       order,
-      score,
+      score: metrics.score,
+      effectiveHoursLeft: metrics.effectiveHoursLeft,
       activeCount,
       remaining: quota.remaining ?? 100,
       target: {
@@ -455,16 +628,18 @@ export function selectWorkerTarget(params: {
     });
   }
 
-  if (candidates.length > 0) {
-    candidates.sort(
+  const ranked = candidates.length ? candidates : auditFallbacks;
+  if (ranked.length > 0) {
+    ranked.sort(
       (a, b) =>
         b.score - a.score ||
+        a.effectiveHoursLeft - b.effectiveHoursLeft ||
         b.remaining - a.remaining ||
         a.activeCount - b.activeCount ||
         b.target.weight - a.target.weight ||
         a.order - b.order,
     );
-    return {kind: 'selected', target: candidates[0].target};
+    return {kind: 'selected', target: ranked[0].target};
   }
 
   if (sawAtCapacity || sawIncompleteSnapshot) {

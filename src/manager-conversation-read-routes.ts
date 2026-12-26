@@ -359,7 +359,7 @@ export async function handleConversationReadRoute(
     const messageView = chatDelta.page(
       id,
       bounded ? (page as ReturnType<typeof messageWindow>).windowKey : Number(url.searchParams.get('from') || 0),
-      pageMessages,
+      ctx.workerPool ? ctx.workerPool.overlayLiveTelemetryOnMessages(pageMessages) : pageMessages,
       url.searchParams.get('since') || '',
     );
     const liveAgent = lanes.getAgent(id);
@@ -500,7 +500,7 @@ export async function handleConversationReadRoute(
           }
         : {}),
       ...store.executionSettings.detail(c, lanes.getAgent(id)),
-      messages,
+      messages: ctx.workerPool ? ctx.workerPool.overlayLiveTelemetryOnMessages(messages) : messages,
       attachments: files,
       pendingRequests: lanes.pendingRequestIds(id),
       activity:

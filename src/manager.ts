@@ -603,6 +603,8 @@ store.selfContinueAdmission = (m) => {
 const sidecarAudit = new SidecarAuditService({
   cfg,
   store,
+  capacity,
+  getActiveProfileLoads: () => new Map(Object.entries(ctx.workerPool?.getRuntimeStats().activeByProfile ?? {})),
   workspaceMail,
   ownerTasks,
   liveModelCatalog,

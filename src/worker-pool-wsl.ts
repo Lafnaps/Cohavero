@@ -4,7 +4,8 @@ import {spawn, type ChildProcess} from 'node:child_process';
 import type {WorkerPoolConfig} from './config.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
 import type {WorkerEngineExecInput, WorkerEngineExecOutput} from './worker-pool-exec.ts';
-import {DEFAULT_WSL_CODEX_PATH, isWslDistro, redactWorkerSecrets, type WorkerVerifyResult} from './worker-pool-schema.ts';
+import {DEFAULT_WSL_CODEX_PATH, isWslDistro, redactWorkerSecrets, type WorkerLiveTelemetry, type WorkerVerifyResult} from './worker-pool-schema.ts';
+import {sanitizeTelemetryLabel} from './worker-stream-telemetry.ts';
 
 export function winPathToWslPath(value: string): string {
   if (typeof value !== 'string' || !/^[A-Za-z]:[\\/]/.test(value) || /[\x00-\x1f\x7f:]/.test(value.slice(2))) {
@@ -46,10 +47,152 @@ def cleanup(base):
     shutil.rmtree(base)
 `;
 
+export const wslCodexStreamScript = String.raw`
+from collections import deque
+from datetime import datetime, timezone
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+def emit(event, data):
+    frame = json.dumps(dict(event=event, data=data), ensure_ascii=False)
+    sys.stdout.buffer.write(frame.encode('utf-8', 'replace') + b'\n')
+    sys.stdout.buffer.flush()
+
+class CodexStream:
+    tools = ('command_execution', 'tool_call', 'mcp_tool_call', 'file_change', 'web_search')
+
+    def __init__(self, job):
+        self.idle_sec = job.get('idle_ms', job['ms']) / 1000
+        self.tool_idle_sec = max(self.idle_sec, job.get('tool_idle_ms', job['ms']) / 1000)
+        self.last_activity = time.monotonic()
+        self.last_at = timestamp()
+        self.last_sent = None
+        self.open_tools = set()
+        self.seq = self.steps = self.tool_calls = 0
+        self.tokens = self.last_tool = None
+        self.phase = 'starting'
+        self.final_text = self.last_agent_text = ''
+        self.activity_lines = deque()
+        self.log_size = 0
+        self.plain = bytearray()
+        self.pending = bytearray()
+        self.skipping = False
+
+    def snapshot(self):
+        return dict(phase=self.phase, lastActivityAt=self.last_at, activitySeq=self.seq, steps=self.steps,
+                    toolCalls=self.tool_calls, openTools=len(self.open_tools), lastTool=self.last_tool, tokens=self.tokens)
+
+    def remaining(self, now, max_deadline):
+        if now >= max_deadline: return 0, 'wall_clock'
+        wait = min(0.2, max_deadline - now)
+        if self.idle_sec > 0:
+            limit = self.tool_idle_sec if self.open_tools else self.idle_sec
+            idle_left = limit - (now - self.last_activity)
+            if idle_left <= 0: return 0, 'tool_idle' if self.open_tools else 'idle'
+            wait = min(wait, idle_left)
+        return wait, None
+
+    def feed(self, chunk):
+        if not self.seq and len(self.plain) < 65536:
+            self.plain.extend(chunk[:65536-len(self.plain)])
+        parts = chunk.split(b'\n')
+        for index, part in enumerate(parts):
+            if len(self.pending) + len(part) > 8388608: self.skipping = True
+            if not self.skipping: self.pending.extend(part)
+            if index < len(parts) - 1: self.flush()
+
+    def flush(self):
+        raw = self.pending
+        self.pending = bytearray()
+        if self.skipping:
+            self.skipping = False
+            return
+        if not raw.strip(): return
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(event, dict): return
+        kind = event.get('type')
+        item = event.get('item')
+        if not isinstance(item, dict): item = {}
+        key, action = item.get('id'), item.get('type')
+        before = self.phase, self.last_tool, len(self.open_tools)
+        # Only fixed event and tool types may leave the supervisor as telemetry.
+        if kind in ('thread.started', 'turn.started'):
+            self.phase = 'thinking'
+        elif kind == 'item.started':
+            if action in self.tools and isinstance(key, str):
+                if key not in self.open_tools: self.tool_calls += 1
+                self.open_tools.add(key)
+                self.phase, self.last_tool = 'tool', action
+                kind += ' ' + action
+        elif kind == 'item.completed':
+            if isinstance(key, str): self.open_tools.discard(key)
+            self.steps += 1
+            self.phase = 'tool' if self.open_tools else 'thinking'
+            if action in self.tools or action in ('agent_message', 'reasoning'): kind += ' ' + action
+            if type(item.get('exit_code')) is int: kind += ' exit=%d' % item['exit_code']
+            text = item.get('text')
+            if action == 'agent_message' and isinstance(text, str) and text:
+                self.last_agent_text = text[:1048576]
+                if item.get('phase') == 'final_answer': self.final_text = self.last_agent_text
+                if not self.open_tools: self.phase = 'responding'
+            if action == 'reasoning': self.phase = 'thinking'
+        elif kind == 'turn.completed':
+            usage = event.get('usage')
+            if isinstance(usage, dict):
+                counts = [usage.get(k) for k in ('input_tokens', 'output_tokens')]
+                self.tokens = (self.tokens or 0) + sum(n for n in counts if type(n) is int and n >= 0)
+            self.open_tools.clear()
+            self.phase = 'responding'
+        elif kind not in ('error', 'turn.failed'):
+            return
+        self.seq += 1
+        self.last_activity = time.monotonic()
+        self.last_at = timestamp()
+        line = self.last_at + ' ' + kind
+        self.activity_lines.append(line)
+        self.log_size += len(line) + 1
+        while self.log_size > 65536: self.log_size -= len(self.activity_lines.popleft()) + 1
+        if (self.last_sent is None or before != (self.phase, self.last_tool, len(self.open_tools))
+                or self.last_activity - self.last_sent >= 1):
+            emit('telemetry', self.snapshot())
+            self.last_sent = self.last_activity
+
+    def watch(self, p, max_deadline):
+        fd = p.stdout.fileno()
+        os.set_blocking(fd, False)
+        eof = False
+        while not cancelled and p.poll() is None:
+            wait, expired = self.remaining(time.monotonic(), max_deadline)
+            if expired: return expired
+            ready = select.select([0] if eof else [p.stdout, 0], [], [], wait)[0]
+            if 0 in ready: break
+            if p.stdout in ready:
+                try: chunk = os.read(fd, 65536)
+                except BlockingIOError: continue
+                if not chunk: eof = True
+                else: self.feed(chunk)
+        return None
+
+    def drain(self, stdout):
+        # The child may have exited before the last read or without a newline.
+        with stdout:
+            while True:
+                try: chunk = os.read(stdout.fileno(), 65536)
+                except BlockingIOError: break
+                if not chunk: break
+                self.feed(chunk)
+        self.flush()
+`;
+
 // A fixed Linux supervisor owns the private directory and the process group.
 // No job data in shell arguments. EOF on the control pipe also covers manager exit.
 const supervisor = String.raw`
 import ctypes, json, os, pwd, select, shutil, signal, stat, subprocess, sys, tempfile, time
+from contextlib import nullcontext
 os.umask(0o077)
 cancelled = False
 def cancel(*unused):
@@ -95,6 +238,7 @@ def stop(p):
     raise RuntimeError('WSL children did not exit')
 
 ${wslCleanupScript}
+${wslCodexStreamScript}
 
 def read_output(out):
     try:
@@ -118,35 +262,48 @@ def run():
         env.update(CODEX_HOME=home, CODEX_SQLITE_HOME=sqlite)
         with os.fdopen(os.open(home+'/auth.json', os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o400),'wb') as f:
             if f.write(pipe.read(job['size'])) != job['size']: raise EOFError()
-        args = [job['bin'],'exec','--ephemeral','--ignore-user-config','--ignore-rules',
+        args = [job['bin'],'exec','--json','--ephemeral','--ignore-user-config','--ignore-rules',
                 '--sandbox',job['sandbox'],'--skip-git-repo-check','--color','never',
                 '-C',job['cwd'],'--model',job['model']]
         if job['effort']: args += ['-c','model_reasoning_effort='+json.dumps(job['effort'])]
         args += ['-c','mcp_servers={}','-c','approval_policy="never"','-o',out,'-']
-    with tempfile.TemporaryFile(dir=base) as inp, tempfile.TemporaryFile(dir=base) as stdout, tempfile.TemporaryFile(dir=base) as stderr:
+    output_sink = tempfile.TemporaryFile(dir=base) if verify else nullcontext(subprocess.PIPE)
+    with output_sink as stdout, tempfile.TemporaryFile(dir=base) as inp, tempfile.TemporaryFile(dir=base) as stderr:
         if not verify:
             inp.write(job['prompt'].encode())
             inp.seek(0)
-        timeout = False
+        timeout_kind = None
+        stream = None if verify else CodexStream(job)
         if cancelled or select.select([0],[],[],0)[0]: return dict(code=None,timeout=False)
-        p = subprocess.Popen(args, cwd=job['cwd'], env=env, stdin=inp, stdout=stdout, stderr=stderr, start_new_session=True)
+        p = subprocess.Popen(args, cwd=job['cwd'], env=env, stdin=inp, stdout=stdout,
+                             stderr=stderr, start_new_session=True)
         try:
-            while p.poll() is None:
-                if cancelled or select.select([0],[],[],0.1)[0]: break
-                if time.monotonic() >= deadline:
-                    timeout = True
-                    break
+            if verify:
+                while p.poll() is None:
+                    if cancelled or select.select([0],[],[],0.1)[0]: break
+                    if time.monotonic() >= deadline:
+                        timeout_kind = 'wall_clock'
+                        break
+            else:
+                timeout_kind = stream.watch(p, deadline)
         finally:
             stop(p)
-        result = dict(code=p.returncode,timeout=timeout)
+        result = dict(code=p.returncode,timeout=timeout_kind is not None,timeout_kind=timeout_kind)
         # Keep room in the transcript for the last diagnostic, even on timeout.
         limit = 65536
-        stdout.seek(0)
         stderr.seek(max(0, os.fstat(stderr.fileno()).st_size - limit))
-        result['stdout'] = stdout.read(limit).decode('utf-8', 'replace')
         result['stderr'] = stderr.read(limit).decode('utf-8', 'replace')
-        if not verify and p.returncode == 0:
-            result['output'] = read_output(out)
+        if verify:
+            stdout.seek(0)
+            result['stdout'] = stdout.read(limit).decode('utf-8', 'replace')
+        else:
+            stream.drain(p.stdout)
+            log = '\n'.join(stream.activity_lines)
+            plain = stream.plain.decode('utf-8', 'replace')
+            result['stdout'] = log or ('' if plain.lstrip().startswith('{') else plain)
+            result['output'] = read_output(out).strip() or stream.final_text or stream.last_agent_text
+            result['telemetry'] = stream.snapshot()
+            result['activity_log'] = log
         return result
 
 os.mkdir(base,0o700)
@@ -154,10 +311,10 @@ try:
     result = run()
 finally:
     cleanup(base)
-sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))
+emit('receipt', result)
 `;
 
-type Launch = Pick<WorkerEngineExecInput, 'workerId' | 'cwd' | 'timeoutMs' | 'signal' | 'onChild'>;
+type Launch = Pick<WorkerEngineExecInput, 'workerId' | 'cwd' | 'timeoutMs' | 'signal' | 'onChild' | 'onTelemetry'>;
 type Launcher = (file: string, args: string[], options: {env: NodeJS.ProcessEnv; windowsHide: boolean}) => ChildProcess;
 const bootstrap = "import base64;exec(base64.b64decode('" + Buffer.from(supervisor).toString('base64') + "'))";
 
@@ -170,6 +327,33 @@ function redactWslText(text: string) {
   return redactWorkerSecrets(text.replace(
     /("(?:access_token|refresh_token|id_token|openai_api_key)"\s*:\s*")[^"\r\n]*/gi, '$1[REDACTED]',
   ));
+}
+
+function readTelemetry(value: unknown): WorkerLiveTelemetry | null {
+  if (!value || typeof value !== 'object') return null;
+  const data = value as Record<string, unknown>;
+  const {phase, lastActivityAt, lastTool} = data;
+  if (phase !== 'starting' && phase !== 'thinking' && phase !== 'tool' && phase !== 'responding') return null;
+  if (typeof lastActivityAt !== 'string' || !Number.isFinite(Date.parse(lastActivityAt))) return null;
+  const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null;
+  return {
+    phase, lastActivityAt: new Date(lastActivityAt).toISOString(),
+    activitySeq: count(data.activitySeq) ?? 0, steps: count(data.steps) ?? 0,
+    openTools: count(data.openTools) ?? 0, toolCalls: count(data.toolCalls) ?? 0,
+    lastTool: typeof lastTool === 'string' ? sanitizeTelemetryLabel(redactWslText(lastTool)) : null,
+    tokens: count(data.tokens),
+  };
+}
+
+interface WslReceipt {
+  code: number | null;
+  timeout?: boolean;
+  timeout_kind?: string;
+  stdout?: string;
+  stderr?: string;
+  output?: string;
+  activity_log?: string;
+  telemetry?: unknown;
 }
 
 async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
@@ -185,7 +369,26 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
   };
   if (result.aborted) return result;
   const child = start('wsl.exe', args, {env, windowsHide: true});
+  const maxFrame = 7 * 1024 * 1024;
+  let pending = '';
   let response = '';
+  let wrapped: WslReceipt | undefined;
+  const consume = (line: string) => {
+    if (!line.trim()) return;
+    let frame;
+    try { frame = JSON.parse(line); } catch { /* Legacy JSON can span lines. */ }
+    if (frame?.event === 'telemetry') {
+      const telemetry = readTelemetry(frame.data);
+      if (telemetry) {
+        result.telemetry = telemetry;
+        input.onTelemetry?.(telemetry);
+      }
+    } else if (frame?.event === 'receipt') {
+      wrapped = frame.data;
+    } else if (response.length < maxFrame) {
+      response += line + '\n';
+    }
+  };
   let diagnostics = Buffer.alloc(0);
   let watchdog: NodeJS.Timeout | undefined;
   const cancel = () => {
@@ -194,15 +397,22 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
     child.stdin?.end();
     watchdog = setTimeout(() => child.kill(), 15_000);
   };
-  const timer = setTimeout(() => { result.timedOut = true; cancel(); }, input.timeoutMs);
+  const timer = setTimeout(() => { result.timedOut = true; cancel(); }, input.timeoutMs + (auth ? 15_000 : 0));
   input.signal.addEventListener('abort', cancel, {once: true});
   try {
     const closed = new Promise<number | null>((resolve, reject) => {
       child.once('error', () => reject(new Error('Cannot start the WSL launcher')));
       child.once('close', resolve);
     });
-    child.stdout?.setEncoding('utf8').on('data', chunk => {
-      if (response.length < 7 * 1024 * 1024) response += chunk;
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      const lines = chunk.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (pending.length < maxFrame) pending += lines[i];
+        if (i < lines.length - 1) {
+          consume(pending);
+          pending = '';
+        }
+      }
     });
     child.stderr?.on('data', chunk => {
       diagnostics = Buffer.concat([diagnostics, Buffer.from(chunk)]).subarray(-4096);
@@ -219,8 +429,9 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
     }
     if (input.signal.aborted) cancel();
     const code = await closed;
+    consume(pending);
     result.aborted = input.signal.aborted;
-    if (code !== 0 || !response.trim()) {
+    if (code !== 0 || (!wrapped && !response.trim())) {
       // wsl.exe can report launcher errors in UTF-16LE. Python uses UTF-8.
       const encoding = diagnostics.includes(0) ? 'utf16le' : 'utf8';
       // Some WSL versions put their error code on stdout. Never echo the job receipt.
@@ -228,9 +439,18 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
       const detail = redactWslText(diagnostics.toString(encoding).replace(/\0/g, '')).trim().slice(-500) || launcherCode;
       throw new Error('WSL supervisor failed or cleanup was not confirmed' + (detail ? ': ' + detail : ''));
     }
-    let receipt;
-    try { receipt = JSON.parse(response); } catch { throw new Error('Invalid WSL supervisor receipt'); }
+    let receipt: WslReceipt;
+    try { receipt = wrapped ?? JSON.parse(response); } catch { throw new Error('Invalid WSL supervisor receipt'); }
+    if (!receipt || (receipt.code !== null && !Number.isInteger(receipt.code))) {
+      throw new Error('Invalid WSL supervisor receipt');
+    }
     result.timedOut ||= receipt.timeout === true;
+    if (auth) {
+      const kind = receipt.timeout_kind;
+      result.timeoutKind = !result.timedOut ? null : kind === 'idle' || kind === 'tool_idle' ? kind : 'wall_clock';
+      result.telemetry = readTelemetry(receipt.telemetry) ?? result.telemetry ?? null;
+      result.activityLog = redactWslText(receipt.activity_log ?? '');
+    }
     result.exitCode = Number.isInteger(receipt.code) ? receipt.code : null;
     result.stdout = redactWslText(receipt.stdout ?? '');
     result.stderr = redactWslText(receipt.stderr ?? '');
@@ -262,6 +482,7 @@ export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPo
     }
     return await launch(input, distro, {
       bin: pool?.wslCodexPath ?? DEFAULT_WSL_CODEX_PATH, prompt: input.prompt.replace(/\r\n?/g, '\n'),
+      idle_ms: input.idleTimeoutMs, tool_idle_ms: input.toolIdleTimeoutMs,
       model: input.model, effort: input.effort, sandbox: input.workspaceMode === 'worktree' ? 'workspace-write' : 'read-only',
     }, auth, start);
   } finally {

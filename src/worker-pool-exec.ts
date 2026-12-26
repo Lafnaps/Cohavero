@@ -1,10 +1,11 @@
 import {runWslWorker} from './worker-pool-wsl.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawn, type ChildProcess} from 'node:child_process';
+import {spawn, type ChildProcess, type SpawnOptions} from 'node:child_process';
 import type {Config} from './config.ts';
 import type {Engine, Profile} from './types.ts';
-import type {WorkerWorkspaceMode} from './worker-pool-schema.ts';
+import type {WorkerLiveTelemetry, WorkerTimeoutKind, WorkerWorkspaceMode} from './worker-pool-schema.ts';
+import {WorkerStreamTelemetryTracker} from './worker-stream-telemetry.ts';
 import {buildAgyReadOnlySettings} from './sidecar-audit.ts';
 import {validateGeminiPrintProfileBinding} from './sidecar-audit-context.ts';
 import {childScratchBase} from './ephemeral-scratch.ts';
@@ -25,6 +26,9 @@ export interface WorkerEngineExecInput {
   scratchRoot: string;
   prompt: string;
   timeoutMs: number;
+  idleTimeoutMs?: number;
+  toolIdleTimeoutMs?: number;
+  onTelemetry?: (telemetry: WorkerLiveTelemetry) => void;
   signal: AbortSignal;
   onChild: (child: ChildProcess | null) => void;
 }
@@ -36,6 +40,9 @@ export interface WorkerEngineExecOutput {
   exitCode: number | null;
   exitSignal: string | null;
   timedOut: boolean;
+  timeoutKind?: WorkerTimeoutKind | null;
+  telemetry?: WorkerLiveTelemetry | null;
+  activityLog?: string;
   aborted: boolean;
 }
 
@@ -179,43 +186,57 @@ export function buildAgyWorktreeSettings(
   };
 }
 
-function runWorkerCli(params: {
+type CliLauncher = (bin: string, args: string[], options: SpawnOptions) => ChildProcess;
+
+export function runWorkerCli(params: Pick<WorkerEngineExecInput,
+  'engine' | 'cwd' | 'timeoutMs' | 'idleTimeoutMs' | 'toolIdleTimeoutMs' | 'signal' | 'onChild' | 'onTelemetry'> & {
   bin: string;
   args: string[];
-  cwd: string;
   env: NodeJS.ProcessEnv;
   stdinText: string;
-  timeoutMs: number;
-  signal: AbortSignal;
-  onChild: (child: ChildProcess | null) => void;
-}): Promise<{stdout: string; stderr: string; exitCode: number | null; exitSignal: string | null; timedOut: boolean; aborted: boolean}> {
+}, start: CliLauncher = spawn): Promise<WorkerEngineExecOutput> {
   return new Promise((resolve) => {
     if (params.signal.aborted) {
-      resolve({stdout: '', stderr: '', exitCode: null, exitSignal: null, timedOut: false, aborted: true});
+      resolve({rawOutput: '', stdout: '', stderr: '', exitCode: null, exitSignal: null, timedOut: false, aborted: true});
       return;
     }
 
-    let stdout = '';
     let stderr = '';
-    let timedOut = false;
+    let timeoutKind: WorkerTimeoutKind | null = null;
+    let idleTimer: NodeJS.Timeout | undefined;
     let aborted = false;
     let settled = false;
+    let lastSent: WorkerLiveTelemetry | undefined;
+    let lastSentAt = 0;
+    const tracker = new WorkerStreamTelemetryTracker(params.engine, data => {
+      const now = Date.now();
+      if (lastSent && lastSent.phase === data.phase && lastSent.lastTool === data.lastTool &&
+          lastSent.openTools === data.openTools && now - lastSentAt < 1000) return;
+      lastSent = data;
+      lastSentAt = now;
+      params.onTelemetry?.(data);
+    });
 
-    const child = spawn(params.bin, params.args, {
+    const child = start(params.bin, params.args, {
       cwd: params.cwd,
       env: params.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    params.onChild(child);
 
     const finish = (exitCode: number | null, exitSignal: string | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       params.signal.removeEventListener('abort', onAbort);
+      tracker.flush();
       params.onChild(null);
-      resolve({stdout, stderr, exitCode, exitSignal, timedOut, aborted});
+      resolve({
+        rawOutput: tracker.extractFinalText(), stdout: tracker.diagnosticOutput(), stderr,
+        exitCode, exitSignal, timedOut: timeoutKind !== null, timeoutKind, aborted,
+        telemetry: tracker.snapshot(), activityLog: tracker.formatActivityLog(),
+      });
     };
 
     const onAbort = () => {
@@ -223,25 +244,39 @@ function runWorkerCli(params: {
       killWorkerProcessTree(child);
     };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const expire = (kind: WorkerTimeoutKind) => {
+      if (settled || aborted || timeoutKind) return;
+      timeoutKind = kind;
       killWorkerProcessTree(child);
-    }, params.timeoutMs);
+    };
+    const timer = setTimeout(() => expire('wall_clock'), params.timeoutMs);
     timer.unref?.();
+    const resetIdle = () => {
+      const idle = params.idleTimeoutMs;
+      if (!idle || idle <= 0 || settled || aborted || timeoutKind) return;
+      clearTimeout(idleTimer);
+      const wait = tracker.hasOpenTools() ? Math.max(idle, params.toolIdleTimeoutMs ?? idle) : idle;
+      idleTimer = setTimeout(() => expire(tracker.hasOpenTools() ? 'tool_idle' : 'idle'), wait);
+      idleTimer.unref?.();
+    };
+    resetIdle();
 
     params.signal.addEventListener('abort', onAbort, {once: true});
 
-    child.stdout?.on('data', (d) => {
-      stdout = appendBounded(stdout, d.toString('utf8'), MAX_WORKER_STREAM_BYTES);
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      if (tracker.feedChunk(chunk) || (tracker.acceptsPlainOutput() && chunk.trim())) resetIdle();
     });
-    child.stderr?.on('data', (d) => {
-      stderr = appendBounded(stderr, d.toString('utf8'), MAX_WORKER_STREAM_BYTES);
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr = appendBounded(stderr, chunk, MAX_WORKER_STREAM_BYTES);
+      if (tracker.acceptsPlainOutput() && chunk.trim()) resetIdle();
     });
     child.on('error', (err) => {
       stderr = appendBounded(stderr, `\n${String(err?.message || err)}`, MAX_WORKER_STREAM_BYTES);
       finish(null, null);
     });
     child.on('close', (code, sig) => finish(code, sig));
+    child.stdin?.on('error', () => { /* An early CLI exit can close the prompt pipe. */ });
+    params.onChild(child);
 
     try {
       if (params.stdinText) {
@@ -295,6 +330,7 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
       const sandboxMode = input.workspaceMode === 'worktree' ? 'workspace-write' : 'read-only';
       const args = [
         'exec',
+        '--json',
         '--ephemeral',
         '--ignore-user-config',
         '--ignore-rules',
@@ -319,28 +355,17 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
         '-',
       ];
       const res = await runWorkerCli({
+        ...input,
         bin: cfg.codex,
         args,
-        cwd: input.cwd,
         env,
         stdinText: input.prompt,
-        timeoutMs: input.timeoutMs,
-        signal: input.signal,
-        onChild: input.onChild,
       });
       let fileText = '';
       try {
         if (fs.existsSync(outputFile)) fileText = fs.readFileSync(outputFile, 'utf8');
       } catch {}
-      return {
-        rawOutput: fileText.trim() || res.stdout.trim(),
-        stdout: res.stdout,
-        stderr: res.stderr,
-        exitCode: res.exitCode,
-        exitSignal: res.exitSignal,
-        timedOut: res.timedOut,
-        aborted: res.aborted,
-      };
+      return {...res, rawOutput: fileText.trim() || res.rawOutput || res.stdout.trim()};
     }
 
     if (input.engine === 'claude') {
@@ -367,30 +392,20 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
           ? ['--permission-mode', 'acceptEdits', '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--disallowedTools', 'WebFetch,WebSearch']
           : ['--safe-mode', '--permission-mode', 'plan', '--tools', 'Read,Glob,Grep,Bash', '--disallowedTools', 'Edit,Write,NotebookEdit,WebFetch,WebSearch']),
         '--output-format',
-        'json',
+        'stream-json',
+        '--verbose',
         '--model',
         input.model,
         ...(input.effort ? ['--effort', input.effort] : []),
       ];
       const res = await runWorkerCli({
+        ...input,
         bin: cfg.claude,
         args,
-        cwd: input.cwd,
         env,
         stdinText: input.prompt,
-        timeoutMs: input.timeoutMs,
-        signal: input.signal,
-        onChild: input.onChild,
       });
-      return {
-        rawOutput: extractClaudeResponseText(res.stdout),
-        stdout: res.stdout,
-        stderr: res.stderr,
-        exitCode: res.exitCode,
-        exitSignal: res.exitSignal,
-        timedOut: res.timedOut,
-        aborted: res.aborted,
-      };
+      return {...res, rawOutput: res.rawOutput || extractClaudeResponseText(res.stdout)};
     }
 
     // Gemini (`agy --no-server --print`)
@@ -435,7 +450,7 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
       settingsFile,
       ...extraDirs,
       '--output-format',
-      'json',
+      'stream-json',
       '--model',
       input.model,
       ...(input.effort ? ['--effort', input.effort] : []),
@@ -445,23 +460,12 @@ export function createDefaultWorkerExecutor(cfg: Config): WorkerEngineExecutor {
       agyPromptArg,
     ];
     const res = await runWorkerCli({
+      ...input,
       bin: cfg.gemini,
       args,
-      cwd: input.cwd,
       env,
       stdinText: '',
-      timeoutMs: input.timeoutMs,
-      signal: input.signal,
-      onChild: input.onChild,
     });
-    return {
-      rawOutput: extractAgyResponseText(res.stdout),
-      stdout: res.stdout,
-      stderr: res.stderr,
-      exitCode: res.exitCode,
-      exitSignal: res.exitSignal,
-      timedOut: res.timedOut,
-      aborted: res.aborted,
-    };
+    return {...res, rawOutput: res.rawOutput || extractAgyResponseText(res.stdout)};
   };
 }

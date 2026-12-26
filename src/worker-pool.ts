@@ -15,7 +15,7 @@ import {sqliteStorageWritesEnabled} from './content-storage.ts';
 import type {WorkspaceMail} from './workspace-mail.ts';
 import type {OwnerTasks} from './owner-tasks.ts';
 import type {Capacity} from './capacity.ts';
-import type {Conversation, Engine, Profile} from './types.ts';
+import type {Conversation, Engine, Message, Profile} from './types.ts';
 import {registerDrainChild, type DrainChild, type DrainMember} from './service-lifecycle.ts';
 import {isLaneEffectivelyStopped, isProjectStoppedInDb} from './owner-stop-store.ts';
 import {resolveAuditWorkdir} from './sidecar-audit-context.ts';
@@ -31,6 +31,8 @@ import {assertNoReparseInChain, isWithinStorageRoot} from './storage-routing.ts'
 import {
   buildWorkerBatchCardSummary,
   DEFAULT_WORKER_TIMEOUT_SECONDS,
+  DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   deriveBatchStatus,
   installWorkerPoolSchema,
   isTerminalWorkerStatus,
@@ -48,6 +50,7 @@ import {
   type WorkerBatchCardSummary,
   type WorkerBatchRecord,
   type WorkerBatchStatus,
+  type WorkerLiveTelemetry,
   type WorkerRunRecord,
   type WorkerRunStatus,
   type WorkerVerifyResult,
@@ -121,6 +124,8 @@ export interface WorkerPoolDeps {
 }
 
 interface ActiveWorkerRuntime {
+  telemetry: WorkerLiveTelemetry | null;
+  lastTelemetryNotifyAt: number;
   workerId: string;
   batchId: string;
   conversationId: string;
@@ -603,7 +608,24 @@ export class WorkerPoolService {
   }
 
   activeBatches(projects: ReadonlyMap<string, string>) {
-    return activeWorkerBatches(this.deps.store.db, projects);
+    const telemetry = new Map<string, WorkerLiveTelemetry>();
+    for (const [id, run] of this.active) {
+      if (run.telemetry) telemetry.set(id, run.telemetry);
+    }
+    return activeWorkerBatches(this.deps.store.db, projects, telemetry);
+  }
+
+  overlayLiveTelemetryOnMessages(messages: readonly Message[]): Message[] {
+    if (this.active.size === 0) return messages as Message[];
+    return messages.map(message => {
+      const batch = message.workerBatch;
+      if (!batch || (batch.status !== 'running' && batch.status !== 'stopping')) return message;
+      const workers = batch.workers.map(worker =>
+        worker.status === 'running' || worker.status === 'stopping'
+          ? {...worker, telemetry: this.active.get(worker.workerId)?.telemetry ?? null}
+          : worker);
+      return {...message, workerBatch: {...batch, workers}};
+    });
   }
 
   activeFingerprint(): string {
@@ -978,6 +1000,7 @@ export class WorkerPoolService {
             ...(pw.normalized.linkIgnoredDirs && {linkIgnoredDirs: pw.normalized.linkIgnoredDirs}),
             ...(pw.normalized.wslDistro && {wslDistro: pw.normalized.wslDistro}),
             ...(pw.normalized.verifyTimeoutSeconds && {verifyTimeoutSeconds: pw.normalized.verifyTimeoutSeconds}),
+            ...(pw.normalized.idleTimeoutSeconds !== undefined && {idleTimeoutSeconds: pw.normalized.idleTimeoutSeconds}),
             timeoutSeconds: pw.normalized.timeoutSeconds,
           },
           createdAt,
@@ -1360,6 +1383,8 @@ export class WorkerPoolService {
 
     const controller = new AbortController();
     const runtime: ActiveWorkerRuntime = {
+      telemetry: null,
+      lastTelemetryNotifyAt: 0,
       workerId: item.workerId,
       batchId: item.batchId,
       conversationId: item.conversationId,
@@ -1422,6 +1447,7 @@ export class WorkerPoolService {
     let rawOutput = '';
     let rawStdout = '';
     let rawStderr = '';
+    let activityLog = '';
     let exitCode: number | null = null;
     let exitSignal: string | null = null;
 
@@ -1518,6 +1544,10 @@ export class WorkerPoolService {
       }
 
       const timeoutMs = this.explicitTimeoutMs ?? item.normalized.timeoutSeconds * 1000;
+      const idleSec = item.normalized.idleTimeoutSeconds ?? poolCfg?.idleTimeoutSeconds ?? DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS;
+      const toolIdleSec = Math.max(idleSec, poolCfg?.toolIdleTimeoutSeconds ?? DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS);
+      const idleTimeoutMs = Math.min(timeoutMs, idleSec * 1000);
+      const toolIdleTimeoutMs = Math.min(timeoutMs, toolIdleSec * 1000);
       const prompt = buildWorkerPrompt(item.normalized, item.normalized.workspace) +
         collectWorkerContext(this.deps.cfg, this.deps.store.get(item.conversationId), target.engine, item.normalized, runtime.scratchRoot);
       const execRes = await this.execWorker({
@@ -1535,6 +1565,19 @@ export class WorkerPoolService {
         scratchRoot: runtime.scratchRoot,
         prompt,
         timeoutMs,
+        idleTimeoutMs,
+        toolIdleTimeoutMs,
+        onTelemetry: telemetry => {
+          const phaseChanged = runtime.telemetry?.phase !== telemetry.phase;
+          runtime.telemetry = telemetry;
+          const now = Date.now();
+          if (phaseChanged || now - runtime.lastTelemetryNotifyAt >= 2500) {
+            runtime.lastTelemetryNotifyAt = now;
+            try {
+              this.deps.notify(runtime.conversationId, false);
+            } catch { /* A disconnected listener must not interrupt the worker stream. */ }
+          }
+        },
         signal: runtime.controller.signal,
         onChild: bindChild,
       });
@@ -1542,6 +1585,8 @@ export class WorkerPoolService {
       rawOutput = execRes.rawOutput;
       rawStdout = execRes.stdout;
       rawStderr = execRes.stderr;
+      activityLog = execRes.activityLog ?? '';
+      runtime.telemetry = execRes.telemetry ?? runtime.telemetry;
       exitCode = execRes.exitCode;
       exitSignal = execRes.exitSignal;
       const report = parseWorkerReport(rawOutput);
@@ -1558,7 +1603,15 @@ export class WorkerPoolService {
       if (!linksIntact()) return;
       if (execRes.timedOut) {
         finalStatus = 'timeout';
-        errorMessage = `Worker timed out after ${Math.round(timeoutMs / 1000)}s.`;
+        const t = runtime.telemetry;
+        const detail = t ? `, phase=${t.phase}, steps=${t.steps}, tools=${t.toolCalls}${t.lastTool ? ', last tool=' + t.lastTool : ''}` : '';
+        if (execRes.timeoutKind === 'idle') {
+          errorMessage = `Worker stalled (no activity for ${idleTimeoutMs / 1000}s${detail}).`;
+        } else if (execRes.timeoutKind === 'tool_idle') {
+          errorMessage = `Worker stalled during tool execution (no activity for ${toolIdleTimeoutMs / 1000}s${detail}).`;
+        } else {
+          errorMessage = `Worker timed out after ${Math.round(timeoutMs / 1000)}s${detail}.`;
+        }
         return;
       }
       if (execRes.exitCode !== 0) {
@@ -1795,6 +1848,11 @@ export class WorkerPoolService {
             `Exit code: ${exitCode === null ? 'n/a' : exitCode}${exitSignal ? ` (signal=${exitSignal})` : ''}`,
             `Goal: ${item.normalized.goal}`,
             ...(errorMessage ? [`Error: ${errorMessage}`] : []),
+            ...(activityLog || runtime.telemetry ? [
+              '', '--- TELEMETRY & ACTIVITY LOG ---',
+              ...(runtime.telemetry ? [JSON.stringify(runtime.telemetry)] : []),
+              activityLog,
+            ] : []),
             ...(changedFiles.length ? [`Changed files: ${changedFiles.join(', ')}`] : []),
             ...(scopeViolations.length ? [`Scope violations: ${scopeViolations.join(', ')}`] : []),
             ...(diffStat ? ['', '--- DIFF STAT ---', diffStat] : []),

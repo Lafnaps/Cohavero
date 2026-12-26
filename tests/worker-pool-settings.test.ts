@@ -183,6 +183,48 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, stepMs = 20
   assert.fail(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
+test('live quota changes leave disk and in-memory settings digests and CAS independent of usage', async () => {
+  const root = makeTempDir('pool-quota-');
+  const store = new Store(':memory:');
+  try {
+    const { cfg, configPath } = createDiskBackedConfig(root);
+    const profiles = makeProfiles(root);
+    const capacity = new Capacity(cfg, store);
+    const id = '.codex-primary';
+    const resetAt = Math.floor(Date.now() / 1000) + 10 * 3600;
+    const observe = (usedPercent: number) => capacity.observe(id, {
+      rateLimits: { secondary: { usedPercent, windowDurationMins: 10080, resetsAt: resetAt } },
+    });
+    for (const config of [{ ...cfg }, cfg]) {
+      const deps = { cfg: config, allProfiles: () => profiles, capacity, store };
+      observe(15);
+      const before = readWorkerPoolSettingsSnapshot(deps);
+      const quota = before.discoveredProfiles.find((p) => p.id === id)?.quota;
+      assert.equal(quota?.remainingPercent, 85);
+      assert.equal(quota.resetAt, resetAt * 1000);
+      assert.ok(quota.burnRatePerHour && quota.burnRatePerHour > 0);
+      assert.equal(before.discoveredProfiles.find((p) => p.id === '.codex-secondary')?.quota?.burnRatePerHour, null);
+      observe(90);
+      const updated = readWorkerPoolSettingsSnapshot(deps);
+      assert.equal(updated.discoveredProfiles.find((p) => p.id === id)?.quota?.remainingPercent, 10);
+      assert.equal(updated.configSha256, before.configSha256);
+      assert.equal(updated.diskDiffersFromLive, false);
+      const saved = await applyWorkerPoolSettingsUpdate(deps, {
+        expectedConfigSha256: before.configSha256,
+        workerPool: before.workerPool,
+        auditMaxConcurrentGlobal: before.auditMaxConcurrentGlobal + 1,
+      });
+      assert.equal(saved.persisted, config === cfg);
+      assert.equal(saved.settings.discoveredProfiles.find((p) => p.id === id)?.quota?.state, 'low');
+      assert.equal(Object.hasOwn(config.workerPool!.profiles![id], 'quota'), false);
+    }
+    assert.equal(fs.readFileSync(configPath, 'utf8').includes('"quota"'), false);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('live worker pool settings persist UTF-8 without BOM, preserve unrelated keys, hot-apply queued workers, and always reload via readConfig', async () => {
   const root = makeTempDir('cohavero-wps-live-');
   const repo = initTempGitRepo(root);
@@ -1226,9 +1268,12 @@ test('F5 & HTTP routes: GET/POST /api/worker-pool/settings, structured 503 shutd
       (err: any) => err?.status === 429 && err?.code === 'AUDIT_CONCURRENCY_LIMIT',
     );
 
+    const capacity = new Capacity(cfg, store);
+    store.setProfileState('.codex-secondary', { modelUnavailable: true });
     const ctx: any = {
       cfg,
       store,
+      capacity,
       workspaceMail: mail,
       ownerTasks,
       sidecarAudit,
@@ -1253,6 +1298,7 @@ test('F5 & HTTP routes: GET/POST /api/worker-pool/settings, structured 503 shutd
     const snap = getRes.json();
     assert.equal(snap.auditMaxConcurrentGlobal, 1);
     assert.equal(snap.runtime.activeAudits, 1);
+    assert.equal(snap.discoveredProfiles.find((p: Profile) => p.id === '.codex-secondary').quota.state, 'restricted');
 
     // F5a: Pre-existing state.shuttingDown=true returns structured 503 MANAGER_SHUTTING_DOWN + notAccepted=true (never 400!)
     ctx.state.shuttingDown = true;
@@ -1345,6 +1391,7 @@ test('F5 & HTTP routes: GET/POST /api/worker-pool/settings, structured 503 shutd
     assert.equal(postRes.status(), 200);
     assert.equal(postRes.json().appliedLive, true);
     assert.equal(postRes.json().restartRequired, false);
+    assert.equal(postRes.json().settings.discoveredProfiles.find((p: Profile) => p.id === '.codex-secondary').quota.state, 'restricted');
     assert.equal(ctx.state.activeSettingsOps, 0);
 
     await sidecarAudit.start({

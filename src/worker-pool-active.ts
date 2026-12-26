@@ -2,7 +2,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import {containsSensitiveText} from './worker-context-input.ts';
 import {
   deriveBatchStatus, isWslDistro, redactWorkerSecrets,
-  type ActiveWorker, type ActiveWorkerBatch, type ActiveWorkerPoolSummary,
+  type ActiveWorker, type ActiveWorkerBatch, type ActiveWorkerPoolSummary, type WorkerLiveTelemetry,
 } from './worker-pool-schema.ts';
 
 // Both views use the same partial indexes, including runs awaiting a final batch update.
@@ -72,7 +72,8 @@ function displayText(value: string | null) {
   return containsSensitiveText(safe) ? '[redacted]' : safe;
 }
 
-export function activeWorkerBatches(db: DatabaseSync, projects: ReadonlyMap<string, string>) {
+export function activeWorkerBatches(db: DatabaseSync, projects: ReadonlyMap<string, string>,
+    liveTelemetry?: ReadonlyMap<string, WorkerLiveTelemetry>) {
   const rows = db.prepare(activeRows('monitor')).all() as unknown as BatchRow[];
   const batches = new Map<string, ActiveWorkerBatch>();
   for (const row of rows) {
@@ -94,6 +95,7 @@ export function activeWorkerBatches(db: DatabaseSync, projects: ReadonlyMap<stri
       model: displayText(row.model) || null, effort: displayText(row.effort),
       wslDistro: isWslDistro(row.wslDistro) ? displayText(row.wslDistro) : null,
       createdAt: row.workerCreated, startedAt: row.startedAt, finishedAt: row.finishedAt,
+      telemetry: liveTelemetry?.get(row.workerId) ?? null,
       // Process diagnostics can quote arbitrary prompt and transcript text. Keep them in the chat.
       errorMessage: row.hasError ? 'See worker details in the chat.' : null,
     });

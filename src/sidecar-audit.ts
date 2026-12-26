@@ -6,6 +6,7 @@ import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {spawn, execFile, type ChildProcess} from 'node:child_process';
 import {Readable} from 'node:stream';
+import type {Capacity} from './capacity.ts';
 import type {Config} from './config.ts';
 import {childEnv} from './config.ts';
 import type {Store} from './store.ts';
@@ -84,6 +85,8 @@ export type SidecarEngineExecutor = (input: SidecarEngineExecInput) => Promise<S
 export interface SidecarAuditDeps {
   cfg: Config;
   store: Store;
+  capacity?: Capacity;
+  getActiveProfileLoads?: () => ReadonlyMap<string, number>;
   workspaceMail: WorkspaceMail;
   ownerTasks: OwnerTasks;
   liveModelCatalog?: LiveModelCatalogService;
@@ -102,6 +105,7 @@ export interface SidecarAuditDeps {
 
 interface ActiveRun {
   auditId: string;
+  profileId: string;
   conversationId: string;
   initiator: 'agent' | 'owner';
   taskId: string | null;
@@ -1849,9 +1853,16 @@ export class SidecarAuditService {
     try {
       // 4. Resolve target model / engine / profile (async)
       const profilesList = this.deps.allProfiles ? this.deps.allProfiles() : readProfiles(this.deps.cfg);
+      const activeByProfile = new Map(this.deps.getActiveProfileLoads?.());
+      for (const run of this.active.values()) {
+        if (!run.finished) activeByProfile.set(run.profileId, (activeByProfile.get(run.profileId) ?? 0) + 1);
+      }
       const target: AuditTargetResolution = await resolveAuditTarget({
         cfg: this.deps.cfg,
         allProfiles: profilesList,
+        capacity: this.deps.capacity,
+        store: this.deps.store,
+        activeByProfile,
         liveModelCatalog: this.deps.liveModelCatalog,
         parentChat: c,
         requested: cleanRequest,
@@ -2069,6 +2080,7 @@ export class SidecarAuditService {
       const controller = new AbortController();
       const activeRun: ActiveRun = {
         auditId,
+        profileId: target.profile.id,
         conversationId,
         initiator,
         taskId,

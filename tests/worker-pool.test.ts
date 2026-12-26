@@ -21,6 +21,7 @@ import {
   buildAgyWorktreeSettings,
   buildIsolatedWorkerEnv,
   resolveWorkerPoolScratchBase,
+  type WorkerEngineExecInput,
   type WorkerEngineExecutor,
 } from '../src/worker-pool-exec.ts';
 import {
@@ -175,6 +176,8 @@ function createHarness(options: {
   createWorktree?: typeof createWorkerWorktree;
   removeWorktree?: typeof removeWorkerWorktree;
   cancelAwaitTimeoutMs?: number;
+  timeoutMs?: number;
+  notify?: (id: string, list?: boolean) => void;
 }) {
   const root = makeTempDir('cohavero-wp-');
   const repo = initTempGitRepo(root);
@@ -224,7 +227,8 @@ function createHarness(options: {
     createWorktree: options.createWorktree,
     removeWorktree: options.removeWorktree,
     cancelAwaitTimeoutMs: options.cancelAwaitTimeoutMs,
-    notify: () => {},
+    timeoutMs: options.timeoutMs,
+    notify: options.notify ?? (() => {}),
     event: (_id, type, title, value) => {
       events.push({type, title, value});
     },
@@ -2316,6 +2320,156 @@ test('R2-F6 (P2): late Stop/cancel during worktree removal or pendingFinalizatio
   } finally {
     hC.cleanup();
   }
+});
+
+test('G186 validates idle limits and preserves the exact hash when the caller omits idleTimeoutSeconds', async () => {
+  const {normalizeStartWorkersRequest, computeLegacyWorkerBatchHash} = await import('../src/worker-pool-schema.ts');
+  const {validateWorkerPoolConfig} = await import('../src/config.ts');
+  const normalize = (idleTimeoutSeconds?: number) =>
+    normalizeStartWorkersRequest({key: 'example', workers: [{goal: 'test idle', idleTimeoutSeconds}]});
+  const omitted = normalize();
+  assert.equal(omitted.requestHash, '462aa644112331ce62e5d1531ec47b3f00835aaef243464ff1f4ad23c306463c');
+  assert.equal(omitted.workers[0].idleTimeoutSeconds, undefined);
+  for (const seconds of [30, 240, 1800]) {
+    const explicit = normalize(seconds);
+    assert.equal(explicit.workers[0].idleTimeoutSeconds, seconds);
+    assert.notEqual(explicit.requestHash, omitted.requestHash);
+    assert.equal(computeLegacyWorkerBatchHash(explicit, [900]), null);
+    assert.equal(validateWorkerPoolConfig({enabled: true, idleTimeoutSeconds: seconds}).idleTimeoutSeconds, seconds);
+  }
+  for (const bad of [29, 1801, 100.5, '30', null, NaN, Infinity]) {
+    assert.throws(() => normalize(bad as number), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+    assert.throws(() => validateWorkerPoolConfig({enabled: true, idleTimeoutSeconds: bad}), /idleTimeoutSeconds/);
+  }
+  for (const bad of [59, 1801, 75.5, '60', null]) {
+    assert.throws(() => validateWorkerPoolConfig({enabled: true, toolIdleTimeoutSeconds: bad}), /toolIdleTimeoutSeconds/);
+  }
+  for (const seconds of [60, 480, 1800]) {
+    const config = validateWorkerPoolConfig({enabled: true, idleTimeoutSeconds: 60, toolIdleTimeoutSeconds: seconds});
+    assert.equal(config.toolIdleTimeoutSeconds, seconds);
+  }
+  assert.throws(() => validateWorkerPoolConfig({enabled: true, idleTimeoutSeconds: 300, toolIdleTimeoutSeconds: 299}),
+    /workerPool.toolIdleTimeoutSeconds cannot be less than workerPool.idleTimeoutSeconds/);
+});
+
+test('G186 telemetry updates chat and active batches without writes, then preserves Gemini and Codex timeout transcripts', async () => {
+  const {materializeAttachment} = await import('../src/attachment-storage.ts');
+  const {WorkerStreamTelemetryTracker} = await import('../src/worker-stream-telemetry.ts');
+  const launched: WorkerEngineExecInput[] = [];
+  const notifications: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const h = createHarness({
+    notify: (id, list) => { if (list === false) notifications.push(id); },
+    execWorker: async input => {
+      launched.push(input);
+      await gate;
+      const tracker = new WorkerStreamTelemetryTracker(input.engine);
+      const gemini = input.engine === 'gemini';
+      const events = gemini ? [
+        {event: 'init'},
+        {event: 'step_update', step_update: {step_type: 'agent_response', step_index: 2, text_delta: 'Gemini partial report'}},
+      ] : [
+        {type: 'item.completed', item: {type: 'agent_message', text: 'Codex partial report'}},
+        {type: 'item.started', item: {id: 'tool', type: 'command_execution'}},
+      ];
+      for (const event of events) tracker.feedChunk(JSON.stringify(event) + '\n');
+      return {
+        rawOutput: tracker.extractFinalText(), stdout: '', stderr: '', exitCode: null, exitSignal: null,
+        timedOut: true, timeoutKind: gemini ? 'idle' : 'tool_idle', aborted: false,
+        telemetry: tracker.snapshot(), activityLog: tracker.formatActivityLog(),
+      };
+    },
+  });
+  try {
+    Object.assign(h.cfg.workerPool!, {idleTimeoutSeconds: 40, toolIdleTimeoutSeconds: 65});
+    const started = await h.service.startBatch({
+      conversationId: h.chat.id,
+      request: {key: 'telemetry', workers: [
+        {goal: 'First review', workspace: 'read_only', engine: 'gemini', idleTimeoutSeconds: 30},
+        {goal: 'Second review', workspace: 'read_only', engine: 'codex'},
+      ]},
+    });
+    await waitFor(() => launched.length === 2);
+    const gemini = launched.find(w => w.engine === 'gemini')!;
+    const codex = launched.find(w => w.engine === 'codex')!;
+    assert.equal(gemini.idleTimeoutMs, 30000);
+    assert.equal(codex.idleTimeoutMs, 40000);
+    assert.equal(codex.toolIdleTimeoutMs, 65000);
+    const messages = h.store.messages(h.chat.id);
+    const updates = () => h.store.db.prepare('SELECT total_changes() AS n').get()!.n;
+    const before = updates();
+    const tracker = new WorkerStreamTelemetryTracker('codex', codex.onTelemetry);
+    tracker.feedChunk('{"type":"turn.started"}\n{"type":"turn.started"}\n');
+    tracker.feedChunk('{"type":"item.started","item":{"id":"a","type":"web_search"}}\n');
+    assert.deepEqual(notifications, [h.chat.id, h.chat.id]);
+    const active = h.service.activeBatches(new Map())[0].workers;
+    assert.deepEqual(active.find(w => w.workerId === codex.workerId)?.telemetry, tracker.snapshot());
+    assert.equal(active.find(w => w.workerId === gemini.workerId)?.telemetry, null);
+    const overlay = h.service.overlayLiveTelemetryOnMessages(messages);
+    const card = overlay.find(m => m.workerBatch?.batchId === started.batch.id)!.workerBatch!;
+    assert.deepEqual(card.workers.find(w => w.workerId === codex.workerId)?.telemetry, tracker.snapshot());
+    assert.ok(!JSON.stringify(messages).includes('"telemetry"'));
+    assert.equal(updates(), before);
+    release();
+    await waitFor(() => !h.service.hasActiveWorkers());
+    assert.equal(h.service.overlayLiveTelemetryOnMessages(messages), messages);
+    for (const input of launched) {
+      const worker = h.service.getWorker(input.workerId, h.chat.id)!;
+      assert.equal(worker.status, 'timeout');
+      const transcript = fs.readFileSync(materializeAttachment(h.store.attachment(worker.transcriptAttachmentId!)).path, 'utf8');
+      assert.match(transcript, /--- TELEMETRY & ACTIVITY LOG ---/);
+      if (worker.engine === 'gemini') {
+        assert.equal(worker.request.idleTimeoutSeconds, 30);
+        assert.match(worker.errorMessage!, /Worker stalled \(no activity for 30s/);
+        assert.match(transcript, /agent_response[\s\S]*Gemini partial report/);
+      } else {
+        assert.match(worker.errorMessage!, /Worker stalled during tool execution \(no activity for 65s/);
+        assert.match(transcript, /item.started command_execution[\s\S]*Codex partial report/);
+      }
+    }
+  } finally {
+    release();
+    await waitFor(() => !h.service.hasActiveWorkers());
+    h.cleanup();
+  }
+});
+
+test('G186 clamps inactivity to wall time, floors tool idle, and retains legacy timeout wording', async () => {
+  const deadlines: number[][] = [];
+  const h = createHarness({execWorker: async input => {
+    deadlines.push([input.idleTimeoutMs!, input.toolIdleTimeoutMs!]);
+    return {rawOutput: '', stdout: '', stderr: '', exitCode: null, exitSignal: null, timedOut: true, aborted: false};
+  }});
+  try {
+    const started = await h.service.startBatch({
+      conversationId: h.chat.id,
+      request: {key: 'deadlines', workers: [
+        {goal: 'Review defaults', workspace: 'read_only', timeoutSeconds: 900},
+        {goal: 'Review clamping', workspace: 'read_only', timeoutSeconds: 60},
+        {goal: 'Review tool floor', workspace: 'read_only', idleTimeoutSeconds: 600, timeoutSeconds: 900},
+      ]},
+    });
+    await waitFor(() => !h.service.hasActiveWorkers());
+    assert.deepEqual(deadlines.sort((a, b) => a[0] - b[0]), [[60000, 60000], [240000, 480000], [600000, 600000]]);
+    assert.equal(h.service.getWorker(started.workers[1].id, h.chat.id)?.errorMessage, 'Worker timed out after 60s.');
+  } finally { h.cleanup(); }
+});
+
+test('G186 explicit short test timeout caps both idle timers', async () => {
+  const deadlines: number[][] = [];
+  const h = createHarness({timeoutMs: 125, execWorker: async input => {
+    deadlines.push([input.timeoutMs, input.idleTimeoutMs!, input.toolIdleTimeoutMs!]);
+    return {rawOutput: 'done', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: false};
+  }});
+  try {
+    await h.service.startBatch({
+      conversationId: h.chat.id,
+      request: {key: 'short-timeout', workers: [{goal: 'Review', workspace: 'read_only'}]},
+    });
+    await waitFor(() => !h.service.hasActiveWorkers());
+    assert.deepEqual(deadlines, [[125, 125, 125]]);
+  } finally { h.cleanup(); }
 });
 
 test('G180 context selection, request identity and safe report extraction', async () => {
