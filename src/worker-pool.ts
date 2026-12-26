@@ -87,6 +87,7 @@ import {
   buildIsolatedWorkerEnv,
   createDefaultWorkerExecutor,
   resolveWorkerPoolScratchBase,
+  type WorkerEngineExecInput,
   type WorkerEngineExecutor,
 } from './worker-pool-exec.ts';
 
@@ -187,6 +188,7 @@ interface PendingWorkerFinalization {
 }
 
 const MAX_FINALIZATION_RECOVERY_ATTEMPTS = 20;
+const TELEMETRY_NOTIFY_INTERVAL_MS = 2500;
 
 function deterministicUuid(seed: string): string {
   const hex = createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 32).split('');
@@ -1410,6 +1412,46 @@ export class WorkerPoolService {
     return true;
   }
 
+  private async execWithTelemetry(runtime: ActiveWorkerRuntime, input: Omit<WorkerEngineExecInput, 'onTelemetry'>) {
+    let telemetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    const stopTelemetry = () => {
+      closed = true;
+      clearTimeout(telemetryTimer);
+    };
+    const notifyTelemetry = () => {
+      clearTimeout(telemetryTimer);
+      telemetryTimer = undefined;
+      runtime.lastTelemetryNotifyAt = Date.now();
+      try {
+        if (this.deps.notifyTelemetry) this.deps.notifyTelemetry(runtime.conversationId);
+        else this.deps.notify(runtime.conversationId, false);
+      } catch { /* A disconnected listener must not interrupt the worker stream. */ }
+    };
+    const onTelemetry = (telemetry: WorkerLiveTelemetry) => {
+      if (closed) return;
+      const previous = runtime.telemetry;
+      runtime.telemetry = telemetry;
+      const elapsed = Date.now() - runtime.lastTelemetryNotifyAt;
+      if (!previous || previous.phase !== telemetry.phase || previous.lastTool !== telemetry.lastTool ||
+          previous.openTools !== telemetry.openTools || elapsed >= TELEMETRY_NOTIFY_INTERVAL_MS) {
+        notifyTelemetry();
+      } else if (telemetryTimer === undefined) {
+        // Listeners read the latest runtime snapshot, even if the stream goes quiet.
+        telemetryTimer = setTimeout(notifyTelemetry, Math.max(1, TELEMETRY_NOTIFY_INTERVAL_MS - elapsed));
+        telemetryTimer.unref?.();
+      }
+    };
+
+    input.signal.addEventListener('abort', stopTelemetry, {once: true});
+    try {
+      return await this.execWorker({...input, onTelemetry});
+    } finally {
+      stopTelemetry();
+      input.signal.removeEventListener('abort', stopTelemetry);
+    }
+  }
+
   private async executeWorker(
     runtime: ActiveWorkerRuntime,
     item: QueuedWorkerItem,
@@ -1551,7 +1593,7 @@ export class WorkerPoolService {
       const toolIdleTimeoutMs = Math.min(timeoutMs, toolIdleSec * 1000);
       const prompt = buildWorkerPrompt(item.normalized, item.normalized.workspace) +
         collectWorkerContext(this.deps.cfg, this.deps.store.get(item.conversationId), target.engine, item.normalized, runtime.scratchRoot);
-      const execRes = await this.execWorker({
+      const execRes = await this.execWithTelemetry(runtime, {
         batchId: runtime.batchId,
         workerId: runtime.workerId,
         linkIgnoredDirs: item.normalized.linkIgnoredDirs,
@@ -1568,17 +1610,6 @@ export class WorkerPoolService {
         timeoutMs,
         idleTimeoutMs,
         toolIdleTimeoutMs,
-        onTelemetry: telemetry => {
-          const phaseChanged = runtime.telemetry?.phase !== telemetry.phase;
-          runtime.telemetry = telemetry;
-          const now = Date.now();
-          if (phaseChanged || now - runtime.lastTelemetryNotifyAt >= 2500) {
-            runtime.lastTelemetryNotifyAt = now;
-            try {
-              (this.deps.notifyTelemetry ?? (cid => this.deps.notify(cid, false)))(runtime.conversationId);
-            } catch { /* A disconnected listener must not interrupt the worker stream. */ }
-          }
-        },
         signal: runtime.controller.signal,
         onChild: bindChild,
       });

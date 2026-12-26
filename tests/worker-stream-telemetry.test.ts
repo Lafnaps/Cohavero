@@ -23,8 +23,8 @@ const response = {step_type: 'agent_response', step_index: 2, state: 'ACTIVE'};
 const claudeTool = line({type: 'assistant', message: {content: [{type: 'tool_use', id: 't', name: 'Read'}]}});
 const startTool = {type: 'item.started', item: {type: 'command_execution', id: 'item_2', command: 'ignored argument'}};
 const endTool = {type: 'item.completed', item: {type: 'command_execution', id: 'item_2', exit_code: 0}};
-const message = (text: string, phase = 'commentary') => ({
-  type: 'item.completed', item: {type: 'agent_message', id: 'item_3', text, phase},
+const message = (id: string, text: string, phase = 'commentary') => ({
+  type: 'item.completed', item: {type: 'agent_message', id, text, phase},
 });
 
 test('Codex buffers split lines, tracks concurrent tools and favors the final answer over later commentary', () => {
@@ -36,13 +36,13 @@ test('Codex buffers split lines, tracks concurrent tools and favors the final an
   tracker.feedChunk(line(startTool) + line({type: 'item.started', item: {id: 'm', type: 'mcp_tool_call', tool: 'read_file'}}));
   assert.equal(tracker.snapshot().openTools, 2);
   assert.equal(tracker.snapshot().lastTool, 'read_file');
-  tracker.feedChunk(line(endTool) + line(message('progress')));
+  tracker.feedChunk(line(endTool) + line(message('item_3', 'progress')));
   assert.equal(tracker.snapshot().phase, 'tool');
   assert.equal(tracker.extractFinalText(), 'progress');
   tracker.feedChunk(line({type: 'item.completed', item: {id: 'm', type: 'mcp_tool_call'}}));
   assert.equal(tracker.hasOpenTools(), false);
   assert.equal(tracker.snapshot().phase, 'thinking');
-  tracker.feedChunk(line(message('final report', 'final_answer')) + line(message('late note')));
+  tracker.feedChunk(line(message('item_4', 'final report', 'final_answer')) + line(message('item_5', 'late note')));
   assert.equal(tracker.snapshot().phase, 'responding');
   tracker.feedChunk(JSON.stringify({type: 'turn.completed', usage: {input_tokens: 41, output_tokens: 9, cached_input_tokens: 30}}));
   tracker.flush();
@@ -52,6 +52,30 @@ test('Codex buffers split lines, tracks concurrent tools and favors the final an
   assert.deepEqual(stats, {phase: 'responding', lastTool: 'read_file', toolCalls: 2, openTools: 0, steps: 5, activitySeq: 10, tokens: 50});
   assert.match(tracker.formatActivityLog(), /command_execution exit=0/);
   assert.doesNotMatch(tracker.formatActivityLog(), /ignored argument|late note/);
+});
+
+test('Codex ignores replayed answers and late non-tool starts using the normalized item ID', () => {
+  const tracker = new WorkerStreamTelemetryTracker('codex');
+  const id = 'a'.repeat(128);
+  assert.equal(tracker.feedChunk(line(message(id + '1', 'original', 'final_answer'))), true);
+  const before = tracker.snapshot();
+  const log = tracker.formatActivityLog();
+  assert.equal(tracker.feedChunk(line(message(id + '2', 'replacement', 'final_answer'))), false);
+  assert.equal(tracker.feedChunk(line({type: 'item.started', item: {type: 'agent_message', id}})), false);
+  assert.equal(tracker.feedChunk(line({type: 'item.completed', item: {type: 'reasoning', id}})), false);
+  assert.equal(tracker.extractFinalText(), 'original');
+  assert.deepEqual(tracker.snapshot(), before);
+  assert.equal(tracker.formatActivityLog(), log);
+});
+
+test('Codex accepts unkeyed completions independently without holding an empty tool ID open', () => {
+  const tracker = new WorkerStreamTelemetryTracker('codex');
+  assert.equal(tracker.feedChunk(line({type: 'item.started', item: {type: 'tool_call', id: ''}})), false);
+  assert.equal(tracker.feedChunk(line(message('', 'first'))), true);
+  assert.equal(tracker.feedChunk(line(message('', 'second'))), true);
+  assert.equal(tracker.snapshot().steps, 2);
+  assert.equal(tracker.snapshot().openTools, 0);
+  assert.equal(tracker.extractFinalText(), 'second');
 });
 
 test('Gemini deduplicates active steps and recovers partial deltas before result', () => {
@@ -168,6 +192,27 @@ test('Claude tracks tool results, assistant text and final usage', () => {
   assert.equal(tracker.snapshot().tokens, 23);
 });
 
+test('Claude counts only fresh results in mixed blocks and ignores replay-only messages', () => {
+  const tracker = new WorkerStreamTelemetryTracker('claude');
+  const results = (...ids: string[]) => line({type: 'user', message: {
+    content: ids.map(tool_use_id => ({type: 'tool_result', tool_use_id})),
+  }});
+  const id = 'x'.repeat(128);
+  assert.equal(tracker.feedChunk(claudeTool + results(id + '1')), true);
+  assert.equal(tracker.snapshot().openTools, 1);
+  assert.equal(tracker.feedChunk(results(id, 't', 't', id + '2')), true);
+  const before = tracker.snapshot();
+  assert.equal(before.steps, 2);
+  assert.equal(before.activitySeq, 3);
+  assert.equal(before.openTools, 0);
+  assert.equal(tracker.feedChunk(results(id, 't')), false);
+  assert.equal(tracker.feedChunk(results('')), false);
+  assert.equal(tracker.feedChunk(line({type: 'assistant', message: {
+    content: [{type: 'tool_use', id: id + '3', name: 'Write'}],
+  }})), false);
+  assert.deepEqual(tracker.snapshot(), before);
+});
+
 test('legacy single JSON responses and plain text survive arbitrary chunks and missing newlines', () => {
   for (const [engine, text] of [
     ['claude', '{"result":"sample"}'], ['gemini', '{\n  "response":"sample"\n}'], ['codex', ' sample \n'],
@@ -228,12 +273,19 @@ test('large streams retain the newest 256 keys and preserve cumulative usage and
   for (const keys of [codex['openToolIds'], codex['seenItemIds']]) {
     assert.ok([...keys.keys()].every(key => key.length <= 128));
   }
-  codex.feedChunk(line({type: 'item.completed', item: {type: 'tool_call', id: id(5000)}}));
+  const complete = (i: number) => line({type: 'item.completed', item: {type: 'tool_call', id: id(i)}});
+  codex.feedChunk(complete(5000));
   assert.equal(codex.snapshot().openTools, 255);
+  for (let i = 4999; i >= 0; i--) codex.feedChunk(complete(i));
+  assert.equal(codex.snapshot().openTools, 0);
+  assert.equal(codex.snapshot().steps, 5001);
+  assert.equal(codex['completedIds'].size, 256);
+  assert.equal(codex['completedIds'].keys().next().value, id(255).slice(0, 128));
+  assert.equal(codex.feedChunk(complete(255) + complete(0)), false);
   assert.ok(Buffer.byteLength(codex.formatActivityLog()) <= 65536);
 });
 
-function simulatedCli(t: TestContext, timeoutMs = 5000, engine: Engine = 'codex') {
+function simulatedCli(t: TestContext, timeoutMs = 5000, engine: Engine = 'codex', idleTimeoutMs = 500) {
   t.mock.timers.enable({apis: ['Date', 'setTimeout']});
   const controller = new AbortController();
   const snapshots: WorkerLiveTelemetry[] = [];
@@ -243,7 +295,7 @@ function simulatedCli(t: TestContext, timeoutMs = 5000, engine: Engine = 'codex'
   });
   const result = runWorkerCli({
     bin: 'mock', args: [], cwd: '.', env: {}, engine, stdinText: '',
-    timeoutMs, idleTimeoutMs: 500, toolIdleTimeoutMs: 1500,
+    timeoutMs, idleTimeoutMs, toolIdleTimeoutMs: 1500,
     signal: controller.signal, onChild() {}, onTelemetry: data => snapshots.push(data),
   }, () => child as unknown as ChildProcess);
   return {child, result, snapshots, controller, tick: (ms: number) => t.mock.timers.tick(ms)};
@@ -296,6 +348,42 @@ for (const [engine, name, frame, timeoutKind] of [
     assert.equal(cli.snapshots.length, 1);
     assert.equal(res.rawOutput, '');
   });
+}
+
+for (const [engine, start, completion] of [
+  ['codex', line(startTool), line(endTool)],
+  ['gemini', step(activeTool), step({...activeTool, state: 'DONE'})],
+  ['claude', claudeTool, line({type: 'user', message: {content: [{type: 'tool_result', tool_use_id: 't'}]}})],
+] as const) {
+  for (const withStart of [true, false]) {
+    const scenario = withStart ? 'after a start' : 'without a start';
+    test(engine + ' counts a completion ' + scenario + ' once and ignores replays and late starts at idle', async t => {
+      const cli = simulatedCli(t, 5000, engine, 1000);
+      const kill = t.mock.method(cli.child, 'kill');
+      if (withStart) cli.child.stdout.write(start);
+      cli.tick(900);
+      cli.child.stdout.write(completion);
+      const completed = cli.snapshots.at(-1)!;
+      assert.equal(completed.steps, 1);
+      assert.equal(completed.activitySeq, withStart ? 2 : 1);
+      assert.equal(completed.toolCalls, withStart ? 1 : 0);
+      assert.equal(completed.openTools, 0);
+      assert.equal(completed.phase, 'thinking');
+      assert.equal(completed.lastActivityAt, new Date(900).toISOString());
+
+      cli.tick(900);
+      cli.child.stdout.write(completion);
+      cli.child.stdout.write(start);
+      cli.tick(99);
+      assert.equal(kill.mock.callCount(), 0);
+      cli.tick(1);
+      assert.equal(kill.mock.callCount(), 1);
+      const result = await cli.result;
+      assert.equal(result.timeoutKind, 'idle');
+      assert.deepEqual(result.telemetry, completed);
+      assert.equal(cli.snapshots.length, completed.activitySeq);
+    });
+  }
 }
 
 for (const abort of [true, false]) {
@@ -442,7 +530,7 @@ test('stream activity resets idle past the initial deadline and throttles update
     cli.tick(400);
   }
   assert.equal(cli.snapshots.length, 2);
-  cli.child.stdout.write(line(startTool) + line(endTool) + line(message('partial')));
+  cli.child.stdout.write(line(startTool) + line(endTool) + line(message('item_3', 'partial')));
   assert.deepEqual(cli.snapshots.slice(2).map(s => s.phase), ['tool', 'thinking', 'responding']);
   cli.child.emit('close', 0, null);
   const res = await cli.result;
@@ -466,7 +554,7 @@ test('completed tools return to the short idle deadline and retain partial text'
   const cli = simulatedCli(t);
   cli.child.stdout.write(line(startTool));
   cli.tick(800);
-  cli.child.stdout.write(line(endTool) + line(message('saved progress')));
+  cli.child.stdout.write(line(endTool) + line(message('item_3', 'saved progress')));
   cli.tick(500);
   const res = await cli.result;
   assert.equal(res.timeoutKind, 'idle');

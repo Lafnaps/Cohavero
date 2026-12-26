@@ -71,6 +71,7 @@ class CodexStream:
         self.last_sent = None
         self.open_tools = {}
         self.seen_items = {}
+        self.completed_items = {}
         self.turn_tokens = 0
         self.streaming = False
         self.seq = self.steps = self.tool_calls = 0
@@ -144,14 +145,14 @@ class CodexStream:
         item = event.get('item')
         if not isinstance(item, dict): item = {}
         key, action = item.get('id'), item.get('type')
-        key = key[:128] if isinstance(key, str) else None
+        key = key[:128] if isinstance(key, str) and key else None
         before = self.phase, self.last_tool, len(self.open_tools)
         # Only fixed event and tool types may leave the supervisor as telemetry.
         if kind in ('thread.started', 'turn.started'):
             self.turn_tokens = 0
             self.phase = 'thinking'
         elif kind == 'item.started':
-            if key is None: return
+            if key is None or key in self.completed_items: return
             if action in self.tools:
                 if not self.remember(self.open_tools, key): return
                 self.tool_calls += 1
@@ -159,6 +160,7 @@ class CodexStream:
                 kind += ' ' + action
             elif not self.remember(self.seen_items, key): return
         elif kind == 'item.completed':
+            if key is not None and not self.remember(self.completed_items, key): return
             self.open_tools.pop(key, None)
             self.steps += 1
             self.phase = 'tool' if self.open_tools else 'thinking'

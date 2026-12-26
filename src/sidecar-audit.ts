@@ -2099,17 +2099,6 @@ export class SidecarAuditService {
       };
       this.active.set(auditId, activeRun);
       this.reservations.delete(reservationId);
-      this.deps.event(conversationId, 'audit', `Audit started (${target.modelLabel})`, {
-        auditId,
-        engine: target.engine,
-        model: target.model,
-        modelLabel: target.modelLabel,
-        round: record.roundNumber,
-        maxRounds,
-        workdir: effectiveCwd,
-        timeoutMs: effectiveTimeoutMs,
-      });
-      this.deps.notify(conversationId, true);
 
       // Own background promise completely so final DB/runtime errors can NEVER trigger unhandledRejection (G152-P1-06)
       activeRun.done = this.executeRun(
@@ -2140,6 +2129,23 @@ export class SidecarAuditService {
             } catch {}
           }
         });
+
+      // The run is committed and owns its slot. Either observer can fail independently.
+      try {
+        this.deps.event(conversationId, 'audit', `Audit started (${target.modelLabel})`, {
+          auditId,
+          engine: target.engine,
+          model: target.model,
+          modelLabel: target.modelLabel,
+          round: record.roundNumber,
+          maxRounds,
+          workdir: effectiveCwd,
+          timeoutMs: effectiveTimeoutMs,
+        });
+      } catch {}
+      try {
+        this.deps.notify(conversationId, true);
+      } catch {}
 
       const result = {record, duplicate: false};
       reservation.resolve(result);

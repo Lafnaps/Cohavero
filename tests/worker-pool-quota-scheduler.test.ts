@@ -19,6 +19,10 @@ const now = 1_800_000_000_000;
 const hour = 3_600_000;
 const primary = '.codex';
 const secondary = '.codex-work';
+const hiddenMetrics = {
+  remainingPercent: null, resetAt: null, fiveHourRemainingPercent: null, fiveHourResetAt: null,
+  burnRatePerHour: null, configuredMaxConcurrent: 6, effectiveMaxConcurrent: 6, windowResetsSoon: false,
+};
 
 function quotaWindow(remaining: number, hours: number, duration = 10080): QuotaWindow {
   return {
@@ -156,6 +160,56 @@ test('a stale sibling cannot hide a fresh low or exhausted quota window', () => 
   assert.equal(shortOnly.worker(primary).kind, 'busy');
 });
 
+for (const offset of [0, 1000]) {
+  test(`stale aliases cannot replace the same fresh weekly or short window (offset ${offset} ms)`, () => {
+    for (const remaining of [0, 5]) {
+      const weekly = quotaWindow(remaining, 12);
+      const short = quotaWindow(40, 3, 300);
+      const stale = [weekly, short].map((w) => ({
+        ...w, window: 'other-name', stale: true, observedAt: now + offset, used: 10, resetAt: now + hour,
+      }));
+      const {context, worker, audit, activeByProfile} = setup([weekly, short], stale);
+      const account = context.capacity.account;
+      context.capacity.account = (p) => ({...account(p), policy: {group: 'shared'}});
+      for (const summary of Object.values(inspectWorkerPoolProfileQuotas(context))) {
+        assert.equal(summary.state, remaining ? 'low' : 'exhausted');
+        assert.equal(summary.remainingPercent, remaining);
+        assert.equal(summary.resetAt, weekly.resetAt);
+        assert.equal(summary.fiveHourRemainingPercent, 40);
+        assert.equal(summary.fiveHourResetAt, short.resetAt);
+        assert.equal(summary.effectiveMaxConcurrent, 1);
+      }
+      if (remaining === 0) {
+        assert.equal(worker().kind, 'unavailable');
+        assert.equal(audit(), undefined);
+      } else {
+        assert.equal(worker().kind, 'selected');
+        activeByProfile.set(primary, 1);
+        assert.equal(worker().kind, 'busy');
+        assert.equal(worker(secondary).kind, 'busy');
+      }
+    }
+  });
+}
+
+test('fresh aliases use the latest observation, then higher usage and later reset regardless of order', () => {
+  for (const [first, second, expected] of [
+    [quotaWindow(0, 12), {...quotaWindow(75, 4), observedAt: now + 1}, quotaWindow(75, 4)],
+    [quotaWindow(5, 12), quotaWindow(80, 14), quotaWindow(5, 12)],
+    [quotaWindow(5, 12), quotaWindow(5, 14), quotaWindow(5, 14)],
+  ]) {
+    const {context} = setup([first], [{...second, window: 'seven_day'}]);
+    const account = context.capacity.account;
+    context.capacity.account = (p) => ({...account(p), policy: {group: 'shared'}});
+    for (const order of [[primary, secondary], [secondary, primary]]) {
+      context.allProfiles.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+      const summary = inspectWorkerPoolProfileQuotas(context)[primary];
+      assert.equal(summary.remainingPercent, 100 - expected.used!);
+      assert.equal(summary.resetAt, expected.resetAt);
+    }
+  }
+});
+
 test('two enabled aliases share the quota cap at 5, 10 and 15 percent remaining', () => {
   for (const [remaining, cap] of [[5, 1], [10, 2], [15, 3]]) {
     const {context, worker, activeByProfile, workerPool} = setup([quotaWindow(remaining, 12)]);
@@ -273,7 +327,7 @@ test('a real Capacity parse failure hides cached metrics and preserves known res
     });
     const data = JSON.stringify({Accounts: [
       {Provider: 'codex', Profile: primary, Windows: [window(10080, 95), window(300, 75)]},
-      {Provider: 'codex', Profile: secondary, Windows: [window(10080, 100)]},
+      {Provider: 'codex', Profile: secondary, Windows: [window(10080, 100), window(300, 90)]},
     ]});
     fs.writeFileSync(quotaStateFile, data);
     const {context, worker, audit} = setup([], [], store);
@@ -291,26 +345,22 @@ test('a real Capacity parse failure hides cached metrics and preserves known res
     assert.ok(capacity.error);
     assert.equal(audit(), undefined);
     const summaries = inspectWorkerPoolProfileQuotas(context);
-    assert.deepEqual(summaries[primary], {
-      plan: null, state: 'unknown', remainingPercent: null, resetAt: null,
-      fiveHourRemainingPercent: null, fiveHourResetAt: null, burnRatePerHour: null,
-      configuredMaxConcurrent: 6, effectiveMaxConcurrent: 6, windowResetsSoon: false,
-    });
-    assert.equal(summaries[secondary].state, 'exhausted');
+    assert.deepEqual(summaries[primary], {plan: null, state: 'unknown', ...hiddenMetrics});
+    assert.deepEqual(summaries[secondary], {plan: null, state: 'exhausted', ...hiddenMetrics});
     assert.equal(worker(secondary).kind, 'unavailable');
     for (const [restriction, expected] of [
       [{modelUnavailable: 'gpt-5.4'}, 'restricted'], [{blockedUntil: now + hour}, 'exhausted'],
     ] as const) {
       store.setProfileState(primary, restriction);
-      assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].state, expected);
+      assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], {plan: null, state: expected, ...hiddenMetrics});
       assert.equal(worker(primary).kind, 'unavailable');
     }
     store.setProfileState(primary, {authError: true});
     assert.equal(worker(primary).kind, 'unavailable');
-    assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].state, 'auth');
+    assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], {plan: null, state: 'auth', ...hiddenMetrics});
     store.setProfileState(primary, {capacityNative: {ordinaryUsageAllowed: false}});
     assert.equal(worker(primary).kind, 'unavailable');
-    assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].state, 'restricted');
+    assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], {plan: null, state: 'restricted', ...hiddenMetrics});
     store.setProfileState(primary, {});
     fs.writeFileSync(quotaStateFile, data);
     assert.equal(worker().kind, 'selected');
@@ -320,6 +370,104 @@ test('a real Capacity parse failure hides cached metrics and preserves known res
   } finally {
     store.close();
     fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('a thrown refresh hides cached metrics in subsequent inspections until a successful refresh', () => {
+  const {context, worker} = setup([quotaWindow(5, 1), quotaWindow(20, 2, 300)], [quotaWindow(90, 12)]);
+  const healthy = inspectWorkerPoolProfileQuotas(context);
+  assert.equal(healthy[primary].windowResetsSoon, true);
+  let refreshes = 0;
+  context.capacity.refresh = () => {
+    if (++refreshes === 1) throw new Error('one failed refresh');
+    return false;
+  };
+  assert.equal(worker().kind, 'busy');
+  assert.equal(context.capacity.error, undefined);
+  for (let i = 0; i < 2; i++) {
+    const summaries = inspectWorkerPoolProfileQuotas(context);
+    assert.deepEqual(summaries[primary], {plan: 'Pro', state: 'unknown', ...hiddenMetrics});
+    assert.deepEqual(summaries[secondary], {plan: null, state: 'unknown', ...hiddenMetrics});
+  }
+  assert.equal(refreshes, 1);
+  assert.equal(worker().kind, 'selected');
+  assert.deepEqual(inspectWorkerPoolProfileQuotas(context), healthy);
+});
+
+test('a failed account read hides cached metrics for that engine until the next complete refresh', () => {
+  const {context, worker} = setup([quotaWindow(0, 1), quotaWindow(20, 2, 300)]);
+  const claude = {...context.allProfiles[1], id: '.claude', engine: 'claude' as const};
+  context.allProfiles.push(claude);
+  const account = context.capacity.account;
+  context.capacity.account = (p) => {
+    if (p.id === secondary) throw new Error('account unavailable');
+    return p === claude ? {...account(p), windows: [quotaWindow(75, 5)]} : account(p);
+  };
+  assert.equal(worker().kind, 'busy');
+  const summaries = inspectWorkerPoolProfileQuotas(context);
+  assert.deepEqual(summaries[primary], {plan: 'Pro', state: 'exhausted', ...hiddenMetrics});
+  assert.equal(summaries[claude.id].remainingPercent, 75);
+  context.capacity.account = account;
+  assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], summaries[primary]);
+  assert.equal(worker().kind, 'selected');
+  assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].remainingPercent, 0);
+});
+
+test('an optional missing exporter permits starter scheduling until a clean file has been observed', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-quota-starter-'));
+  const store = new Store(':memory:');
+  try {
+    const quotaStateFile = path.join(root, 'quota.json');
+    const {context, worker, audit, activeByProfile} = setup([], [], store);
+    const capacity = new Capacity({quotaStateFile} as Config, store);
+    context.capacity = capacity;
+    assert.match(capacity.error!, /\bENOENT\b/i);
+    const result = worker();
+    assert.equal(result.kind, 'selected');
+    assert.equal(result.target.profileId, primary);
+    assert.equal(audit(), primary);
+    assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], {plan: null, state: 'unknown', ...hiddenMetrics});
+    activeByProfile.set(primary, 6);
+    assert.equal(worker(primary).kind, 'busy');
+    activeByProfile.clear();
+    capacity.observeWindows(primary, [quotaWindow(5, 2)]);
+    assert.equal(worker(primary).kind, 'selected');
+    assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].effectiveMaxConcurrent, 1);
+    const refresh = capacity.refresh.bind(capacity);
+    capacity.refresh = () => { throw new Error('refresh failed while file was missing'); };
+    assert.equal(worker().kind, 'busy');
+    assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], {plan: null, state: 'unknown', ...hiddenMetrics});
+    capacity.refresh = refresh;
+    assert.equal(worker(primary).kind, 'selected');
+
+    // Even an empty healthy export must make a subsequent disappearance a real failure.
+    fs.writeFileSync(quotaStateFile, '{"Accounts":[]}');
+    assert.equal(worker().kind, 'selected');
+    assert.equal(capacity.error, null);
+    fs.unlinkSync(quotaStateFile);
+    assert.equal(worker().kind, 'busy');
+    assert.match(capacity.error!, /\bENOENT\b/i);
+    assert.equal(audit(), undefined);
+    assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], {plan: null, state: 'unknown', ...hiddenMetrics});
+    fs.writeFileSync(quotaStateFile, '{"Accounts":null}');
+    assert.equal(worker().kind, 'busy');
+    fs.writeFileSync(quotaStateFile, '{"Accounts": []}');
+    assert.equal(worker().kind, 'selected');
+    assert.equal(inspectWorkerPoolProfileQuotas(context)[primary].remainingPercent, 5);
+  } finally {
+    store.close();
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('missing files with cached exporter windows and other initial read failures defer remote launches', () => {
+  for (const error of ['ENOENT', 'EACCES', 'Invalid account entry', 'Quota snapshot is too large']) {
+    const cached = error === 'ENOENT' ? [{...quotaWindow(90, 12), source: 'monitoring', stale: true}] : [];
+    const {context, worker, audit} = setup([quotaWindow(5, 1)], cached);
+    Object.assign(context.capacity, {file: 'quota.json', error});
+    assert.equal(worker(primary).kind, 'busy', error);
+    assert.equal(audit(), undefined);
+    assert.deepEqual(inspectWorkerPoolProfileQuotas(context)[primary], {plan: 'Pro', state: 'unknown', ...hiddenMetrics});
   }
 });
 

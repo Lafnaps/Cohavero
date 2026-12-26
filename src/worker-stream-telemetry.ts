@@ -64,6 +64,7 @@ export class WorkerStreamTelemetryTracker {
   private readonly stepTokens = new Map<number | string, number>();
   private readonly seenResponseSteps = new Set<number>();
   private readonly seenItemIds = new Set<string>();
+  private readonly completedIds = new Set<string>();
   private seenUserInput = false;
   private readonly eventLog: string[] = [];
   private logBytes = 0;
@@ -175,6 +176,7 @@ export class WorkerStreamTelemetryTracker {
 
   private openTool(id: string, label: string, allowRename = false): boolean {
     id = id.slice(0, 128);
+    if (!id || this.completedIds.has(id)) return false;
     const previous = this.openToolIds.get(id);
     if (previous !== undefined && (!allowRename || previous === label)) return false;
     if (previous === undefined) this.toolCalls++;
@@ -185,10 +187,18 @@ export class WorkerStreamTelemetryTracker {
     return true;
   }
 
-  private closeTool(id: unknown): void {
-    if (typeof id === 'string') this.openToolIds.delete(id.slice(0, 128));
+  private closeTool(id: unknown): boolean {
+    // Providers can omit the start, so only a prior completion proves a replay.
+    if (typeof id === 'string' && id) {
+      const normId = id.slice(0, 128);
+      if (this.completedIds.has(normId)) return false;
+      this.completedIds.add(normId);
+      boundTracked(this.completedIds);
+      this.openToolIds.delete(normId);
+    }
     this.steps++;
     this.phase = this.hasOpenTools() ? 'tool' : 'thinking';
+    return true;
   }
 
   private codex(event: Fields): string | null {
@@ -207,13 +217,13 @@ export class WorkerStreamTelemetryTracker {
           return 'item.started ' + this.lastTool;
         }
         const id = item.id.slice(0, 128);
-        if (this.seenItemIds.has(id)) return null;
+        if (!id || this.completedIds.has(id) || this.seenItemIds.has(id)) return null;
         this.seenItemIds.add(id);
         boundTracked(this.seenItemIds);
         return 'item.started';
       }
       case 'item.completed': {
-        this.closeTool(item.id);
+        if (!this.closeTool(item.id)) return null;
         if (kind === 'agent_message' && typeof item.text === 'string' && item.text) {
           this.lastAgentMessageText = item.text.slice(0, MAX_TEXT);
           if (item.phase === 'final_answer') this.finalAnswerText = this.lastAgentMessageText;
@@ -264,7 +274,7 @@ export class WorkerStreamTelemetryTracker {
         return 'tool ACTIVE ' + this.lastTool;
       }
       if (step.state === 'DONE') {
-        this.closeTool(id);
+        if (!this.closeTool(id)) return null;
         return 'tool DONE';
       }
     }
@@ -317,9 +327,8 @@ export class WorkerStreamTelemetryTracker {
         this.lastAgentMessageText += block.text.slice(0, MAX_TEXT - this.lastAgentMessageText.length);
         this.phase = 'responding';
         label ??= 'assistant';
-      } else if (!assistant && block.type === 'tool_result') {
-        this.closeTool(block.tool_use_id);
-        label = 'tool_result';
+      } else if (!assistant && block.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id) {
+        if (this.closeTool(block.tool_use_id)) label = 'tool_result';
       }
     }
     return label ?? (increased && !duplicateTool ? 'assistant' : null);

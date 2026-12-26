@@ -15,7 +15,7 @@ import {WorkspaceMail} from '../src/workspace-mail.ts';
 import {OwnerTasks} from '../src/owner-tasks.ts';
 import {OwnerStopStore} from '../src/owner-stop-store.ts';
 import {CommandRejectedError} from '../src/command-errors.ts';
-import {SidecarAuditService, buildAgyReadOnlySettings, readCodexWindowsSandboxMode} from '../src/sidecar-audit.ts';
+import {SidecarAuditService, buildAgyReadOnlySettings, readCodexWindowsSandboxMode, type SidecarAuditDeps} from '../src/sidecar-audit.ts';
 import {
   installSidecarAuditSchema,
   parseAndValidateAuditVerdict,
@@ -538,6 +538,105 @@ test('audits search each profile catalog and rank only compatible, canonical mod
   }
 });
 
+test('exact and normalized audit models outrank a higher-weight partial match across profiles', async () => {
+  const f = makeTestEnv();
+  try {
+    const {capacity, observe} = setupAuditPool(f);
+    observe('.codex', 20, 14);
+    const second = f.profiles.find((p) => p.id === '.codex-work')!;
+    let models: {id: string; displayName?: string; resolvedModel?: string}[] = [];
+    f.fakeCatalog.readForEngineProfile = async (_engine: string, id: string) => ({
+      models: id === second.id ? models : [{id: 'gpt-5.4-mini'}],
+    });
+    const resolve = (model: string) => resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: geminiParent, requested: {engine: 'codex', model},
+    });
+    for (const entry of [
+      {id: 'gpt-5.4'}, {id: 'full', displayName: 'GPT-5.4'}, {id: 'full', resolvedModel: 'gpt-5.4'},
+    ]) {
+      models = [entry];
+      for (const query of ['gpt-5.4', 'GPT 5.4']) {
+        const target = await resolve(query);
+        assert.equal(target.profile.id, second.id);
+        assert.equal(target.model, entry.resolvedModel ?? entry.id);
+      }
+    }
+    models = [];
+    second.model = 'gpt-5.4';
+    const direct = await resolve('GPT 5.4');
+    assert.equal(direct.profile.id, second.id);
+    assert.equal(direct.model, 'gpt-5.4');
+    models = [{id: 'gpt-mini'}];
+    assert.equal((await resolve('GPT Mini')).model, 'gpt-mini');
+    models = [{id: 'gpt-5.4-mini'}];
+    assert.equal((await resolve('gpt-5.4-mini')).profile.id, '.codex');
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+test('an exact audit model on another engine outranks an inferred engine shorthand', async () => {
+  const f = makeTestEnv();
+  try {
+    const read = f.fakeCatalog.readForEngineProfile;
+    f.fakeCatalog.readForEngineProfile = async (engine: string) => engine === 'gemini'
+      ? {models: [{id: 'opus', resolvedModel: 'claude-opus-5-5'}]}
+      : read(engine);
+    const target = await resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog,
+      parentChat: codexParent, requested: {model: 'opus'},
+    });
+    assert.equal(target.engine, 'gemini');
+    assert.equal(target.model, 'claude-opus-5-5');
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+test('offline Gemini rejects unresolved aliases and checks canonical IDs against the correct bucket', async () => {
+  const f = makeTestEnv();
+  try {
+    const capacity = new Capacity(f.cfg, f.store);
+    const resolve = (model: string) => resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, liveModelCatalog: f.fakeCatalog, capacity, store: f.store,
+      parentChat: codexParent, requested: {engine: 'gemini', profile: '.gemini', model},
+    });
+    for (const throws of [false, true]) {
+      f.fakeCatalog.readForEngineProfile = async () => {
+        if (throws) throw new Error('catalog unavailable');
+        return {models: []};
+      };
+      f.profiles[1].model = throws ? 'opus' : 'gemini-4-neon';
+      const observedAt = Date.now() / 1000;
+      capacity.observeWindows('.gemini', normalizeWindows([
+        {Bucket: 'gemini', UsedPercent: 20, CollectedAtUnixSeconds: observedAt},
+        {Bucket: 'gemini_3p', UsedPercent: 100, CollectedAtUnixSeconds: observedAt},
+      ]));
+      for (const alias of ['opus', 'sonnet', 'haiku', 'neon', 'carbon', 'hydrogen', 'argon', 'astra', 'other-model']) {
+        await assert.rejects(resolve(alias), {status: 400});
+      }
+      f.profiles[1].model = 'Claude Opus 5.5';
+      await assert.rejects(resolve('claude-opus-5-5'), {status: 503});
+      await assert.rejects(resolve('gpt-oss-120b'), {status: 503});
+      assert.equal((await resolve('gemini-4-neon')).model, 'gemini-4-neon');
+      f.store.setProfileState('.gemini', {});
+      capacity.observeWindows('.gemini', normalizeWindows([
+        {Bucket: 'gemini', UsedPercent: 100, CollectedAtUnixSeconds: observedAt},
+        {Bucket: 'gemini_3p', UsedPercent: 10, CollectedAtUnixSeconds: observedAt},
+      ]));
+      assert.equal((await resolve('claude-opus-5-5')).model, 'claude-opus-5-5');
+      await assert.rejects(resolve('gemini-4-neon'), {status: 503});
+      f.store.setProfileState('.gemini', {});
+    }
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
 test('Gemini opus shorthand checks the third-party quota before selecting a profile', async () => {
   const f = makeTestEnv();
   try {
@@ -576,6 +675,140 @@ test('Gemini opus shorthand checks the third-party quota before selecting a prof
   } finally {
     f.store.close();
     fs.rmSync(f.root, {recursive: true, force: true});
+  }
+});
+
+function manualAuditFixture(callbacks: Partial<Pick<SidecarAuditDeps, 'event' | 'notify'>> = {}) {
+  const f = makeTestEnv();
+  const capacity = new Capacity(f.cfg, f.store);
+  const conversationId = f.createBoundLane({...codexParent, entity: 'ManualReview'}).id;
+  const executions: {profile: string; model: string}[] = [];
+  const svc = new SidecarAuditService({
+    cfg: f.cfg, store: f.store, workspaceMail: f.mail, ownerTasks: f.ownerTasks,
+    capacity, allProfiles: () => f.profiles, liveModelCatalog: f.fakeCatalog,
+    isLaneStopped: () => false, isProjectStopped: () => false,
+    notify: () => {}, event: () => {}, triggerPump: () => {}, ...callbacks,
+    execEngine: async ({profile, model}) => {
+      executions.push({profile: profile.id, model});
+      return {
+        rawOutput: JSON.stringify({verdict: 'approved', summary: 'Clean', findings: []}),
+        stdout: '', stderr: '', exitCode: 0,
+      };
+    },
+  });
+  const start = (target: Parameters<typeof resolveAuditTarget>[0]['requested']) => svc.start({
+    conversationId, initiator: 'owner',
+    request: {key: `manual-${randomUUID()}`, ...target, goal: 'Independent audit of recent changes'},
+  });
+  const checkCompleted = async (id: string) => {
+    for (let i = 0; i < 250 && svc.activeGlobalCount(); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(svc.get(id)?.status, 'completed');
+    assert.equal(svc.activeGlobalCount(), 0);
+  };
+  const close = async () => {
+    await svc.shutdown();
+    f.store.close();
+    fs.rmSync(f.root, {recursive: true, force: true});
+  };
+  return {f, capacity, svc, executions, start, checkCompleted, close};
+}
+
+test('post-commit event and notify failures cannot orphan a running audit or its slot', async () => {
+  let startEvents = 0;
+  let notifications = 0;
+  const h = manualAuditFixture({
+    event: (_id, _type, title) => {
+      if (title.startsWith('Audit started')) {
+        startEvents++;
+        throw Object.assign(new Error('database is locked'), {code: 'SQLITE_BUSY'});
+      }
+    },
+    notify: () => {
+      if (++notifications === 1) throw new Error('listener failed');
+    },
+  });
+  try {
+    const {record, duplicate} = await h.start({engine: 'claude'});
+    assert.equal(duplicate, false);
+    assert.equal(record.status, 'running');
+    assert.equal(startEvents, 1);
+    assert.equal(notifications, 1);
+    assert.equal(h.svc.activeGlobalCount(), 1);
+    await h.checkCompleted(record.id);
+    assert.deepEqual(h.executions, [{profile: '.claude', model: 'claude-opus-4-6'}]);
+    assert.equal(h.svc.get(record.id)?.verdictKind, 'approved');
+  } finally {
+    await h.close();
+  }
+});
+
+test('automatic audits skip unsupported Gemini print bindings while pins report the binding error', async () => {
+  const h = manualAuditFixture();
+  try {
+    const {cfg, root, profiles} = h.f;
+    const unsupported = {...profiles[1], id: '.gemini-work', path: path.join(root, '.gemini-work')};
+    fs.mkdirSync(unsupported.path);
+    profiles.push(unsupported);
+    cfg.workerPool = {enabled: true, profiles: {
+      [unsupported.id]: {engine: 'gemini', enabled: true, maxConcurrent: 3, weight: 50},
+      '.gemini': {engine: 'gemini', enabled: true, maxConcurrent: 3, weight: 20},
+    }};
+    const request = {engine: 'gemini', model: 'gemini-4-neon'} as const;
+    const {record} = await h.start(request);
+    assert.equal(record.profile, '.gemini');
+    await h.checkCompleted(record.id);
+    assert.deepEqual(h.executions, [{profile: '.gemini', model: request.model}]);
+    await assert.rejects(h.start({...request, profile: unsupported.id}), {
+      status: 400, code: 'AUDIT_GEMINI_PROFILE_UNSUPPORTED',
+    });
+    cfg.workerPool.profiles!['.gemini'].enabled = false;
+    const fallback = await h.start({model: 'auto'});
+    assert.equal(fallback.record.engine, 'claude');
+    await h.checkCompleted(fallback.record.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('manual Codex and Claude audits preserve uncatalogued models and enforce restrictions on the literal ID', async () => {
+  const h = manualAuditFixture();
+  try {
+    const {cfg, profiles, store} = h.f;
+    cfg.workerPool = {enabled: false, disallowedProfiles: []};
+    for (const engine of ['codex', 'claude'] as const) {
+      const profile = profiles.find((p) => p.engine === engine)!;
+      profile.model = `${engine}-configured-v2`;
+      for (const model of [profile.model, `${engine}-custom-v3`]) {
+        const request = {engine, profile: profile.id, model, effort: 'high'};
+        await assert.rejects(h.start({engine, model}), {status: 400});
+        store.setProfileState(profile.id, {modelUnavailable: model});
+        await assert.rejects(h.start(request), {status: 503});
+        store.setProfileState(profile.id, {authError: true});
+        await assert.rejects(h.start(request), {status: 503});
+        store.setProfileState(profile.id, {});
+        h.capacity.observeWindows(profile.id, normalizeWindows([{
+          Bucket: engine, Window: 'model', ScopeType: 'model', Scope: model,
+          UsedPercent: 100, CollectedAtUnixSeconds: Date.now() / 1000,
+        }]));
+        await assert.rejects(h.start(request), {status: 503});
+        store.setProfileState(profile.id, {modelUnavailable: 'different-model'});
+        cfg.workerPool.disallowedProfiles = [profile.id];
+        await assert.rejects(h.start(request), {status: 503});
+        cfg.workerPool.disallowedProfiles = [];
+        h.capacity.error = 'snapshot unreadable';
+        await assert.rejects(h.start(request), {status: 503});
+        h.capacity.error = null;
+        const {record} = await h.start(request);
+        assert.equal(record.model, model);
+        assert.equal(record.profile, profile.id);
+        await h.checkCompleted(record.id);
+        assert.deepEqual(h.executions.at(-1), {profile: profile.id, model});
+      }
+    }
+    await assert.rejects(h.start({engine: 'gemini', profile: '.gemini', model: 'gemini-custom-v3'}), {status: 400});
+    assert.equal(h.executions.length, 4);
+  } finally {
+    await h.close();
   }
 });
 
@@ -4550,7 +4783,7 @@ test('G154-1: Codex Windows sandbox allowlist from config.toml, hardened path-sc
     assert.equal(resArgon1.modelLabel, 'Orchestrator (Argon)');
     assert.equal(resArgon1.effort, '');
 
-    // G154-P2-02: "argon" MUST probe gemini FIRST (zero cold codex/claude probes) and infer gemini offline!
+    // G154-P2-02: "argon" must probe Gemini first. Offline requests require a canonical ID.
     probedEngines.length = 0;
     const resArgon2 = await resolveAuditTarget({
       cfg: f.cfg,
@@ -4562,14 +4795,19 @@ test('G154-1: Codex Windows sandbox allowlist from config.toml, hardened path-sc
     assert.equal(resArgon2.model, 'gemini-pro-orchestrator-argon');
     assert.equal(probedEngines[0], 'gemini', '"argon" MUST prioritize gemini catalog first');
 
-    const resArgonOffline = await resolveAuditTarget({
+    await assert.rejects(resolveAuditTarget({
       cfg: f.cfg,
       allProfiles: f.profiles,
       liveModelCatalog: undefined,
       parentChat: parent,
       requested: {model: 'argon'},
+    }), {status: 400});
+    const resArgonOffline = await resolveAuditTarget({
+      cfg: f.cfg, allProfiles: f.profiles, parentChat: parent,
+      requested: {model: 'gemini-pro-orchestrator-argon'},
     });
-    assert.equal(resArgonOffline.engine, 'gemini', 'Offline fallback for "argon" MUST infer gemini');
+    assert.equal(resArgonOffline.engine, 'gemini');
+    assert.equal(resArgonOffline.model, 'gemini-pro-orchestrator-argon');
 
     const resNeon = await resolveAuditTarget({
       cfg: f.cfg,

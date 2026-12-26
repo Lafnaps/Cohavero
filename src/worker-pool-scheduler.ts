@@ -149,19 +149,24 @@ function profileIsUsable(profile: Profile): boolean {
   return Boolean(profile.hasLogin);
 }
 
+// Read-only settings inspections must remember failures from the last scheduling refresh.
+const lastRefreshThrew = new WeakMap<object, boolean>();
+const everObservedFile = new WeakSet<object>();
+const failedAccountEngines = new WeakMap<object, Set<Engine>>();
+
 function readQuotaSnapshot({capacity, allProfiles, activeByProfile}: ProfileSchedulingContext, refresh: boolean) {
   const accounts: ReturnType<Capacity['account']>[] = [];
-  const snapshotFailedEngines = new Set<Engine>();
-  let snapshotRefreshFailed = false;
-  if (refresh) {
+  const snapshotFailedEngines = new Set<Engine>(capacity && !refresh ? failedAccountEngines.get(capacity) : undefined);
+  if (capacity && refresh) {
     try {
-      capacity?.refresh?.();
+      capacity.refresh?.();
+      lastRefreshThrew.set(capacity, false);
     } catch {
-      snapshotRefreshFailed = true;
+      lastRefreshThrew.set(capacity, true);
     }
   }
-  // Capacity keeps its last good snapshot when refresh reports a read or parse error.
-  const failed = snapshotRefreshFailed || Boolean(capacity?.error);
+  const refreshThrew = capacity && lastRefreshThrew.get(capacity);
+  if (capacity?.file && !capacity.error && !refreshThrew) everObservedFile.add(capacity);
   const groupByProfile = new Map<string, string>();
   const groupActiveByKey = new Map<string, number>();
   // Disabled and disallowed siblings still contribute load and can carry shared restrictions.
@@ -180,6 +185,13 @@ function readQuotaSnapshot({capacity, allProfiles, activeByProfile}: ProfileSche
     const active = activeByProfile?.get(profile.id) ?? 0;
     groupActiveByKey.set(key, (groupActiveByKey.get(key) ?? 0) + active);
   }
+  if (capacity) failedAccountEngines.set(capacity, snapshotFailedEngines);
+  // AIQuotaExporter is optional on a new install. Capacity can retain an earlier export
+  // after a failed read, even if this scheduler has never seen a successful refresh.
+  const missingOptionalFile = capacity?.file && /\bENOENT\b/i.test(capacity.error ?? '') &&
+    !everObservedFile.has(capacity) && !accounts.some((a) =>
+      Array.isArray(a.windows) && a.windows.some((w: QuotaWindow) => w.source !== 'native'));
+  const failed = Boolean(refreshThrew || (capacity?.error && !missingOptionalFile));
   return {
     accounts,
     incomplete: (profile: Profile) => !profile.local && (failed || snapshotFailedEngines.has(profile.engine)),
@@ -187,8 +199,23 @@ function readQuotaSnapshot({capacity, allProfiles, activeByProfile}: ProfileSche
   };
 }
 
-function quotaWindowDetails(windows: QuotaWindow[], profile: Profile, targetModel: string, now: number) {
-  const fresh = relevantWindows(windows, profile.engine, targetModel).filter((w) => windowFresh(w, now));
+function mergeFreshWindows(windows: QuotaWindow[]) {
+  const merged = new Map<string, QuotaWindow>();
+  for (const w of windows) {
+    const key = JSON.stringify([w.bucket, w.duration || w.window, w.scopeType, w.scope]);
+    const prior = merged.get(key);
+    if (prior) {
+      const preference = w.observedAt - prior.observedAt ||
+        w.used! - prior.used! ||
+        (w.resetAt ?? 0) - (prior.resetAt ?? 0);
+      if (preference <= 0) continue;
+    }
+    merged.set(key, w);
+  }
+  return [...merged.values()];
+}
+
+function quotaWindowDetails(fresh: QuotaWindow[]) {
   const earliestReset = (a: QuotaWindow, b: QuotaWindow) =>
     (a.resetAt ?? Number.MAX_SAFE_INTEGER) - (b.resetAt ?? Number.MAX_SAFE_INTEGER);
   // The longest window wins, including when all observed windows are shorter than a day.
@@ -272,12 +299,17 @@ function evaluateProfileQuotaForModel(params: {
     };
   }
 
+  // mergeWindows can prefer a stale observation of the same physical window. Keep
+  // a separate view of fresh limits so a stale alias cannot erase them.
+  const freshWindows = aliases.flatMap((x) =>
+    relevantWindows(Array.isArray(x.windows) ? x.windows : [], profile.engine, targetModel)
+      .filter((w) => windowFresh(w, now)));
+  const {minFreshRemaining, ...details} = quotaWindowDetails(mergeFreshWindows(freshWindows));
   const groupWindows = aliases.reduce(
     (ws, x) => mergeWindows(ws, Array.isArray(x.windows) ? x.windows : []),
     [] as QuotaWindow[],
   );
   const q = evaluateWindows(groupWindows, profile.engine, targetModel, now);
-  const {minFreshRemaining, ...details} = quotaWindowDetails(groupWindows, profile, targetModel, now);
   // A stale sibling makes evaluateWindows.known false, but cannot lift a fresh limit.
   const effectiveRemaining = q.remaining !== null && minFreshRemaining !== null
     ? Math.min(q.remaining, minFreshRemaining)
@@ -353,10 +385,10 @@ export function inspectWorkerPoolProfileQuotas(
         store: params.store,
         now,
       });
-      if (snapshot.incomplete(profile) && (quota.state === 'available' || quota.state === 'low')) {
+      if (snapshot.incomplete(profile)) {
         quota = {
           ...quota,
-          state: 'unknown',
+          state: quota.state === 'available' || quota.state === 'low' ? 'unknown' : quota.state,
           remaining: null,
           longRemaining: null,
           longResetAt: null,

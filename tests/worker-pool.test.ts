@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,6 +12,7 @@ import {OwnerTasks} from '../src/owner-tasks.ts';
 import {Capacity} from '../src/capacity.ts';
 import {OwnerStopStore} from '../src/owner-stop-store.ts';
 import {WorkerPoolService} from '../src/worker-pool.ts';
+import type {WorkerLiveTelemetry} from '../src/worker-pool-schema.ts';
 import {SidecarAuditService} from '../src/sidecar-audit.ts';
 import {
   selectWorkerTarget,
@@ -2439,6 +2440,108 @@ test('G186 telemetry updates chat and active batches without writes, then preser
     h.cleanup();
   }
 });
+
+async function startTelemetryRun(t: TestContext, fail = false) {
+  let worker!: WorkerEngineExecInput;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const updates: Array<{id: string; telemetry?: WorkerLiveTelemetry | null}> = [];
+  const h = createHarness({
+    notifyTelemetry: id => {
+      updates.push({id, telemetry: h.service.activeBatches(new Map())[0]?.workers[0]?.telemetry});
+    },
+    execWorker: async input => {
+      worker = input;
+      await gate;
+      if (fail) throw new Error('Executor failed');
+      return {rawOutput: 'done', stdout: '', stderr: '', exitCode: 0, exitSignal: null, timedOut: false, aborted: input.signal.aborted};
+    },
+  });
+  t.after(async () => {
+    release();
+    t.mock.timers.reset();
+    await waitFor(() => !h.service.hasActiveWorkers());
+    h.cleanup();
+  });
+  await h.service.startBatch({
+    conversationId: h.chat.id,
+    request: {key: 'telemetry-burst', workers: [{goal: 'Review', workspace: 'read_only', engine: 'codex'}]},
+  });
+  await waitFor(() => Boolean(worker));
+  const finished = h.service['active'].get(worker.workerId)!.promise;
+  t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: Date.now()});
+  let seq = 0;
+  const emit = (lastTool: string, openTools = 1, phase: WorkerLiveTelemetry['phase'] = 'tool') => {
+    seq++;
+    const telemetry = {
+      phase, openTools, lastTool, lastActivityAt: new Date().toISOString(),
+      toolCalls: 2, steps: seq, activitySeq: seq, tokens: seq * 10,
+    };
+    worker.onTelemetry!(telemetry);
+    return {id: h.chat.id, telemetry};
+  };
+  const cancel = () => h.service.cancelWorker({conversationId: h.chat.id, workerId: worker.workerId});
+  const status = () => h.service.getWorker(worker.workerId, h.chat.id)?.status;
+  return {emit, updates, release, finished, cancel, status};
+}
+
+test('WorkerPoolService notifies tool changes immediately and flushes the latest burst update once', async t => {
+  const {emit, updates, release, finished, status} = await startTelemetryRun(t);
+  const read = emit('read_file');
+  t.mock.timers.tick(100);
+  emit('read_file');
+  t.mock.timers.tick(1400);
+  const run = emit('run_command');
+  assert.deepEqual(updates, [read, run]);
+
+  t.mock.timers.tick(100);
+  emit('run_command');
+  t.mock.timers.tick(350);
+  const latest = emit('run_command');
+  // The tool change cancelled the pending read notification and started a new window.
+  t.mock.timers.tick(2049);
+  assert.deepEqual(updates, [read, run]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(updates, [read, run, latest]);
+
+  t.mock.timers.tick(100);
+  emit('run_command');
+  const parallel = emit('run_command', 2);
+  const closed = emit('run_command', 0, 'thinking');
+  const response = emit('run_command', 0, 'responding');
+  assert.deepEqual(updates, [read, run, latest, parallel, closed, response]);
+  t.mock.timers.tick(2500);
+  const next = emit('run_command', 0, 'responding');
+  emit('run_command', 0, 'responding');
+  release();
+  await finished;
+  assert.equal(status(), 'completed');
+  emit('read_file');
+  t.mock.timers.tick(5000);
+  assert.deepEqual(updates, [read, run, latest, parallel, closed, response, next]);
+});
+
+for (const [outcome, reason] of [['cancelled', 'cancellation'], ['failed', 'executor failure']] as const) {
+  test('WorkerPoolService clears pending telemetry on ' + reason, async t => {
+    const {emit, updates, release, finished, cancel, status} = await startTelemetryRun(t, outcome === 'failed');
+    const first = emit('read_file');
+    t.mock.timers.tick(100);
+    emit('read_file');
+    const cancelling = outcome === 'cancelled' ? cancel() : undefined;
+    if (cancelling) {
+      // Cancellation can precede executor settlement by several seconds.
+      emit('run_command');
+      t.mock.timers.tick(2500);
+      assert.deepEqual(updates, [first]);
+    }
+    release();
+    await finished;
+    await cancelling;
+    assert.equal(status(), outcome);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(updates, [first]);
+  });
+}
 
 test('tool-only telemetry uses the dedicated notifier and appears only in the activity section', async () => {
   const {materializeAttachment} = await import('../src/attachment-storage.ts');

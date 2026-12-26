@@ -259,6 +259,61 @@ assert len('\n'.join(stream.activity_lines).encode()) <= 65536
   execFileSync(python, ['-I', '-c', check], {windowsHide: true, stdio: ['ignore', 'ignore', 'inherit']});
 });
 
+test('WSL supervisor counts each completion once and ignores replays and late starts at idle', () => {
+  const python = process.env.AW_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const check = String.raw`
+import json, sys, time
+${wslCodexStreamScript}
+events = []
+def emit(event, data): events.append(data)
+time.monotonic = lambda: now
+def timestamp(): return str(now)
+
+def feed(kind, action, key, **extra):
+    item = dict(id=key, type=action, **extra)
+    stream.feed((json.dumps(dict(type=kind, item=item)) + '\n').encode())
+
+key = 'x' * 128
+for started in (True, False):
+    now = 10.1
+    events.clear()
+    stream = CodexStream(dict(ms=10000, idle_ms=1000, tool_idle_ms=3000))
+    if started: feed('item.started', 'command_execution', key + '1')
+    now = 11
+    feed('item.completed', 'command_execution', key + '2')
+    before = stream.receipt('')
+    assert stream.steps == 1 and stream.seq == 1 + int(started)
+    assert stream.tool_calls == int(started) and not stream.open_tools
+    assert stream.phase == 'thinking' and stream.last_activity == 11
+    assert len(events) == stream.seq
+    now = 11.9
+    feed('item.completed', 'command_execution', key + '2')
+    feed('item.started', 'command_execution', key + '3')
+    assert stream.receipt('') == before and len(events) == stream.seq
+    assert stream.last_activity == 11 and stream.remaining(11.999, 20)[1] is None
+    assert stream.remaining(12, 20)[1] == 'idle'
+
+now = 13
+stream = CodexStream(dict(ms=10000, idle_ms=1000, tool_idle_ms=3000))
+feed('item.completed', 'agent_message', 'm', phase='final_answer', text='original')
+before = stream.receipt('')
+now = 13.9
+feed('item.completed', 'agent_message', 'm', phase='final_answer', text='replacement')
+feed('item.started', 'agent_message', 'm')
+feed('item.completed', 'reasoning', 'm')
+assert stream.receipt('') == before and stream.last_agent_text == 'original'
+assert stream.remaining(14, 20)[1] == 'idle'
+
+stream = CodexStream(dict(ms=10000))
+feed('item.started', 'command_execution', '')
+feed('item.completed', 'agent_message', '', text='first')
+feed('item.completed', 'agent_message', '', text='second')
+assert stream.tool_calls == 0 and not stream.open_tools
+assert stream.steps == stream.seq == 2 and stream.last_agent_text == 'second'
+`;
+  execFileSync(python, ['-I', '-c', check], {windowsHide: true, stdio: ['ignore', 'ignore', 'inherit']});
+});
+
 test('WSL supervisor excludes repeated failures and starts from both idle deadlines and bounds retained IDs', () => {
   const python = process.env.AW_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
   const check = String.raw`
@@ -319,6 +374,14 @@ for entries in (stream.open_tools, stream.seen_items):
     assert all(len(k) <= 128 for k in entries)
 assert len('\n'.join(stream.activity_lines).encode()) <= 65536
 assert stream.streaming and not stream.plain and 'command_execution' in stream.activity_lines[-2]
+for i in range(5001):
+    feed('item.completed', 'command_execution', key(i))
+assert not stream.open_tools and stream.steps == 5001
+assert len(stream.completed_items) == 256 and next(iter(stream.completed_items)) == key(4745)[:128]
+assert all(len(k) <= 128 for k in stream.completed_items)
+feed('item.completed', 'command_execution', key(4745))
+feed('item.completed', 'command_execution', key(5000))
+assert stream.steps == 5001 and stream.seq == 15003
 legacy = CodexStream(dict(ms=10000))
 legacy.feed(b'plain answer\n')
 assert not legacy.receipt('')['streaming'] and legacy.receipt('')['stdout'] == 'plain answer\n'

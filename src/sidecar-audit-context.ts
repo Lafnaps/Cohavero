@@ -326,24 +326,29 @@ function pickEffortForEntry(entry: ModelCatalogEntry | undefined, profile: Profi
   return profile.effort || 'high';
 }
 
-function matchModelInEntries(entries: ModelCatalogEntry[], query: string): ModelCatalogEntry | undefined {
+interface CatalogMatch {
+  entry: ModelCatalogEntry;
+  tier: 1 | 2 | 3 | 4 | 5;
+}
+
+function matchModelInEntries(entries: ModelCatalogEntry[], query: string): CatalogMatch | undefined {
   const clean = query.trim();
   if (!clean) return undefined;
   const lower = clean.toLowerCase();
   const nk = normKey(clean);
 
-  // 1. Exact ID or exact displayName
+  // 1. Exact ID, displayName or resolvedModel
   const exact = entries.find(
     (m) => m.id.toLowerCase() === lower || (m.displayName || '').toLowerCase() === lower ||
       m.resolvedModel?.toLowerCase() === lower,
   );
-  if (exact) return exact;
+  if (exact) return {entry: exact, tier: 1};
   if (!nk) return undefined;
 
   // 2. Normalized key match (e.g. "GPT-6.2-Astra" vs "gpt-6.2-astra", "Claude Opus 5.5" vs "claude-opus-5-5")
   const normExact = entries.find((m) => normKey(m.id) === nk || normKey(m.displayName || '') === nk ||
     normKey(m.resolvedModel || '') === nk);
-  if (normExact) return normExact;
+  if (normExact) return {entry: normExact, tier: 2};
 
   // 3. Friendly shorthand alias match (e.g. "neon", "carbon", "argon", "opus", "sonnet", "astra")
   const aliases: Record<string, string[]> = {
@@ -359,13 +364,13 @@ function matchModelInEntries(entries: ModelCatalogEntry[], query: string): Model
   if (aliasTargets) {
     for (const target of aliasTargets) {
       const hit = entries.find((m) => normKey(m.id) === normKey(target) || normKey(m.id).includes(normKey(target)));
-      if (hit) return hit;
+      if (hit) return {entry: hit, tier: 3};
     }
   }
 
   // 4. Substring match on normalized displayName / id
   const partial = entries.find((m) => normKey(m.displayName || '').includes(nk) || normKey(m.id).includes(nk));
-  if (partial) return partial;
+  if (partial) return {entry: partial, tier: 4};
 
   // 5. Multi-token match (e.g. "Gemini Argon" -> "gemini-pro-orchestrator-argon", "GPT Astra" -> newest/default gpt-6.2-astra)
   const tokens = clean
@@ -410,7 +415,7 @@ function matchModelInEntries(entries: ModelCatalogEntry[], query: string): Model
         if (a.idx !== b.idx) return a.idx - b.idx;
         return a.entry.id.length - b.entry.id.length;
       });
-      return indexedHits[0].entry;
+      return {entry: indexedHits[0].entry, tier: 5};
     }
   }
 
@@ -433,6 +438,7 @@ const AUDIT_DEFAULT_MODEL: Record<Engine, string> = {
   codex: 'gpt-6-astra',
   claude: 'claude-opus-4-6',
 };
+const GEMINI_OFFLINE_MODEL_ID = /^(?:gemini|claude|gpt-oss)[-_]/i;
 
 function auditSearch({allProfiles, requested, parentChat}: AuditTargetRequest) {
   const requestedProfile = requested.profile?.trim() || undefined;
@@ -517,6 +523,7 @@ export function resolveAuditTargetSync(
   }
 
   const selectCandidate = createAuditCandidateSelector(params);
+  const fuzzyMatches = new Map<string, AuditTargetResolution>();
   let catalogMiss = false;
   let compatible = false;
   function select(engine: Engine, offline = false): AuditTargetResolution | undefined {
@@ -528,33 +535,62 @@ export function resolveAuditTargetSync(
       // A removed pool entry must not reappear as a legacy fallback during this admission.
       if (!catalog || catalog.engine !== engine || catalog.path !== profile.path ||
           catalog.appDataDir !== profile.geminiAppDataDir || (catalog.pooled && !poolEntry)) return;
+      if (engine === 'gemini' && !requestedProfile) {
+        try {
+          validateGeminiPrintProfileBinding(profile);
+        } catch {
+          return;
+        }
+      }
       const entries = catalog.models;
-      const direct = Boolean(profile.model && normKey(profile.model) === normKey(modelQuery));
+      // Offline Gemini aliases cannot identify the regular vs third-party quota bucket.
+      if (engine === 'gemini' && modelQuery && !entries.length && !GEMINI_OFFLINE_MODEL_ID.test(modelQuery)) {
+        catalogMiss = true;
+        return;
+      }
+      // A normalized display name such as "Claude Opus 5.5" cannot replace a canonical offline ID.
+      const direct = Boolean(profile.model && normKey(profile.model) === normKey(modelQuery) &&
+        (engine !== 'gemini' || GEMINI_OFFLINE_MODEL_ID.test(profile.model)));
       const needsLiteral = Boolean(modelQuery && !entries.length && !direct);
       if (offline !== needsLiteral) return;
+      const match = modelQuery ? matchModelInEntries(entries, modelQuery) : undefined;
       const entry = modelQuery
-        ? matchModelInEntries(entries, modelQuery)
+        ? match?.entry
         : entries.find((m) => m.id === profile.model) || entries.find((m) => m.isDefault) || entries[0];
       if (viaGemini && !entry) return;
-      if (!entry && entries.length) {
+      const pinnedLiteral = Boolean(requestedProfile && (engine === 'codex' || engine === 'claude') && modelQuery && !entry);
+      if (!entry && entries.length && !pinnedLiteral) {
         catalogMiss = true;
         return;
       }
       const model = entry?.resolvedModel || entry?.id ||
-        (needsLiteral ? modelQuery : profile.model) || AUDIT_DEFAULT_MODEL[engine];
+        (needsLiteral || pinnedLiteral ? modelQuery : profile.model) || AUDIT_DEFAULT_MODEL[engine];
       compatible = true;
-      return {
+      const target = {
         engine, profile, model,
         modelLabel: (entry?.displayName || model).trim(),
         effort: profile.local && !entry ? '' : pickEffortForEntry(entry, profile, requested.effort),
         sameEngine: engine === parentChat.engine && model === parentChat.model,
       };
+      if (query && match && match.tier > 2) {
+        fuzzyMatches.set(profile.id, target);
+        return;
+      }
+      return target;
     });
   }
 
   for (const engine of engines) {
     const target = select(engine);
     if (target) return target;
+  }
+  // Try shorthand and partial matches only after every engine's exact matches have
+  // gone through the same quota and availability checks.
+  if (fuzzyMatches.size) {
+    for (const engine of engines) {
+      const target = selectCandidate(engine, requestedProfile, (profile) => fuzzyMatches.get(profile.id));
+      if (target) return target;
+    }
   }
   // Prefer confirmed catalog matches over passing a literal model to an offline provider.
   const fallbackEngine = explicitEngine ?? inferredEngine;
