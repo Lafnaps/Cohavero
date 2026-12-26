@@ -32,19 +32,25 @@ export interface DraftState {
   useEphemeralScratch: boolean;
   maxConcurrentGlobal: string;
   defaultTimeoutSeconds: string;
+  idleTimeoutSeconds: string;
+  toolIdleTimeoutSeconds: string;
   spawnJitterMinMs: string;
   spawnJitterMaxMs: string;
   auditMaxConcurrentGlobal: string;
   profiles: DraftProfileRow[];
 }
 
-export type GlobalMergeField =
-  | 'enabled' | 'useEphemeralScratch'
-  | 'maxConcurrentGlobal'
-  | 'defaultTimeoutSeconds'
-  | 'spawnJitterMinMs'
-  | 'spawnJitterMaxMs'
-  | 'auditMaxConcurrentGlobal';
+const globalFields = [
+  'enabled', 'useEphemeralScratch',
+  'maxConcurrentGlobal',
+  'defaultTimeoutSeconds',
+  'idleTimeoutSeconds',
+  'toolIdleTimeoutSeconds',
+  'spawnJitterMinMs',
+  'spawnJitterMaxMs',
+  'auditMaxConcurrentGlobal',
+] as const;
+export type GlobalMergeField = (typeof globalFields)[number];
 
 export type ProfileMergeField =
   | 'mode'
@@ -167,6 +173,8 @@ export function buildDraftFromSettings(
     useEphemeralScratch: workerPool.useEphemeralScratch ?? true,
     maxConcurrentGlobal: String(workerPool.maxConcurrentGlobal),
     defaultTimeoutSeconds: String(workerPool.defaultTimeoutSeconds),
+    idleTimeoutSeconds: String(workerPool.idleTimeoutSeconds ?? 240),
+    toolIdleTimeoutSeconds: String(workerPool.toolIdleTimeoutSeconds ?? 480),
     spawnJitterMinMs: String(workerPool.spawnJitterMinMs),
     spawnJitterMaxMs: String(workerPool.spawnJitterMaxMs),
     auditMaxConcurrentGlobal: String(auditMaxConcurrentGlobal),
@@ -268,55 +276,24 @@ export function threeWayMergeDraft(
   const discoveredById = new Map(remoteSnapshot.discoveredProfiles.map((p) => [p.id, p]));
   const conflicts: MergeConflict[] = [];
 
-  const mergedGlobals: Pick<
-    DraftState,
-    | 'enabled' | 'useEphemeralScratch'
-    | 'maxConcurrentGlobal'
-    | 'defaultTimeoutSeconds'
-    | 'spawnJitterMinMs'
-    | 'spawnJitterMaxMs'
-    | 'auditMaxConcurrentGlobal'
-  > = {
-    enabled: remoteDraft.enabled,
-    useEphemeralScratch: remoteDraft.useEphemeralScratch,
-    maxConcurrentGlobal: remoteDraft.maxConcurrentGlobal,
-    defaultTimeoutSeconds: remoteDraft.defaultTimeoutSeconds,
-    spawnJitterMinMs: remoteDraft.spawnJitterMinMs,
-    spawnJitterMaxMs: remoteDraft.spawnJitterMaxMs,
-    auditMaxConcurrentGlobal: remoteDraft.auditMaxConcurrentGlobal,
-  };
-
-  const globalFields: GlobalMergeField[] = [
-    'enabled', 'useEphemeralScratch',
-    'maxConcurrentGlobal',
-    'defaultTimeoutSeconds',
-    'spawnJitterMinMs',
-    'spawnJitterMaxMs',
-    'auditMaxConcurrentGlobal',
-  ];
-
-  for (const field of globalFields) {
-    const booleanField = field === 'enabled' || field === 'useEphemeralScratch';
-    const b = normalizeGlobalValue(field, baseDraft);
-    const l = normalizeGlobalValue(field, localDraft);
-    const r = normalizeGlobalValue(field, remoteDraft);
-    if (l === r) {
-      (mergedGlobals as any)[field] = booleanField ? l : localDraft[field];
-    } else if (l === b) {
-      (mergedGlobals as any)[field] = booleanField ? r : remoteDraft[field];
-    } else if (r === b) {
-      (mergedGlobals as any)[field] = booleanField ? l : localDraft[field];
+  const mergedGlobals = { ...localDraft };
+  globalFields.forEach(<K extends GlobalMergeField>(field: K) => {
+    const base = normalizeGlobalValue(field, baseDraft);
+    const local = normalizeGlobalValue(field, localDraft);
+    const remote = normalizeGlobalValue(field, remoteDraft);
+    if (local === remote || remote === base) return;
+    if (local === base) {
+      mergedGlobals[field] = remoteDraft[field];
     } else {
-      (mergedGlobals as any)[field] = booleanField ? l : localDraft[field];
       conflicts.push({
         kind: 'global',
         field,
         label: field,
-        localValue: booleanField ? l : localDraft[field],
-        remoteValue: booleanField ? r : remoteDraft[field],
+        localValue: localDraft[field],
+        remoteValue: remoteDraft[field],
       });
     }
-  }
+  });
 
   const baseById = new Map(baseDraft.profiles.map((p) => [p.id, p]));
   const localById = new Map(localDraft.profiles.map((p) => [p.id, p]));
@@ -464,6 +441,8 @@ export function serializeDraftComparable(draft: DraftState): string {
     useEphemeralScratch: draft.useEphemeralScratch,
     maxConcurrentGlobal: draft.maxConcurrentGlobal.trim(),
     defaultTimeoutSeconds: draft.defaultTimeoutSeconds.trim(),
+    idleTimeoutSeconds: draft.idleTimeoutSeconds.trim(),
+    toolIdleTimeoutSeconds: draft.toolIdleTimeoutSeconds.trim(),
     spawnJitterMinMs: draft.spawnJitterMinMs.trim(),
     spawnJitterMaxMs: draft.spawnJitterMaxMs.trim(),
     auditMaxConcurrentGlobal: draft.auditMaxConcurrentGlobal.trim(),
@@ -547,6 +526,7 @@ export function parseStrictInt(raw: string): number | null {
 
 export type SavePayloadValidationFailure =
   | { ok: false; kind: 'range'; fieldKey: string; profileId?: string; min: number; max: number }
+  | { ok: false; kind: 'idleOrder' }
   | { ok: false; kind: 'jitterOrder' };
 
 export function buildSavePayloadFromDraft(
@@ -560,6 +540,17 @@ export function buildSavePayloadFromDraft(
   const defaultTimeoutSeconds = parseStrictInt(draft.defaultTimeoutSeconds);
   if (defaultTimeoutSeconds === null || defaultTimeoutSeconds < 60 || defaultTimeoutSeconds > 3600) {
     return { ok: false, kind: 'range', fieldKey: 'workerPoolSettings.defaultTimeoutSeconds', min: 60, max: 3600 };
+  }
+  const idleTimeoutSeconds = parseStrictInt(draft.idleTimeoutSeconds);
+  if (idleTimeoutSeconds === null || idleTimeoutSeconds < 30 || idleTimeoutSeconds > 1800) {
+    return { ok: false, kind: 'range', fieldKey: 'workerPoolSettings.idleTimeoutSeconds', min: 30, max: 1800 };
+  }
+  const toolIdleTimeoutSeconds = parseStrictInt(draft.toolIdleTimeoutSeconds);
+  if (toolIdleTimeoutSeconds === null || toolIdleTimeoutSeconds < 60 || toolIdleTimeoutSeconds > 1800) {
+    return { ok: false, kind: 'range', fieldKey: 'workerPoolSettings.toolIdleTimeoutSeconds', min: 60, max: 1800 };
+  }
+  if (toolIdleTimeoutSeconds < idleTimeoutSeconds) {
+    return { ok: false, kind: 'idleOrder' };
   }
   const spawnJitterMinMs = parseStrictInt(draft.spawnJitterMinMs);
   if (spawnJitterMinMs === null || spawnJitterMinMs < 0 || spawnJitterMinMs > 60_000) {
@@ -636,6 +627,8 @@ export function buildSavePayloadFromDraft(
         useEphemeralScratch: draft.useEphemeralScratch,
         maxConcurrentGlobal,
         defaultTimeoutSeconds,
+        idleTimeoutSeconds,
+        toolIdleTimeoutSeconds,
         spawnJitterMinMs,
         spawnJitterMaxMs,
         profiles: profilesPayload,

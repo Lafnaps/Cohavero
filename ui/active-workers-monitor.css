@@ -43,6 +43,7 @@
 .worker-monitor-batch li:last-child { padding-block-end: 0; }
 .worker-monitor-batch li + li { border-block-start: 1px solid #33495f; }
 .worker-monitor-meta { color: #a4b9cd; margin-block-start: 5px; font-size: 12px; }
+.worker-monitor-batch .worker-telemetry-line { margin-block-start: 6px; font-size: 12px; }
 .worker-wsl { padding: 2px 6px; border-radius: 5px; color: #96e5e3; background: #1c4855; }
 .worker-elapsed { color: #bdcfdf; font-variant-numeric: tabular-nums; }
 .worker-monitor button.worker-open-chat { color: #b6e6ff; border: 1px solid #427594; background: #23465d; }

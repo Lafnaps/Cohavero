@@ -1,5 +1,7 @@
 .worker-pool-card {
   margin: 8px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
   border: 1px solid var(--line, rgba(255, 255, 255, 0.12));
   border-radius: 12px;
   background: var(--panel, rgba(255, 255, 255, 0.03));
@@ -127,6 +129,49 @@
   flex-wrap: wrap;
 }
 
+.worker-telemetry-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  color: var(--muted, #a4b9cd);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.worker-telemetry-line > * {
+  min-width: 0;
+}
+
+.worker-telemetry-phase {
+  color: #bcd9ff;
+  font-weight: 600;
+}
+
+.worker-telemetry-tool {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #c9d8e6;
+  font: 11px/1.5 var(--mono, ui-monospace, monospace);
+}
+
+.worker-telemetry-age {
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #afcdec;
+  background: rgba(88, 166, 255, 0.12);
+}
+
+.worker-telemetry-age.is-silent {
+  color: #f8d592;
+  background: rgba(236, 173, 60, 0.16);
+}
+
 .worker-pool-row-title {
   display: flex;
   align-items: center;
@@ -194,6 +239,8 @@
 
 .worker-pool-actions {
   display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   gap: 6px;
 }

@@ -25,6 +25,8 @@ function makeSnapshot(overrides: Partial<WorkerPoolSettingsSnapshot> = {}): Work
       useEphemeralScratch: true,
       maxConcurrentGlobal: 12,
       defaultTimeoutSeconds: 300,
+      idleTimeoutSeconds: 180,
+      toolIdleTimeoutSeconds: 420,
       spawnJitterMinMs: 1000,
       spawnJitterMaxMs: 3000,
       profiles: {
@@ -110,6 +112,82 @@ function makeSnapshot(overrides: Partial<WorkerPoolSettingsSnapshot> = {}): Work
     ...overrides,
   };
 }
+
+test('idle timeout drafts use legacy defaults and save strict integers within inclusive limits', () => {
+  const { workerPool, auditMaxConcurrentGlobal, discoveredProfiles } = makeSnapshot();
+  const draft = buildDraftFromSettings(workerPool, auditMaxConcurrentGlobal, discoveredProfiles);
+  assert.equal(draft.idleTimeoutSeconds, '180');
+  assert.equal(draft.toolIdleTimeoutSeconds, '420');
+  Reflect.deleteProperty(workerPool, 'idleTimeoutSeconds');
+  Reflect.deleteProperty(workerPool, 'toolIdleTimeoutSeconds');
+  const legacy = buildDraftFromSettings(workerPool, auditMaxConcurrentGlobal, discoveredProfiles);
+  assert.equal(legacy.idleTimeoutSeconds, '240');
+  assert.equal(legacy.toolIdleTimeoutSeconds, '480');
+
+  for (const [field, min] of [['idleTimeoutSeconds', 30], ['toolIdleTimeoutSeconds', 60]] as const) {
+    const changed = { ...draft, [field]: '300' };
+    assert.notEqual(serializeDraftComparable(changed), serializeDraftComparable(draft));
+    for (const invalid of ['', String(min - 1), '1801', '120.5', '1e2']) {
+      assert.deepEqual(buildSavePayloadFromDraft({ ...draft, [field]: invalid }, 'rev'), {
+        ok: false, kind: 'range', fieldKey: `workerPoolSettings.${field}`, min, max: 1800,
+      });
+    }
+  }
+  assert.deepEqual(buildSavePayloadFromDraft({ ...draft, toolIdleTimeoutSeconds: '179' }, 'rev'), {
+    ok: false, kind: 'idleOrder',
+  });
+  for (const [idle, tool] of [[30, 60], [1800, 1800]]) {
+    const built = buildSavePayloadFromDraft({
+      ...draft, idleTimeoutSeconds: String(idle), toolIdleTimeoutSeconds: String(tool),
+    }, 'rev');
+    assert.ok(built.ok);
+    assert.equal(built.payload.workerPool.idleTimeoutSeconds, idle);
+    assert.equal(built.payload.workerPool.toolIdleTimeoutSeconds, tool);
+  }
+});
+
+test('idle timeouts merge independently from disk and resolve competing edits on either limit', () => {
+  const snap = makeSnapshot();
+  const base = buildDraftFromSettings(snap.workerPool, snap.auditMaxConcurrentGlobal, snap.discoveredProfiles);
+  const local = { ...base, idleTimeoutSeconds: '210' };
+  const remote = makeSnapshot({
+    diskDiffersFromLive: true,
+    diskSettings: {
+      workerPool: { ...snap.workerPool, toolIdleTimeoutSeconds: 540 },
+      auditMaxConcurrentGlobal: snap.auditMaxConcurrentGlobal,
+    },
+  });
+  const clean = threeWayMergeDraft(base, local, remote);
+  assert.deepEqual(clean.conflicts, []);
+  assert.equal(clean.mergedDraft.idleTimeoutSeconds, '210');
+  assert.equal(clean.mergedDraft.toolIdleTimeoutSeconds, '540');
+
+  remote.diskSettings!.workerPool.idleTimeoutSeconds = 300;
+  const both = { ...local, toolIdleTimeoutSeconds: '600' };
+  const { mergedDraft, conflicts } = threeWayMergeDraft(base, both, remote);
+  assert.deepEqual(conflicts.map((c) => c.label), ['idleTimeoutSeconds', 'toolIdleTimeoutSeconds']);
+  assert.deepEqual(resolveMergeConflicts(mergedDraft, conflicts, 'mine'), both);
+  const server = resolveMergeConflicts(mergedDraft, conflicts, 'server');
+  assert.equal(server.idleTimeoutSeconds, '300');
+  assert.equal(server.toolIdleTimeoutSeconds, '540');
+});
+
+test('quota refreshes update discovery without making a draft dirty or adding usage to the save payload', () => {
+  const snap = makeSnapshot();
+  const base = buildDraftFromSettings(snap.workerPool, snap.auditMaxConcurrentGlobal, snap.discoveredProfiles);
+  snap.discoveredProfiles[0].quota = {
+    state: 'low', plan: 'pro', remainingPercent: 8, resetAt: null, fiveHourRemainingPercent: 12,
+    fiveHourResetAt: null, effectiveMaxConcurrent: 2, configuredMaxConcurrent: 4,
+    burnRatePerHour: 0.67, windowResetsSoon: false,
+  };
+  const { mergedDraft, conflicts } = threeWayMergeDraft(base, base, snap);
+  assert.deepEqual(conflicts, []);
+  assert.equal(mergedDraft.profiles.find((p) => p.id === '.codex-alpha')?.discovered?.quota?.remainingPercent, 8);
+  assert.equal(serializeDraftComparable(mergedDraft), serializeDraftComparable(base));
+  const built = buildSavePayloadFromDraft(mergedDraft, snap.configSha256);
+  assert.ok(built.ok);
+  assert.doesNotMatch(JSON.stringify(built.payload), /quota|burnRatePerHour/);
+});
 
 test('F9 & F11: audit-only save preserves blocked profile custom metadata and configured tie-break profile order', () => {
   const snap = makeSnapshot();
@@ -292,6 +370,8 @@ test('R2-02: stored configured engine is never overwritten by host discovery for
       useEphemeralScratch: true,
       maxConcurrentGlobal: 12,
       defaultTimeoutSeconds: 300,
+      idleTimeoutSeconds: 240,
+      toolIdleTimeoutSeconds: 480,
       spawnJitterMinMs: 1000,
       spawnJitterMaxMs: 3000,
       profiles: {

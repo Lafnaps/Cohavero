@@ -225,6 +225,65 @@ test('live quota changes leave disk and in-memory settings digests and CAS indep
   }
 });
 
+test('idle limits default on legacy configs, validate before commit and survive a live save and restart', async (t) => {
+  const root = makeTempDir('pool-idle-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { cfg, configPath } = createDiskBackedConfig(root);
+  const deps = { cfg, allProfiles: () => [] };
+  const initial = readWorkerPoolSettingsSnapshot(deps);
+  assert.equal(initial.workerPool.idleTimeoutSeconds, 240);
+  assert.equal(initial.workerPool.toolIdleTimeoutSeconds, 480);
+  assert.equal(initial.diskDiffersFromLive, false);
+  const save = (idleTimeoutSeconds: number, toolIdleTimeoutSeconds?: number) =>
+    applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: initial.configSha256,
+      auditMaxConcurrentGlobal: initial.auditMaxConcurrentGlobal,
+      workerPool: { ...initial.workerPool, idleTimeoutSeconds, toolIdleTimeoutSeconds },
+    });
+  await assert.rejects(save(270, 240), {
+    status: 400, code: 'WORKER_POOL_SETTINGS_INVALID', message: /toolIdleTimeoutSeconds/,
+  });
+  await assert.rejects(
+    applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: initial.configSha256,
+      auditMaxConcurrentGlobal: initial.auditMaxConcurrentGlobal,
+      workerPool: { ...initial.workerPool, idleTimeoutSeconds: undefined, toolIdleTimeoutSeconds: 120 },
+    }),
+    { status: 400, code: 'WORKER_POOL_SETTINGS_INVALID', message: /toolIdleTimeoutSeconds/ },
+  );
+  assert.deepEqual(readWorkerPoolSettingsSnapshot(deps), initial);
+  const saved = await save(300, 540);
+  assert.equal(saved.settings.diskDiffersFromLive, false);
+  for (const pool of [saved.settings.workerPool, cfg.workerPool, loadConfigFromPath(configPath).workerPool]) {
+    assert.equal(pool?.idleTimeoutSeconds, 300);
+    assert.equal(pool?.toolIdleTimeoutSeconds, 540);
+  }
+
+  const disk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  disk.workerPool.idleTimeoutSeconds = 600;
+  delete disk.workerPool.toolIdleTimeoutSeconds;
+  fs.writeFileSync(configPath, JSON.stringify(disk));
+  const changed = readWorkerPoolSettingsSnapshot(deps);
+  assert.equal(changed.diskDiffersFromLive, true);
+  assert.equal(changed.diskSettings?.workerPool.idleTimeoutSeconds, 600);
+  assert.equal(changed.diskSettings?.workerPool.toolIdleTimeoutSeconds, 600);
+});
+
+test('each idle limit participates in the in-memory settings revision', async () => {
+  for (const field of ['idleTimeoutSeconds', 'toolIdleTimeoutSeconds'] as const) {
+    const cfg = { testMode: true, workerPool: { idleTimeoutSeconds: 240, toolIdleTimeoutSeconds: 480 } } as Config;
+    const deps = { cfg, allProfiles: () => [] };
+    const before = readWorkerPoolSettingsSnapshot(deps);
+    cfg.workerPool = { ...before.workerPool, [field]: before.workerPool[field] + 30 };
+    assert.notEqual(readWorkerPoolSettingsSnapshot(deps).configSha256, before.configSha256);
+    await assert.rejects(applyWorkerPoolSettingsUpdate(deps, {
+      expectedConfigSha256: before.configSha256,
+      workerPool: before.workerPool,
+      auditMaxConcurrentGlobal: before.auditMaxConcurrentGlobal,
+    }), { status: 409, code: 'CONFIG_CAS_CONFLICT' });
+  }
+});
+
 test('live worker pool settings persist UTF-8 without BOM, preserve unrelated keys, hot-apply queued workers, and always reload via readConfig', async () => {
   const root = makeTempDir('cohavero-wps-live-');
   const repo = initTempGitRepo(root);
@@ -1554,6 +1613,7 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
   let conflictKind: 'disjoint' | 'same_field' = 'disjoint';
   let lastSavedPayload: any = null;
   let getSettingsCount = 0;
+  let postSettingsCount = 0;
 
   const buildSnapshot = () => ({
     workerPool: {
@@ -1709,6 +1769,7 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
       return;
     }
     if (url.pathname === '/api/worker-pool/settings' && req.method === 'POST') {
+      postSettingsCount++;
       const chunks: Buffer[] = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
@@ -1803,6 +1864,16 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
     assert.match(await blockedMismatchCard.textContent() || '', /Host engine: codex/);
     assert.equal(await blockedMismatchCard.locator('select').first().inputValue(), 'claude');
 
+    const idle = dialog.getByLabel('Idle timeout (sec)', { exact: true });
+    const toolIdle = dialog.getByLabel('Tool idle timeout (sec)', { exact: true });
+    assert.equal(await idle.inputValue(), '240');
+    assert.equal(await toolIdle.inputValue(), '480');
+    await toolIdle.fill('210');
+    await dialog.getByRole('button', { name: 'Save & apply live' }).click();
+    assert.equal(await dialog.getByRole('alert').textContent(), enExtras['workerPoolSettings.validationIdleOrder']);
+    assert.equal(postSettingsCount, 0);
+    await toolIdle.fill('480');
+
     // F8: Typing multiple characters into Max concurrent audits MUST keep focus inside the input (no focus jump!)
     const auditInput = dialog.locator('.wp-settings-field', { hasText: 'Max concurrent audits' }).locator('input');
     await auditInput.click();
@@ -1860,6 +1931,8 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
     assert.ok(lastSavedPayload);
     assert.equal(lastSavedPayload.expectedConfigSha256, 'sha-v2-concurrent');
     assert.equal(lastSavedPayload.auditMaxConcurrentGlobal, 12);
+    assert.equal(lastSavedPayload.workerPool.idleTimeoutSeconds, 240);
+    assert.equal(lastSavedPayload.workerPool.toolIdleTimeoutSeconds, 480);
     assert.equal(lastSavedPayload.workerPool.enabled, false, 'R2-01: Tab B concurrent pool disable MUST NOT be overwritten');
     assert.equal(lastSavedPayload.workerPool.profiles['.claude-peer']?.enabled, true, 'R2-01: Tab B added profile MUST be adopted');
     // F11: profile insertion order preserved

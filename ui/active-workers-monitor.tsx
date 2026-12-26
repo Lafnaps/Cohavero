@@ -4,7 +4,7 @@ import type {ActiveWorker, ActiveWorkerBatch, ActiveWorkersSnapshot} from '../sr
 import {useI18n} from './i18n/index';
 import {ResourceRefresh} from './resource-refresh';
 import {workerHint} from './worker-activity';
-import {formatElapsed, workerStatusLabel} from './worker-pool-card';
+import {formatElapsed, workerStatusLabel, WorkerTelemetryLine} from './worker-pool-card';
 import './active-workers-monitor.css';
 
 interface MonitorProps {
@@ -14,7 +14,7 @@ interface MonitorProps {
   onOpenChat: (batch: ActiveWorkerBatch) => void;
 }
 
-function BatchList({batches, busyId, cancel, onOpenChat}: {
+export function BatchList({batches, busyId, cancel, onOpenChat}: {
   batches: ActiveWorkerBatch[];
   busyId: string | null;
   cancel: (batch: ActiveWorkerBatch, worker?: ActiveWorker) => void;
@@ -22,9 +22,9 @@ function BatchList({batches, busyId, cancel, onOpenChat}: {
 }) {
   const i18n = useI18n();
   const {t} = i18n;
-  const [now, setNow] = useState(Date.now);
+  const [nowMs, setNowMs] = useState(Date.now);
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
   const groups = new Map<string, ActiveWorkerBatch[]>();
@@ -49,13 +49,14 @@ function BatchList({batches, busyId, cancel, onOpenChat}: {
         </div>
         <progress value={batch.counts.completed} max={Math.max(1,batch.counts.total)} aria-label={workerHint(batch.counts,t)}/>
         <ul>{batch.workers.map(w => {
+          const wLive = w.status === 'running' || w.status === 'stopping';
           const canCancel = batch.status === 'running' && (w.status === 'running' || w.status === 'queued');
           const metadata = [w.engine, w.profile, w.model, w.effort].filter(Boolean).join(' / ');
           return <li key={w.workerId}>
             <div className="worker-monitor-line">
               <strong><bdi>{w.label}</bdi></strong>
               <span className={'worker-pool-badge status-'+w.status}>{workerStatusLabel(w.status,t)}</span>
-              <bdi className="worker-elapsed" dir="ltr">{formatElapsed(w.startedAt || w.createdAt,w.finishedAt,now,i18n)}</bdi>
+              <bdi className="worker-elapsed" dir="ltr">{formatElapsed(w.startedAt || w.createdAt,w.finishedAt,nowMs,i18n)}</bdi>
               {canCancel && <button type="button" disabled={!!busyId} className="worker-cancel" onClick={()=>cancel(batch,w)}>
                 {busyId === w.workerId ? t('workers.cancelling') : t('workers.cancelOne')}
               </button>}
@@ -65,6 +66,7 @@ function BatchList({batches, busyId, cancel, onOpenChat}: {
               {w.wslDistro && <bdi className="worker-wsl bidi-ltr" dir="ltr">WSL: {w.wslDistro}</bdi>}
               {w.errorMessage && <span>{t('workers.monitor.details')}</span>}
             </div>
+            {wLive && w.telemetry && <WorkerTelemetryLine telemetry={w.telemetry} nowMs={nowMs} />}
           </li>;
         })}</ul>
       </article>)}

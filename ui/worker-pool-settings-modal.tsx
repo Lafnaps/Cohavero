@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { ProfileQuotaSchedulingSummary } from '../src/worker-pool-scheduler.ts';
 import type { WorkerPoolSettingsSnapshot } from '../src/worker-pool-settings.ts';
 import type { Engine } from '../src/types.ts';
-import { isImeComposing, useI18n } from './i18n/index.ts';
+import { isImeComposing, useI18n, type I18nContextValue } from './i18n/index.ts';
 import { containModalTab } from './modal-focus.ts';
 import {
   addCustomProfileToDraft,
@@ -28,6 +29,74 @@ interface FeedbackBanner {
   tone: 'ok' | 'error' | 'warn';
   text: string;
   conflict?: boolean;
+}
+
+export function formatResetCountdown(resetAt: number, nowMs: number, t: I18nContextValue['t']): string {
+  const minutes = Math.ceil((resetAt - nowMs) / 60_000);
+  if (!Number.isFinite(minutes) || minutes <= 0) return t('quota.resetElapsedCompact');
+  const hours = Math.floor(minutes / 60);
+  const time = hours >= 24
+    ? t('workerPoolSettings.quotaDurationDaysHours', { days: Math.floor(hours / 24), hours: hours % 24 })
+    : hours > 0
+      ? t('workerPoolSettings.quotaDurationHours', { hours })
+      : t('workerPoolSettings.quotaDurationMinutes', { minutes });
+  return t('workerPoolSettings.quotaResetIn', { time });
+}
+
+const quotaStateKeys = {
+  available: 'workerPoolSettings.quotaAvailable',
+  low: 'workerPoolSettings.quotaLow',
+  exhausted: 'workerPoolSettings.quotaExhausted',
+  auth: 'quota.loginRequired',
+  restricted: 'quota.restricted',
+  local: 'quota.localModel',
+  unknown: 'quota.noData',
+} as const;
+
+function ProfileQuotaBadges({ quota, showBurnRate, nowMs }: {
+  quota: ProfileQuotaSchedulingSummary;
+  showBurnRate: boolean;
+  nowMs: number;
+}) {
+  const { t, fmt } = useI18n();
+  const { state, remainingPercent, resetAt, fiveHourRemainingPercent, burnRatePerHour } = quota;
+  const danger = state === 'exhausted' || state === 'auth' || state === 'restricted';
+  const warn = state === 'low' || (remainingPercent !== null && remainingPercent <= 20);
+  const details = [];
+  if (danger || remainingPercent === null) details.push(t(quotaStateKeys[state]));
+  if (remainingPercent !== null) {
+    details.push(t('workerPoolSettings.quotaRemaining', { percent: fmt.number(remainingPercent, 1) }));
+  }
+  if (resetAt) {
+    details.push(quota.windowResetsSoon && resetAt > nowMs
+      ? t('workerPoolSettings.quotaResetSoon')
+      : formatResetCountdown(resetAt, nowMs, t));
+  }
+  return (
+    <div className="wp-profile-quota">
+      {quota.plan && <bdi className="wp-profile-badge" dir="ltr">{quota.plan}</bdi>}
+      <span className={'wp-profile-badge' + (danger ? ' danger' : warn ? ' warn' : '')}>
+        {details.join(' · ')}
+      </span>
+      {fiveHourRemainingPercent !== null && (
+        <span className={'wp-profile-badge' + (fiveHourRemainingPercent <= 20 ? ' warn' : '')}>
+          {t('workerPoolSettings.quotaFiveHour', { percent: fmt.number(fiveHourRemainingPercent, 1) })}
+        </span>
+      )}
+      {quota.effectiveMaxConcurrent < quota.configuredMaxConcurrent && (
+        <span className="wp-profile-badge warn">
+          {t('workerPoolSettings.quotaCapThrottled', {
+            effective: quota.effectiveMaxConcurrent, configured: quota.configuredMaxConcurrent,
+          })}
+        </span>
+      )}
+      {showBurnRate && burnRatePerHour !== null && (
+        <bdi className="wp-profile-badge" dir="ltr">
+          {t('workerPoolSettings.quotaBurnRate', { rate: fmt.number(burnRatePerHour, 2) })}
+        </bdi>
+      )}
+    </div>
+  );
 }
 
 export interface WorkerPoolSettingsModalProps {
@@ -59,6 +128,7 @@ export function WorkerPoolSettingsModal({
   );
 
   const [snapshot, setSnapshot] = useState<WorkerPoolSettingsSnapshot | null>(initialSnapshot ?? null);
+  const [nowMs, setNowMs] = useState(Date.now);
   const [draft, setDraft] = useState<DraftState | null>(initialDraft);
   const [baseDraft, setBaseDraft] = useState<DraftState | null>(initialDraft);
   const [baselineKey, setBaselineKey] = useState<string>(() =>
@@ -140,6 +210,13 @@ export function WorkerPoolSettingsModal({
       void loadSnapshot();
     }
   }, [initialSnapshot, loadSnapshot]);
+
+  useEffect(() => {
+    if (!snapshot?.discoveredProfiles.some((profile) => profile.quota?.resetAt)) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [snapshot]);
 
   const dirty = useMemo(() => {
     if (!draft) return false;
@@ -267,6 +344,8 @@ export function WorkerPoolSettingsModal({
     if (!built.ok) {
       if (built.kind === 'jitterOrder') {
         setFeedback({ tone: 'error', text: t('workerPoolSettings.validationJitterOrder') });
+      } else if (built.kind === 'idleOrder') {
+        setFeedback({ tone: 'error', text: t('workerPoolSettings.validationIdleOrder') });
       } else {
         const fieldLabel = built.profileId
           ? `${built.profileId} · ${t(built.fieldKey as any)}`
@@ -321,7 +400,7 @@ export function WorkerPoolSettingsModal({
     }
   }
 
-  return createPortal(
+  const content = (
     <div
       className="wp-settings-overlay"
       onMouseDown={(e) => {
@@ -564,6 +643,40 @@ export function WorkerPoolSettingsModal({
                     />
                   </label>
                   <label className="wp-settings-field">
+                    <span>{t('workerPoolSettings.idleTimeoutSeconds')}</span>
+                    <input
+                      type="number"
+                      min={30}
+                      max={1800}
+                      step={30}
+                      dir="ltr"
+                      disabled={controlsDisabled}
+                      value={draft.idleTimeoutSeconds}
+                      onChange={(e) => {
+                        const idleTimeoutSeconds = e.target.value;
+                        setFeedback(null);
+                        setDraft((prev) => (prev ? { ...prev, idleTimeoutSeconds } : prev));
+                      }}
+                    />
+                  </label>
+                  <label className="wp-settings-field">
+                    <span>{t('workerPoolSettings.toolIdleTimeoutSeconds')}</span>
+                    <input
+                      type="number"
+                      min={60}
+                      max={1800}
+                      step={30}
+                      dir="ltr"
+                      disabled={controlsDisabled}
+                      value={draft.toolIdleTimeoutSeconds}
+                      onChange={(e) => {
+                        const toolIdleTimeoutSeconds = e.target.value;
+                        setFeedback(null);
+                        setDraft((prev) => (prev ? { ...prev, toolIdleTimeoutSeconds } : prev));
+                      }}
+                    />
+                  </label>
+                  <label className="wp-settings-field">
                     <span>{t('workerPoolSettings.spawnJitterMinMs')}</span>
                     <input
                       type="number"
@@ -746,6 +859,10 @@ export function WorkerPoolSettingsModal({
                             </div>
                           </div>
 
+                          {row.discovered?.quota && (
+                            <ProfileQuotaBadges quota={row.discovered.quota} showBurnRate={row.mode === 'allow'} nowMs={nowMs} />
+                          )}
+
                           {showFields && (
                             <div className="wp-profile-fields">
                               <label className="wp-settings-field">
@@ -873,7 +990,7 @@ export function WorkerPoolSettingsModal({
           </div>
         </footer>
       </section>
-    </div>,
-    document.body,
+    </div>
   );
+  return typeof document === 'undefined' ? content : createPortal(content, document.body);
 }

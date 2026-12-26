@@ -2,6 +2,7 @@ import React, {useEffect, useState} from 'react';
 import type {
   ActiveWorkerPoolSummary,
   WorkerBatchCardSummary,
+  WorkerLiveTelemetry,
   WorkerRunStatus,
 } from '../src/worker-pool-schema';
 import {useI18n, type I18nContextValue, type I18nFormatter} from './i18n/index.ts';
@@ -73,6 +74,47 @@ export function formatElapsed(
   const m = Math.floor(secs / 60);
   const s = secs % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatTelemetryTokens(
+  tokens: number | null | undefined,
+  fmt: Pick<I18nFormatter, 'number'>,
+): string {
+  if (tokens == null || !Number.isFinite(tokens) || tokens < 0) return '';
+  if (tokens < 1_000) return fmt.number(tokens);
+  // At one decimal place, 999.95k rounds up to 1M.
+  if (tokens < 999_950) return fmt.number(tokens / 1_000, 1) + 'k';
+  return fmt.number(tokens / 1_000_000, 1) + 'M';
+}
+
+export function formatTelemetryAge(
+  lastActivityAt: string,
+  nowMs: number,
+  {t, fmt}: Pick<I18nContextValue, 't' | 'fmt'>,
+): {text: string; silent: boolean} | null {
+  const ageSec = Math.max(0, Math.round((nowMs - Date.parse(lastActivityAt)) / 1000));
+  if (!Number.isFinite(ageSec)) return null;
+  const silent = ageSec >= 60;
+  const s = fmt.number(ageSec % 60);
+  const age = silent
+    ? t('workers.telemetry.minSec', {m: fmt.number(Math.floor(ageSec / 60)), s})
+    : t('workers.telemetry.sec', {s});
+  return {text: t(silent ? 'workers.telemetry.silentFor' : 'workers.telemetry.activeAgo', {age}), silent};
+}
+
+export function WorkerTelemetryLine({telemetry, nowMs}: {telemetry: WorkerLiveTelemetry; nowMs: number}) {
+  const i18n = useI18n();
+  const {t, fmt} = i18n;
+  const {phase, lastTool, steps, toolCalls, tokens, lastActivityAt} = telemetry;
+  const age = formatTelemetryAge(lastActivityAt, nowMs, i18n);
+  const tokenCount = formatTelemetryTokens(tokens, fmt);
+  return <div className="worker-telemetry-line">
+    <span className="worker-telemetry-phase">{t(`workers.telemetry.phase.${phase}`)}</span>
+    {lastTool && <bdi className="worker-telemetry-tool" dir="ltr">{lastTool}</bdi>}
+    {(steps > 0 || toolCalls > 0 || tokens != null) && <span>{t('workers.telemetry.steps', {count: steps})}</span>}
+    {tokenCount && <bdi dir="ltr">{t('workers.telemetry.tokens', {tokens: tokenCount})}</bdi>}
+    {age && <span className={'worker-telemetry-age' + (age.silent ? ' is-silent' : '')}>{age.text}</span>}
+  </div>;
 }
 
 export function workerStatusLabel(status: WorkerRunStatus, t: I18nContextValue['t']): string {
@@ -332,7 +374,8 @@ export function WorkerBatchCard({
       {open && (
         <div className="worker-pool-body">
           {value.workers.map((w) => {
-            const wLive = w.status === 'queued' || w.status === 'running' || w.status === 'stopping';
+            const wLive = w.status === 'running' || w.status === 'stopping';
+            const pending = wLive || w.status === 'queued';
             return (
               <div key={w.workerId} className="worker-pool-row">
                 <div className="worker-pool-row-top">
@@ -373,7 +416,7 @@ export function WorkerBatchCard({
                         {t('workers.downloadLog')}
                       </a>
                     )}
-                    {wLive && post && (
+                    {pending && post && (
                       <button
                         type="button"
                         className="worker-pool-btn danger"
@@ -385,8 +428,9 @@ export function WorkerBatchCard({
                     )}
                   </div>
                 </div>
+                {wLive && w.telemetry && <WorkerTelemetryLine telemetry={w.telemetry} nowMs={nowMs} />}
                 {w.errorMessage && <div className="worker-pool-error">{w.errorMessage}</div>}
-                {w.summary && !wLive && <div className="worker-pool-summary">{w.summary}</div>}
+                {w.summary && !pending && <div className="worker-pool-summary">{w.summary}</div>}
               </div>
             );
           })}

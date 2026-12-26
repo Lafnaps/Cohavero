@@ -14,6 +14,8 @@ import {
   MAX_WORKER_IDLE_TIMEOUT_SECONDS,
   MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
 } from './worker-pool-schema.ts';
 export interface BackupNativeSource {
   hostId: string;
@@ -248,8 +250,9 @@ export function validateWorkerPoolConfig(
       throw Error(`workerPool.${key} must be an integer between ${min} and ${max}`);
     }
   }
-  if (wp.idleTimeoutSeconds !== undefined && wp.toolIdleTimeoutSeconds !== undefined &&
-      wp.toolIdleTimeoutSeconds < wp.idleTimeoutSeconds) {
+  const effectiveIdleTimeout = wp.idleTimeoutSeconds ?? DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS;
+  const effectiveToolIdleTimeout = wp.toolIdleTimeoutSeconds ?? Math.max(effectiveIdleTimeout, DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS);
+  if (effectiveToolIdleTimeout < effectiveIdleTimeout) {
     throw Error('workerPool.toolIdleTimeoutSeconds cannot be less than workerPool.idleTimeoutSeconds');
   }
   if (

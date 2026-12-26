@@ -28,8 +28,10 @@ import {
   DEFAULT_WSL_CODEX_PATH,
   DEFAULT_SPAWN_JITTER_MAX_MS,
   DEFAULT_SPAWN_JITTER_MIN_MS,
+  DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
   DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL,
   DEFAULT_WORKER_TIMEOUT_SECONDS,
+  DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
 } from './worker-pool-schema.ts';
 
 export type ProfileAuthStatus = 'authenticated' | 'unauthenticated' | 'unknown';
@@ -55,6 +57,8 @@ export interface NormalizedWorkerPoolSettings {
   wslCodexPath?: string;
   maxConcurrentGlobal: number;
   defaultTimeoutSeconds: number;
+  idleTimeoutSeconds: number;
+  toolIdleTimeoutSeconds: number;
   spawnJitterMinMs: number;
   spawnJitterMaxMs: number;
   profiles: Record<string, WorkerPoolProfileConfig>;
@@ -163,6 +167,7 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
     disallowedProfiles.push(trimmed);
   }
 
+  const idleTimeoutSeconds = raw?.idleTimeoutSeconds ?? DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS;
   return {
     enabled: Boolean(raw?.enabled),
     useEphemeralScratch: raw?.useEphemeralScratch ?? true,
@@ -171,6 +176,8 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
     wslCodexPath: raw?.wslCodexPath ?? DEFAULT_WSL_CODEX_PATH,
     maxConcurrentGlobal: raw?.maxConcurrentGlobal ?? DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL,
     defaultTimeoutSeconds: raw?.defaultTimeoutSeconds ?? DEFAULT_WORKER_TIMEOUT_SECONDS,
+    idleTimeoutSeconds,
+    toolIdleTimeoutSeconds: raw?.toolIdleTimeoutSeconds ?? Math.max(idleTimeoutSeconds, DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS),
     spawnJitterMinMs: raw?.spawnJitterMinMs ?? DEFAULT_SPAWN_JITTER_MIN_MS,
     spawnJitterMaxMs: raw?.spawnJitterMaxMs ?? DEFAULT_SPAWN_JITTER_MAX_MS,
     profiles,

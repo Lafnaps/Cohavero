@@ -172,6 +172,12 @@ test('full worker slots never override model, quota, account or snapshot restric
     return account(p);
   };
   assert.equal(audit(), undefined);
+  const failedSummary = inspectWorkerPoolProfileQuotas(context)[secondary];
+  assert.equal(failedSummary.state, 'unknown');
+  assert.equal(failedSummary.remainingPercent, null);
+  assert.equal(failedSummary.resetAt, null);
+  assert.equal(failedSummary.fiveHourRemainingPercent, null);
+  assert.equal(failedSummary.burnRatePerHour, null);
 });
 
 test('a shared account contributes windows and quota blocks even when its alias is disallowed', () => {

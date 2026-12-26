@@ -324,7 +324,16 @@ export function inspectWorkerPoolProfileQuotas(
         now,
       });
       if (snapshotFailedEngines.has(profile.engine) && (quota.state === 'available' || quota.state === 'low')) {
-        quota = {...quota, state: 'unknown', remaining: null};
+        quota = {
+          ...quota,
+          state: 'unknown',
+          remaining: null,
+          longRemaining: null,
+          longResetAt: null,
+          longDurationMinutes: null,
+          shortRemaining: null,
+          shortResetAt: null,
+        };
       }
     } catch {
       quota = {state: 'unknown', remaining: null, blockedUntil: 0, ordinaryUsageAllowed: null, modelUnavailable: false};
