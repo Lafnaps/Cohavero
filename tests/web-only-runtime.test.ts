@@ -1,9 +1,16 @@
-import test from 'node:test';
+import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import fs from 'node:fs';
+import {createServer} from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {pathToFileURL} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {Store} from '../src/store.ts';
+import {DOCUMENT_DOWNLOAD_MAX_BYTES} from '../src/document-reader.ts';
 import {existingEntityConversation} from '../src/web-only.ts';
 import {selectCurrentConversation} from '../src/current-session.ts';
 import {entities} from '../src/catalog.ts';
@@ -11,6 +18,104 @@ import {createWorkspaceDispatch} from '../src/manager-dispatch-loop.ts';
 import {createTurnEngine} from '../src/manager-turn-engine.ts';
 import {createTestManagerContext} from './manager-test-context.ts';
 import type {EntitySpec} from '../src/types.ts';
+
+const testRoot=fs.mkdtempDisposableSync(path.join(fs.realpathSync(process.env.AW_TEST_ROOT || os.tmpdir()),'web-'));
+after(()=>testRoot.remove());
+
+test('live document downloads serve bounded binary GET and HEAD and deny protected files', async (t) => {
+  const root = testRoot.path;
+  const projects = path.join(root,'projects');
+  const project = path.join(projects,'Example');
+  fs.mkdirSync(project,{recursive:true});
+  const host = '127.0.0.1';
+  const reservation = createServer().listen(0,host);
+  await once(reservation,'listening');
+  const address = reservation.address();
+  assert.ok(address && typeof address==='object');
+  const port = address.port;
+  await new Promise<void>(resolve=>reservation.close(()=>resolve()));
+  const config = path.join(root,'web-config.json');
+  fs.writeFileSync(config,JSON.stringify({
+    testMode:true,host,port,projects,userRoot:path.join(root,'profiles'),assets:path.join(root,'assets'),
+  }));
+  const web = spawn(process.execPath,['--experimental-transform-types','src/web.ts'],{
+    env:{...process.env,AW_ROOT:root,AW_CONFIG:config},windowsHide:true,stdio:'ignore',
+  });
+  t.after(async()=>{
+    if (web.exitCode===null && web.signalCode===null) {
+      const exited = once(web,'exit');
+      web.kill();
+      await exited;
+    }
+  });
+  const origin = `http://${host}:${port}`;
+  for (let attempt=0; ; attempt++) {
+    assert.equal(web.exitCode,null,'Web server exited before becoming ready');
+    assert.ok(attempt<150,'Timed out waiting for the web server');
+    const health = await fetch(origin+'/internal/health',{signal:AbortSignal.timeout(1000)}).catch(()=>null);
+    if (health?.ok && (await health.json()).pid===web.pid) break;
+    await delay(50);
+  }
+  const request = (file:string,method='GET',route='/api/document/download') =>
+    fetch(origin+route+'?'+new URLSearchParams({path:pathToFileURL(file).href}),{method,signal:AbortSignal.timeout(5000)});
+  const name='Quick Check.exe';
+  const file=path.join(project,name);
+  const bytes=Buffer.alloc(128*1024+1,0x80);
+  bytes.set([0x4d,0x5a,0,0xff]);
+  bytes[bytes.length-1]=0x42;
+  fs.writeFileSync(file,bytes);
+  const meta=await request(file,'GET','/api/document');
+  assert.equal(meta.status,200);
+  assert.deepEqual(await meta.json(),{kind:'download',name,path:file,size:bytes.length,text:'',markdown:false,fragment:'',line:0});
+  const raw=await request(file,'GET','/api/document/raw');
+  assert.equal(raw.status,400);
+  assert.equal((await raw.json()).code,'DOCUMENT_UNSUPPORTED_RAW');
+  for (const method of ['GET','HEAD']) {
+    const response=await request(file,method);
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('content-type'),'application/octet-stream');
+    assert.equal(response.headers.get('content-length'),String(bytes.length));
+    assert.equal(response.headers.get('content-disposition'),`attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
+    assert.equal(response.headers.get('content-security-policy'),"default-src 'none'; sandbox");
+    assert.equal(response.headers.get('x-content-type-options'),'nosniff');
+    assert.equal(response.headers.get('cache-control'),'no-store');
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),method==='GET'?bytes:Buffer.alloc(0));
+  }
+  fs.truncateSync(file,0);
+  const empty=await request(file);
+  assert.equal(empty.status,200);
+  assert.equal(empty.headers.get('content-length'),'0');
+  assert.equal((await empty.arrayBuffer()).byteLength,0);
+  fs.truncateSync(file,DOCUMENT_DOWNLOAD_MAX_BYTES+1);
+  for (const route of ['/api/document','/api/document/download']) {
+    const oversized=await request(file,'GET',route);
+    assert.equal(oversized.status,400);
+    assert.equal((await oversized.json()).errorKey,'document.DOCUMENT_DOWNLOAD_TOO_LARGE');
+    const missing=await request(path.join(project,'missing.exe'),'GET',route);
+    assert.equal(missing.status,404);
+    assert.equal((await missing.json()).errorKey,'document.DOCUMENT_NOT_FOUND');
+  }
+  for(const dir of ['Private','Secrets']) {
+    const protectedFile=path.join(project,dir,name);
+    fs.mkdirSync(path.dirname(protectedFile));
+    fs.writeFileSync(protectedFile,bytes);
+    for (const method of ['GET','HEAD']) {
+      const response=await request(protectedFile,method);
+      assert.equal(response.status,403);
+      assert.equal(response.headers.get('content-disposition'),null);
+      const body=Buffer.from(await response.arrayBuffer());
+      if (method==='HEAD') assert.equal(body.length,0);
+      else {
+        assert.match(response.headers.get('content-type') || '',/^application\/json/);
+        assert.ok(!body.includes(bytes.subarray(0,4)));
+        const error=JSON.parse(body.toString());
+        assert.equal(error.code,'DOCUMENT_PROTECTED');
+        assert.equal(error.errorKey,'document.DOCUMENT_PROTECTED');
+        assert.equal(error.localPath,protectedFile);
+      }
+    }
+  }
+});
 
 const managerSource = fs.readFileSync(new URL('../src/manager.ts', import.meta.url), 'utf8');
 const poolSource = fs.readFileSync(new URL('../src/manager-agent-pool.ts', import.meta.url), 'utf8');
@@ -52,7 +157,7 @@ const lanes = [
 ];
 
 test('actual catalog reads per-engine charter identity instead of legacy session/profile fields', () => {
-  const root = fs.mkdtempSync(path.join(process.env.AW_TEST_ROOT!, 'charters-')),
+  const root = fs.mkdtempSync(path.join(testRoot.path, 'charters-')),
     projects = path.join(root, 'projects');
   fs.mkdirSync(projects);
   for (const lane of lanes) {
@@ -82,7 +187,7 @@ for (const lane of lanes)
   test(lane.entity + ': exact charter/profile reopens history without a new chat or historical rewrite', (t) => {
     const store = privateStore(t),
       project = randomUUID(),
-      cwd = path.join(process.env.AW_TEST_ROOT!, lane.entity);
+      cwd = path.join(testRoot.path, lane.entity);
     const spec = {
       id: randomUUID(),
       project,

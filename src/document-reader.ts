@@ -3,15 +3,15 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import type {Config} from './config.ts';
 import {entities} from './catalog.ts';
-import {stripInvisibleUrlChars} from './document-links.ts';
+import {
+  DOCUMENT_DOWNLOAD_TOO_LARGE,
+  DOCUMENT_IMAGE_EXTS,
+  DOCUMENT_TEXT_EXTENSIONS as textExtensions,
+  stripInvisibleUrlChars,
+} from './document-links.ts';
 import {loadValidatedStoragePaths} from './storage-routing.ts';
 
 const projectHash = (v: string | Buffer) => createHash('sha256').update(v).digest('hex');
-const textExtensions = new Set(
-  '.md .txt .json .yaml .yml .toml .ini .cfg .conf .xml .csv .log .ts .tsx .js .jsx .mjs .cjs .css .html .htm .svg .py .ps1 .cmd .bat .sh .sql .pas .dpr .dproj .c .cpp .h .hpp .cs .rs .go .java .kt .gradle .properties .env.example'.split(
-    ' ',
-  ),
-);
 export const PROTECTED_PROJECT_SEGMENT =
   /^(?:secrets?|private|credentials|\.(?:codex|claude).*)$/i;
 export const SENSITIVE_PROJECT_FILE =
@@ -60,8 +60,8 @@ export function safeProjectFile(root: string, relative: string, allowMissing = f
   if (allowMissing)
     while (!fs.existsSync(ancestor) && ancestor !== base) ancestor = path.dirname(ancestor);
   const real = path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, file));
-  if (!allowed(real) || (fs.existsSync(real) ? !fs.statSync(real).isFile() : !allowMissing))
-    throw Error('File is outside the working directory');
+  if (!allowed(real)) throw Error('File is outside the working directory');
+  if ((!allowMissing || fs.existsSync(real)) && !fs.statSync(real).isFile()) throw documentNotFile();
   return real;
 }
 
@@ -111,6 +111,8 @@ export function listProjectFiles(root: string, query = '', limit = 300) {
   return {files: result, truncated: truncated || todo.length > 0};
 }
 
+class BinaryProjectFileError extends Error {}
+
 export function previewProjectFile(root: string, relative: string) {
   const file = safeProjectFile(root, relative),
     stat = fs.statSync(file);
@@ -119,7 +121,7 @@ export function previewProjectFile(root: string, relative: string) {
   if (!textExtensions.has(path.extname(file).toLowerCase()))
     throw Error('Only download is available for this format');
   const bytes = fs.readFileSync(file);
-  if (bytes.includes(0)) throw Error('Binary file');
+  if (bytes.includes(0)) throw new BinaryProjectFileError('Binary file');
   return {
     path: relative,
     text: bytes.toString('utf8'),
@@ -128,7 +130,7 @@ export function previewProjectFile(root: string, relative: string) {
   };
 }
 
-const DOCUMENT_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+export const DOCUMENT_DOWNLOAD_MAX_BYTES = 256 * 1024 * 1024;
 export const DOCUMENT_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 const DOCUMENT_LINK_ERROR_MSG = 'Symbolic links and reparse points are not accessible in project preview.';
 
@@ -248,6 +250,7 @@ function resolveDocumentTarget(cfg: Config, target: string, project = '', base =
   let fragment = '';
   const hash = value.indexOf('#');
   if (hash >= 0) { fragment = value.slice(hash + 1); value = value.slice(0, hash); }
+  if (/^file:/i.test(value)) value = value.split('?', 1)[0];
   const suffix = value.match(/:(\d+)(?::\d+)?$/);
   const line = Number(suffix?.[1] || fragment.match(/^L(\d+)$/i)?.[1] || 0);
   if (suffix) value = value.slice(0, suffix.index);
@@ -358,6 +361,65 @@ function resolveDocumentTarget(cfg: Config, target: string, project = '', base =
   return {root, file, relative, fragment, line};
 }
 
+function sameDocument(a: fs.BigIntStats, b: fs.BigIntStats) {
+  return (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'] as const).every(k => a[k] === b[k]);
+}
+
+function documentChanged() {
+  return new DocumentReadError('File changed while reading. Try opening it again.', {code: 'DOCUMENT_CHANGED', status: 409});
+}
+
+function documentNotFound() {
+  return new DocumentReadError('Document not found on the server. The file may have been moved or reside on another machine.', {
+    code: 'DOCUMENT_NOT_FOUND', status: 404,
+  });
+}
+
+function documentNotFile() {
+  return new DocumentReadError('Target path is not a regular file.', {code: 'DOCUMENT_NOT_FILE', status: 400});
+}
+
+function openVerifiedDownload({root, file, relative}: ReturnType<typeof resolveDocumentTarget>) {
+  let fd: number | undefined;
+  try {
+    if (!relative) throw documentNotFile();
+    const real = safeProjectFile(root, relative);
+    const initial = fs.lstatSync(file, {bigint: true});
+    if (!initial.isFile() || initial.isSymbolicLink()) throw documentChanged();
+    fd = fs.openSync(real, 'r');
+    const before = fs.fstatSync(fd, {bigint: true});
+    if (!before.isFile()) throw documentNotFile();
+    const after = fs.lstatSync(real, {bigint: true});
+    if (!after.isFile() || after.isSymbolicLink() || !sameDocument(initial, before) || !sameDocument(before, after)) {
+      throw documentChanged();
+    }
+    rejectSymlinkPath(file);
+    if (before.size > BigInt(DOCUMENT_DOWNLOAD_MAX_BYTES)) {
+      throw new DocumentReadError('File downloads are limited to 256 MiB.', {code: DOCUMENT_DOWNLOAD_TOO_LARGE, status: 400});
+    }
+    return {path: file, name: path.basename(file), size: Number(before.size), fd};
+  } catch (e: any) {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (e instanceof DocumentReadError) throw e;
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') throw fd === undefined ? documentNotFound() : documentChanged();
+    throw new DocumentReadError('Could not open the file for download.', {code: 'DOCUMENT_READ_FAILED'});
+  }
+}
+
+/** The caller owns the verified descriptor and must close it or transfer it to a bounded stream. */
+export function openDocumentDownload(cfg: Config, target: string, project = '', base = '') {
+  return openVerifiedDownload(resolveDocumentTarget(cfg, target, project, base));
+}
+
+function downloadMetadata(target: ReturnType<typeof resolveDocumentTarget>) {
+  const {fd, ...metadata} = openVerifiedDownload(target);
+  fs.closeSync(fd);
+  return {
+    kind: 'download' as const, ...metadata, text: '', markdown: false,
+    fragment: target.fragment, line: target.line,
+  };
+}
+
 /** Read bounded bytes from a single open file descriptor; rejects growth over limit or TOCTOU identity drift. */
 export function readBoundedImageDescriptor(
   real: string,
@@ -367,14 +429,12 @@ export function readBoundedImageDescriptor(
   let fd: number;
   try { fd = fs.openSync(real, 'r'); }
   catch (e: any) {
-    if (e?.code === 'ENOENT') throw new DocumentReadError('Document not found on the server. The file may have been moved or reside on another machine.', {code: 'DOCUMENT_NOT_FOUND', status: 404});
+    if (e?.code === 'ENOENT') throw documentNotFound();
     throw new DocumentReadError('Failed to open image.', {code: 'DOCUMENT_READ_FAILED', status: 400});
   }
   try {
     const before = fs.fstatSync(fd, {bigint: true});
-    if (!before.isFile()) {
-      throw new DocumentReadError('Target path is not a regular file.', {code: 'DOCUMENT_NOT_FILE', status: 400});
-    }
+    if (!before.isFile()) throw documentNotFile();
     if (before.size > BigInt(maxBytes)) {
       throw new DocumentReadError(
         'Image preview supports files up to 10 MB; open the file locally or ask to attach it to the chat.',
@@ -404,10 +464,7 @@ export function readBoundedImageDescriptor(
       after = fs.lstatSync(real, {bigint: true});
     } catch (e: any) {
       if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
-        throw new DocumentReadError('File changed while reading. Try opening it again.', {
-          code: 'DOCUMENT_CHANGED',
-          status: 409,
-        });
+        throw documentChanged();
       }
       throw new DocumentReadError('Failed to verify image integrity.', {
         code: 'DOCUMENT_READ_FAILED',
@@ -418,14 +475,9 @@ export function readBoundedImageDescriptor(
       !after.isFile() ||
       after.isSymbolicLink() ||
       BigInt(total) !== handle.size ||
-      (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'] as const).some(
-        k => before[k] !== handle[k] || before[k] !== after[k],
-      )
+      !sameDocument(before, handle) || !sameDocument(before, after)
     ) {
-      throw new DocumentReadError('File changed while reading. Try opening it again.', {
-        code: 'DOCUMENT_CHANGED',
-        status: 409,
-      });
+      throw documentChanged();
     }
     const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
     const mime = detectRasterImageMime(bytes);
@@ -446,7 +498,7 @@ function loadVerifiedImage(root: string, relative: string, file: string) {
   let real: string;
   try { real = safeProjectFile(root, relative); }
   catch (e: any) {
-    if (e?.code === 'ENOENT') throw new DocumentReadError('Document not found on the server. The file may have been moved or reside on another machine.', {code: 'DOCUMENT_NOT_FOUND', status: 404});
+    if (e?.code === 'ENOENT') throw documentNotFound();
     throw new DocumentReadError(e?.message || 'This file is not accessible in project preview', {code: 'DOCUMENT_UNAVAILABLE', status: 400});
   }
   const {bytes, mime, sha256} = readBoundedImageDescriptor(real);
@@ -465,8 +517,10 @@ export function readDocumentImage(cfg: Config, target: string, project = '', bas
 }
 
 export function readDocument(cfg: Config, target: string, project = '', base = '') {
-  const {root, file, relative, fragment, line} = resolveDocumentTarget(cfg, target, project, base);
-  if (DOCUMENT_IMAGE_EXTS.has(path.extname(file).toLowerCase())) {
+  const resolved = resolveDocumentTarget(cfg, target, project, base);
+  const {root, file, relative, fragment, line} = resolved;
+  const extension = path.extname(file).toLowerCase();
+  if (DOCUMENT_IMAGE_EXTS.has(extension)) {
     const img = loadVerifiedImage(root, relative, file);
     return {
       kind: 'image' as const,
@@ -481,10 +535,12 @@ export function readDocument(cfg: Config, target: string, project = '', base = '
       line,
     };
   }
+  if (!textExtensions.has(extension)) return downloadMetadata(resolved);
   let result;
   try { result = previewProjectFile(root, relative); }
   catch (e: any) {
-    if (e.code === 'ENOENT') throw Error('Document not found on the server. The file may have been moved or reside on another machine.');
+    if (e instanceof BinaryProjectFileError) return downloadMetadata(resolved);
+    if (e.code === 'ENOENT') throw documentNotFound();
     throw e;
   }
   return {kind: 'text' as const, ...result, path: file, name: path.basename(file), markdown: /\.md$/i.test(file), fragment, line};

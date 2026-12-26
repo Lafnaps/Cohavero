@@ -182,6 +182,7 @@ export const enServer = {
   'document.integrity': "Could not verify image integrity.",
   'document.DOCUMENT_NOT_FILE': "The path does not identify a file.",
   'document.DOCUMENT_TOO_LARGE': "Image preview is limited to 10 MB. Open it locally or ask for an attachment.",
+  'document.DOCUMENT_DOWNLOAD_TOO_LARGE': "File downloads are limited to 256 MiB.",
   'document.DOCUMENT_CHANGED': "The file changed while being read. Open it again.",
   'document.DOCUMENT_INVALID_IMAGE': "Invalid image. Supported formats include PNG, JPEG, WebP and GIF.",
   'document.DOCUMENT_UNSUPPORTED_RAW': "Direct preview supports PNG, JPEG, WebP and GIF images only.",

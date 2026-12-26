@@ -3,7 +3,61 @@ import assert from 'node:assert/strict';
 import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {fileKind,fileIdFromUrl,loadPreview,responseFilename} from '../ui/file-preview-data';
+import {FileLink} from '../ui/file-preview';
 import {ChatMarkdown} from '../ui/chat-markdown';
+import {loadServerCatalog, translateServerError} from '../ui/i18n/index.ts';
+
+test('unsupported published attachments and inline links render just one native download',()=>{
+  const id='download-1';
+  for(const name of ['RTX6000D-QuickCheck.exe','archive.zip','installer.msi','report.pdf']) {
+    for (const html of [
+      renderToStaticMarkup(createElement(FileLink,{file:{id,name},className:'card'})),
+      renderToStaticMarkup(createElement(ChatMarkdown,{text:`[${name}](/api/files/${id})`})),
+    ]) {
+      assert.equal(html.match(/<a /g)?.length,1);
+      assert.ok(html.includes(`href="/api/files/${id}"`));
+      assert.ok(html.includes(`download="${name}"`));
+      assert.ok(html.includes(`aria-label="Download ${name}"`));
+      assert.match(html,/title="Download"/);
+      assert.doesNotMatch(html,/\?preview=|target=|class="file-download"/);
+    }
+  }
+  const mimeOnly=renderToStaticMarkup(createElement(FileLink,{file:{id,mime:'application/zip'}}));
+  assert.match(mimeOnly,/href="\/api\/files\/download-1" download=""/);
+  assert.doesNotMatch(mimeOnly,/\?preview=|target=/);
+});
+
+test('previewable published files and unknown inline names retain preview and download actions',()=>{
+  for (const label of ['report.md','photo.png','report.html','output.txt','Download English text']) {
+    const html=renderToStaticMarkup(createElement(ChatMarkdown,{text:`[${label}](/api/files/example)`}));
+    assert.equal(html.match(/<a /g)?.length,2);
+    assert.match(html,/href="\/\?preview=example/);
+    assert.match(html,/class="file-download" href="\/api\/files\/example" download=/);
+    if (label==='Download English text') assert.match(html,/href="\/\?preview=example"/);
+  }
+});
+
+test('ChatMarkdown uses a download URL only for non-previewable document filenames',()=>{
+  for (const [name,direct] of [['RTX6000D-QuickCheck.exe',true],['RTX6000DQuickCheck.cs',false]] as const) {
+    const path='file:///C:/Example/'+name;
+    const html=renderToStaticMarkup(createElement(ChatMarkdown,{text:`[${name}](${path})`,project:'Example'}));
+    const params=new URLSearchParams({path,project:'Example',base:''}).toString().replaceAll('&','&amp;');
+    assert.ok(html.includes(`href="/api/document${direct?'/download':''}?${params}"`),html);
+    if (direct) assert.ok(html.includes(`download="${name}"`));
+    else assert.doesNotMatch(html,/ download=/);
+  }
+});
+
+test('each server locale supplies the document download limit message',async()=>{
+  const messages=new Set<string>();
+  for(const locale of ['en','ru','ar','zh-CN'] as const) {
+    await loadServerCatalog(locale);
+    const message=translateServerError({code:'DOCUMENT_DOWNLOAD_TOO_LARGE',errorKey:'document.DOCUMENT_DOWNLOAD_TOO_LARGE'},'document',locale,'');
+    assert.ok(message && message.includes('256'),locale);
+    messages.add(message);
+  }
+  assert.equal(messages.size,4);
+});
 
 test('published generic MIME retains image, Markdown and HTML preview kinds',()=>{
   assert.equal(fileKind('status-390.PNG','application/octet-stream'),'image');

@@ -183,6 +183,7 @@ export const ruServer = {
   'document.integrity': "Не удалось подтвердить целостность изображения.",
   'document.DOCUMENT_NOT_FILE': "Указанный путь не является файлом.",
   'document.DOCUMENT_TOO_LARGE': "Лимит просмотра изображения: 10 МБ. Откройте его локально или попросите прикрепить к чату.",
+  'document.DOCUMENT_DOWNLOAD_TOO_LARGE': "Можно скачивать файлы размером до 256 МиБ.",
   'document.DOCUMENT_CHANGED': "Файл изменился во время чтения. Откройте его снова.",
   'document.DOCUMENT_INVALID_IMAGE': "Некорректное изображение. Поддерживаются PNG, JPEG, WebP и GIF.",
   'document.DOCUMENT_UNSUPPORTED_RAW': "Прямой просмотр доступен только для изображений PNG, JPEG, WebP и GIF.",

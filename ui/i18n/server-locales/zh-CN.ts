@@ -183,6 +183,7 @@ export const zhCNServer = {
   'document.integrity': "无法验证图片完整性。",
   'document.DOCUMENT_NOT_FILE': "指定路径并非文件。",
   'document.DOCUMENT_TOO_LARGE': "图片预览上限为 10 MB。请在本地打开或请求以附件发送。",
+  'document.DOCUMENT_DOWNLOAD_TOO_LARGE': "可下载的文件大小上限为 256 MiB。",
   'document.DOCUMENT_CHANGED': "文件在读取时发生变化，请重新打开。",
   'document.DOCUMENT_INVALID_IMAGE': "图片无效。支持 PNG、JPEG、WebP 和 GIF。",
   'document.DOCUMENT_UNSUPPORTED_RAW': "仅支持直接预览 PNG、JPEG、WebP 和 GIF 图片。",

@@ -183,6 +183,7 @@ export const arServer = {
   'document.integrity': "تعذّر التحقق من سلامة الصورة.",
   'document.DOCUMENT_NOT_FILE': "المسار لا يشير إلى ملف.",
   'document.DOCUMENT_TOO_LARGE': "حد معاينة الصور 10 ميغابايت. افتحها محليًا أو اطلب إرفاقها.",
+  'document.DOCUMENT_DOWNLOAD_TOO_LARGE': "الحد الأقصى لحجم الملف الذي يمكن تنزيله هو 256 ميبيبايت.",
   'document.DOCUMENT_CHANGED': "تغيّر الملف أثناء القراءة. افتحه مجددًا.",
   'document.DOCUMENT_INVALID_IMAGE': "الصورة غير صالحة. الصيغ المدعومة هي PNG وJPEG وWebP وGIF.",
   'document.DOCUMENT_UNSUPPORTED_RAW': "المعاينة المباشرة متاحة فقط لصور PNG وJPEG وWebP وGIF.",

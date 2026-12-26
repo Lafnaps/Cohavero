@@ -1,19 +1,21 @@
-import test from 'node:test';
+import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {
+  DOCUMENT_DOWNLOAD_MAX_BYTES,
   DOCUMENT_IMAGE_MAX_BYTES,
   DocumentReadError,
   detectRasterImageMime,
+  openDocumentDownload,
   readBoundedImageDescriptor,
   readDocument,
   readDocumentImage,
 } from '../src/document-reader.ts';
 import {safeProjectFile} from '../src/document-reader.ts';
-import {documentFragment,isDocumentLink} from '../src/document-links.ts';
+import {documentFragment,isDirectDownloadDocumentLink,isDocumentLink,isPreviewableDocumentPath} from '../src/document-links.ts';
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==',
@@ -24,10 +26,11 @@ const WEBP_MIN = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x14, 0, 0, 0]
 const GIF_MIN = Buffer.from('GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;', 'binary');
 
 const ALPHA_PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+const testRoot=fs.mkdtempDisposableSync(path.join(fs.realpathSync(process.env.AW_TEST_ROOT || os.tmpdir()),'docs-'));
+after(()=>testRoot.remove());
 
 function fixture(){
-  assert(process.env.AW_TEST_ROOT);
-  const root=fs.mkdtempSync(path.join(process.env.AW_TEST_ROOT,'documents-'));
+  const root=fs.mkdtempSync(path.join(testRoot.path,'documents-'));
   const projects=path.join(root,'Projects'),project=path.join(projects,'Alpha'),cwd=path.join(root,'source');
   for(const p of [path.join(project,'.cohavero'),path.join(project,'Entities'),path.join(project,'Docs'),cwd])fs.mkdirSync(p,{recursive:true});
   fs.writeFileSync(path.join(project,'.cohavero','project.json'),JSON.stringify({
@@ -37,8 +40,131 @@ function fixture(){
   const text='# Report\n\n## Limits\n\nDocument body.\n';
   const doc=path.join(project,'Docs','Café report.md');fs.writeFileSync(doc,text);
   fs.writeFileSync(path.join(project,'Memory.md'),'Memory');fs.writeFileSync(path.join(cwd,'source.ts'),'export const example=1;');
-  return {cfg:{projects,work:path.join(root,'work')} as any,root,project,projectId:ALPHA_PROJECT_ID,doc,text,cwd};
+  return {cfg:{projects,work:path.join(root,'work'),testMode:true} as any,root,project,projectId:ALPHA_PROJECT_ID,doc,text,cwd};
 }
+
+test('download hints use the final filename, with the same text and raster formats as the reader',()=>{
+  for (const ext of ['exe','zip','pdf','bin','7z','msi','dll','tar','gz','zst']) {
+    for (const target of [`Docs/a.${ext}`,`file:///C:/Example/a.${ext.toUpperCase()}:12:5?x=.ts#end`]) {
+      assert.equal(isDirectDownloadDocumentLink(target),true,target);
+      assert.equal(isPreviewableDocumentPath(target),false,target);
+    }
+  }
+  assert.ok(isDirectDownloadDocumentLink('C:\\Example\\setup%2Eex\u200be%E2%80%8B#L4'));
+  for (const ext of ['md','cs','ts','tsx','log','html','svg','ps1','png','jpg','jpeg','gif','webp']) {
+    const target=`file:///C:/Example/a.${ext.toUpperCase()}:12:5?x=.exe#end.zip`;
+    assert.equal(isDirectDownloadDocumentLink(target),false,target);
+    assert.equal(isPreviewableDocumentPath(target),true,target);
+  }
+  for (const target of ['LICENSE','dir.zip/README','.env','file:///C:/dir.txt/README:3#part.exe','#fragment.zip']) {
+    assert.equal(isDirectDownloadDocumentLink(target),false,target);
+  }
+});
+
+const binary=Buffer.from([0x4d,0x5a,0,1,2,0xff,0x80]);
+async function checkDownload(doc:ReturnType<typeof openDocumentDownload>,file:string) {
+  const chunks:Buffer[]=[];
+  for await (const chunk of fs.createReadStream('',{fd:doc.fd,autoClose:true})) chunks.push(chunk);
+  assert.equal(doc.path,file);
+  assert.equal(doc.name,path.basename(file));
+  assert.equal(doc.size,binary.length);
+  assert.deepEqual(Buffer.concat(chunks),binary);
+}
+
+test('binary metadata and downloads preserve exact bytes without exposing them via preview or raw',async()=>{
+  const f=fixture();
+  for(const name of ['RTX6000D-QuickCheck.exe','binary.log','data.dat','LICENSE']) {
+    const file=path.join(f.project,'Docs',name);
+    fs.writeFileSync(file,binary);
+    const target=pathToFileURL(file).href+':12:5?source=test#here';
+    assert.deepEqual(readDocument(f.cfg,target),{
+      kind:'download',path:file,name,size:binary.length,text:'',markdown:false,fragment:'here',line:12,
+    });
+    await checkDownload(openDocumentDownload(f.cfg,target),file);
+    await checkDownload(openDocumentDownload(f.cfg,name,f.projectId,f.doc),file);
+    assert.throws(()=>readDocumentImage(f.cfg,target),{code:'DOCUMENT_UNSUPPORTED_RAW',status:400});
+  }
+});
+
+test('download metadata and open enforce protected paths, staging isolation, root and file boundaries',()=>{
+  const f=fixture();
+  const denied=(target:string,code:string,status:number)=>{
+    for (const fn of [readDocument,openDocumentDownload]) {
+      assert.throws(()=>fn(f.cfg,target,f.projectId),(err:any)=>
+        err instanceof DocumentReadError && err.code===code && err.status===status,target);
+    }
+  };
+  for (const name of ['Private/app.exe','Secrets/data.bin','auth.json','.env','.env.local','credentials.json','.codex-work/key.zip']) {
+    const file=path.join(f.project,name);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,binary);
+    denied(pathToFileURL(file).href,'DOCUMENT_PROTECTED',403);
+    denied(name,'DOCUMENT_PROTECTED',403);
+  }
+  for (const dir of ['backup-exports','profile-transfers']) {
+    const file=path.join(f.cfg.work,dir,'export.zip');
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,binary);
+    denied(file,'DOCUMENT_PROTECTED',403);
+    assert.throws(()=>openDocumentDownload(f.cfg,file),(e:any)=>e.localPath===undefined);
+  }
+  const outside=path.join(f.root,'outside.exe');
+  fs.writeFileSync(outside,binary);
+  assert.throws(()=>openDocumentDownload(f.cfg,outside),/outside project directories/);
+  assert.throws(()=>openDocumentDownload(f.cfg,'../../../outside.exe',f.projectId,f.doc),/outside project directories/);
+  assert.throws(()=>openDocumentDownload(f.cfg,'file://other/share/app.exe'),/Network files/);
+  assert.throws(()=>openDocumentDownload(f.cfg,f.doc+':stream'));
+  const link=path.join(f.project,'link');
+  fs.symlinkSync(f.root,link,'junction');
+  denied(path.join(link,'outside.exe'),'DOCUMENT_LINK_UNAVAILABLE',403);
+  denied('link/outside.exe','DOCUMENT_LINK_UNAVAILABLE',403);
+  const internalLink=path.join(f.project,'linked-docs');
+  fs.symlinkSync(path.dirname(f.doc),internalLink,'junction');
+  denied(path.join(internalLink,path.basename(f.doc)),'DOCUMENT_LINK_UNAVAILABLE',403);
+  denied(path.join(f.project,'missing.exe'),'DOCUMENT_NOT_FOUND',404);
+  denied(path.join(f.project,'Docs'),'DOCUMENT_NOT_FILE',400);
+  const huge=path.join(f.project,'huge.bin');
+  fs.writeFileSync(huge,'');
+  assert.equal(DOCUMENT_DOWNLOAD_MAX_BYTES,256*1024*1024);
+  fs.truncateSync(huge,DOCUMENT_DOWNLOAD_MAX_BYTES);
+  assert.equal(readDocument(f.cfg,huge).size,DOCUMENT_DOWNLOAD_MAX_BYTES);
+  fs.truncateSync(huge,DOCUMENT_DOWNLOAD_MAX_BYTES+1);
+  denied(huge,'DOCUMENT_DOWNLOAD_TOO_LARGE',400);
+  assert.throws(()=>openDocumentDownload({...f.cfg,restorePendingEnvironmentConfirm:true},huge),
+    {code:'DOCUMENT_LINK_UNAVAILABLE',status:503});
+});
+
+test('downloads reject a link at the final path even when its target is in the project',()=>{
+  const f=fixture();
+  const link=path.join(f.project,'link.exe');
+  try { fs.symlinkSync(f.doc,link,'file'); }
+  catch(e:any) {
+    if(process.platform!=='win32' || e.code!=='EPERM') throw e;
+    // Windows can create a junction without the file symlink privilege.
+    fs.symlinkSync(path.dirname(f.doc),link,'junction');
+  }
+  assert.throws(()=>openDocumentDownload(f.cfg,link),{code:'DOCUMENT_LINK_UNAVAILABLE',status:403});
+});
+
+test('a change between descriptor and path checks rejects the download and closes the descriptor',(t)=>{
+  const f=fixture();
+  const file=path.join(f.project,'changed.bin');
+  fs.writeFileSync(file,binary);
+  const ino=fs.statSync(file,{bigint:true}).ino;
+  const fstat=fs.fstatSync;
+  let opened=-1;
+  t.mock.method(fs,'fstatSync',(fd:number,options:{bigint:true})=>{
+    const stat=fstat(fd,options);
+    if (stat.ino===ino) {
+      opened=fd;
+      fs.appendFileSync(file,'x');
+    }
+    return stat;
+  });
+  assert.throws(()=>openDocumentDownload(f.cfg,file),{code:'DOCUMENT_CHANGED',status:409});
+  assert.ok(opened>=0);
+  assert.throws(()=>fstat(opened),{code:'EBADF'});
+});
 
 test('Windows, file and relative report links resolve the same original UTF-8 document',()=>{
   const f=fixture();
@@ -273,7 +399,7 @@ test('Markdown classification preserves file links without treating web protocol
   assert.equal(documentFragment('Café: limits!'),'café-limits');
 });
 
-test('document reader strips invisible zero-width chars and supports host-validated strict Work root safely',()=>{
+test('document reader strips invisible zero-width chars and supports host-validated strict Work root safely',async()=>{
   const f=fixture();
   // Invisible Unicode characters around local/relative paths do not trigger false ENOENT
   assert.equal(readDocument(f.cfg,'\u200b'+f.doc,f.projectId).text,f.text);
@@ -335,8 +461,17 @@ test('document reader strips invisible zero-width chars and supports host-valida
   assert.equal(opened.kind,'text');
   assert.equal(opened.text,'# Sample release notes\n');
   assert.equal(opened.markdown,true);
+  const installer=path.join(mobileWork,'setup.exe');
+  fs.writeFileSync(installer,binary);
+  assert.equal(readDocument(cfgStrict,installer).kind,'download');
+  await checkDownload(openDocumentDownload(cfgStrict,pathToFileURL(installer).href),installer);
 
   // Security boundaries under strict Work root remain strictly enforced
+  for(const target of [secretPath,stagingPath]) {
+    assert.throws(()=>openDocumentDownload(cfgStrict,target),{code:'DOCUMENT_PROTECTED',status:403});
+  }
+  assert.throws(()=>openDocumentDownload(cfgStrict,outsideFile),/outside project directories/);
+  assert.throws(()=>openDocumentDownload(cfgStrict,path.join(workJunction,'scratch.txt')),{code:'DOCUMENT_LINK_UNAVAILABLE',status:403});
   assert.throws(()=>readDocument(cfgStrict,secretPath,f.projectId),(err:any)=>err instanceof DocumentReadError && err.code==='DOCUMENT_PROTECTED' && err.status===403);
   assert.throws(()=>readDocument(cfgStrict,stagingPath,f.projectId),(err:any)=>err instanceof DocumentReadError && err.code==='DOCUMENT_PROTECTED' && err.status===403);
   assert.throws(()=>readDocument(cfgStrict,outsideFile,f.projectId),/outside project directories/);

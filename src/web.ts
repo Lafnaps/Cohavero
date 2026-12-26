@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readConfig } from "./config.ts";
 import { json } from "./http.ts";
-import {DocumentReadError, readDocument, readDocumentImage} from './document-reader.ts';
+import {DocumentReadError, openDocumentDownload, readDocument, readDocumentImage} from './document-reader.ts';
 import {WebShutdown} from './web-shutdown.ts';
 import {markServiceStopping} from './service-lifecycle.ts';
 import {proxyApi,proxyTimeouts,readWebUiVersion,WEB_UI_VERSION_HEADER} from './web-proxy.ts';
@@ -17,6 +17,34 @@ startStallDiagnostics({directory:path.join(cfg.runtime,'stall-diagnostics'),role
 const proxyLimits=proxyTimeouts(cfg);
 const webUiVersion=readWebUiVersion(cfg.assets);
 const webProxyHeaders=webUiVersion?{[WEB_UI_VERSION_HEADER]:webUiVersion}:undefined;
+
+function sendDocumentDownload(res: http.ServerResponse, doc: ReturnType<typeof openDocumentDownload>) {
+  let stream: fs.ReadStream | undefined;
+  try {
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(doc.name)}`,
+      'Content-Length': String(doc.size),
+    });
+    if (res.req.method !== 'HEAD' && doc.size > 0) {
+      stream = fs.createReadStream('', {fd: doc.fd, autoClose: true, start: 0, end: doc.size - 1});
+    }
+  } finally {
+    // HEAD, empty files, and synchronous setup failures never transfer ownership.
+    if (!stream) fs.closeSync(doc.fd);
+  }
+  if (!stream) {
+    res.end();
+    return;
+  }
+  stream.once('error', () => res.destroy());
+  stream.once('end', () => {
+    if (stream.bytesRead !== doc.size) res.destroy();
+  });
+  res.once('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
 const listener: http.RequestListener = (req, res) => diagnosticRequest('web',req,res,() => {
   try {
     const sec = checkWebRequestSecurity(req, {
@@ -40,12 +68,22 @@ const listener: http.RequestListener = (req, res) => diagnosticRequest('web',req
       return json(res,lifecycle.draining?503:200,{ok:!lifecycle.draining,pid:process.pid,service:'web',diagnostics:diagnosticStatus()});
     }
     if (!lifecycle.observe(req, res)) return;
-    if (req.method === 'GET' && url.pathname === '/api/document') {
+    const download = url.pathname === '/api/document/download' && (req.method === 'GET' || req.method === 'HEAD');
+    if (download || (req.method === 'GET' && url.pathname === '/api/document')) {
       res.setHeader('Cache-Control','no-store');
       if (webUiVersion) res.setHeader(WEB_UI_VERSION_HEADER, webUiVersion);
       for (const [k,v] of Object.entries(webSecurityHeaders({isHtml:false,isTls:sec.effectiveProto==='https'}))) res.setHeader(k,v);
-      try { return json(res,200,readDocument(cfg,url.searchParams.get('path')||'',url.searchParams.get('project')||'',url.searchParams.get('base')||'')); }
-      catch(e:any) {
+      const target = url.searchParams.get('path') || '';
+      const project = url.searchParams.get('project') || '';
+      const base = url.searchParams.get('base') || '';
+      try {
+        if (download) {
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+          return sendDocumentDownload(res, openDocumentDownload(cfg, target, project, base));
+        }
+        return json(res,200,readDocument(cfg,target,project,base));
+      } catch(e:any) {
+        if (res.headersSent) { res.destroy(); return; }
         if (e instanceof DocumentReadError) {
           return json(res,e.status,{
             error:e.message,

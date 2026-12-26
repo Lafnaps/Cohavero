@@ -2,31 +2,27 @@ import React, { createContext, memo, useCallback, useContext, useEffect, useMemo
 import {createPortal} from 'react-dom';
 import Markdown, {defaultUrlTransform} from "react-markdown";
 import remarkGfm from "remark-gfm";
-import {documentFragment, isDocumentLink, stripInvisibleUrlChars} from '../src/document-links';
+import {
+  documentFragment, documentLinkPath, isDirectDownloadDocumentLink,
+  isDocumentLink, stripInvisibleUrlChars,
+} from '../src/document-links';
+import type {readDocument} from '../src/document-reader';
 import {userQuoteBoundaries} from './user-quotes';
 import {FileLink} from './file-preview';
 import {fileIdFromUrl} from './file-preview-data';
 import {useI18n, translateServerError} from './i18n/index.ts';
 
 type DocumentRequest = {path:string; project:string; base:string};
+type DocumentOpenRequest = DocumentRequest & {directDownload:boolean};
 type DocumentErrorInfo = {message:string; code?:string; errorKey?:string; errorParams?:Record<string,unknown>; localPath?:string};
+type DocumentResult = {request:DocumentRequest} & (
+  {data:ReturnType<typeof readDocument>; error?:never} | {error:DocumentErrorInfo; data?:never}
+);
 export const DocumentScope = createContext('');
-const DocumentOpen = createContext<((request:DocumentRequest)=>void)|null>(null);
+const DocumentOpen = createContext<((request:DocumentOpenRequest)=>void)|null>(null);
 
 function formatLocalDocumentPath(raw: string): string {
-  if (!raw) return '';
-  let value = raw.trim();
-  try { value = decodeURIComponent(value); } catch { /* keep raw if malformed */ }
-  const hash = value.indexOf('#');
-  if (hash >= 0) value = value.slice(0, hash);
-  value = value.replace(/:(\d+)(?::\d+)?$/, '');
-  if (/^file:/i.test(value)) {
-    try {
-      const url = new URL(value);
-      if (!url.hostname) value = decodeURIComponent(url.pathname);
-    } catch { /* keep value */ }
-  }
-  if (/^\/[a-z]:[\\/]/i.test(value)) value = value.slice(1);
+  const value = documentLinkPath(raw);
   if (/^[a-z]:[\\/]/i.test(value)) return value.replaceAll('/', '\\');
   return value;
 }
@@ -80,42 +76,82 @@ function headingIds() {
 
 export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:RequestInit)=>Promise<any>;children:React.ReactNode}) {
   const {locale, t, fmt} = useI18n();
-  const [stack,setStack]=useState<DocumentRequest[]>([]), [data,setData]=useState<any>(null), [error,setError]=useState<DocumentErrorInfo|null>(null), [retry,setRetry]=useState(0);
+  const [stack,setStack]=useState<DocumentRequest[]>([]), [loaded,setLoaded]=useState<DocumentResult|null>(null);
   const [zoom,setZoom]=useState(false), [imageError,setImageError]=useState(false), [copyState,setCopyState]=useState<''|'ok'|'fail'>('');
   const dialog=useRef<HTMLDialogElement>(null), body=useRef<HTMLDivElement>(null), trigger=useRef<HTMLElement|null>(null), copyTimer=useRef<number|undefined>(undefined);
+  const probes=useRef(new Map<string,AbortController>());
   const current=stack.at(-1), visible=!!current;
-  const close=()=>setStack([]);
-  const open=useCallback((request:DocumentRequest)=>setStack(old=>{
-    if(!old.length)trigger.current=document.activeElement as HTMLElement;
-    return [...old,request];
-  }),[]);
+  const result=loaded?.request===current ? loaded : null;
+  const data=result?.data, error=result?.error;
+  const cancelProbes=useCallback(()=>{
+    for (const controller of probes.current.values()) controller.abort();
+    probes.current.clear();
+  },[]);
+  useEffect(()=>cancelProbes,[cancelProbes]);
+  const close=useCallback(()=>{
+    cancelProbes();
+    setLoaded(null);
+    setStack([]);
+  },[cancelProbes]);
+  const load=useCallback(async (request:DocumentRequest, signal:AbortSignal):Promise<DocumentResult>=>{
+    try {
+      const data=await api('/document?'+new URLSearchParams(request),{signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])});
+      if (!['text','image','download'].includes(data?.kind)) return {request,error:{message:''}};
+      return {request,data};
+    } catch (e:any) {
+      return {request,error:{
+        message: e?.message || '',
+        ...(typeof e?.code==='string'?{code:e.code}:{}),
+        ...(typeof e?.errorKey==='string'?{errorKey:e.errorKey}:{}),
+        ...(e?.errorParams && typeof e.errorParams==='object'?{errorParams:e.errorParams}:{}),
+        ...(typeof e?.localPath==='string'?{localPath:e.localPath}:{}),
+      }};
+    }
+  },[api]);
+  const show=useCallback((request:DocumentRequest, initial:DocumentResult|null=null)=>{
+    setLoaded(initial);
+    setStack(old=>{
+      if(!old.length)trigger.current=document.activeElement as HTMLElement;
+      return [...old,request];
+    });
+  },[]);
+  const open=useCallback(async ({directDownload,...request}:DocumentOpenRequest)=>{
+    if (!directDownload) return show(request);
+    const params=new URLSearchParams(request).toString();
+    if (probes.current.has(params)) return;
+    const controller=new AbortController();
+    probes.current.set(params,controller);
+    try {
+      const probe=await load(request,controller.signal);
+      if (controller.signal.aborted) return;
+      if (probe.data?.kind!=='download') return show(request,probe);
+      const link=document.createElement('a');
+      link.href='/api/document/download?'+params;
+      link.download=probe.data.name;
+      link.hidden=true;
+      (dialog.current || document.body).appendChild(link);
+      try { link.click(); } finally { link.remove(); }
+    } finally {
+      if (probes.current.get(params)===controller) probes.current.delete(params);
+    }
+  },[load,show]);
   useEffect(()=>{
     if(!visible)return;
     dialog.current?.showModal();
-    const key=(e:KeyboardEvent)=>{if(e.key==='Escape' && dialog.current?.contains(document.activeElement)){e.preventDefault();e.stopImmediatePropagation();setStack([]);}};
+    const key=(e:KeyboardEvent)=>{if(e.key==='Escape' && dialog.current?.contains(document.activeElement)){e.preventDefault();e.stopImmediatePropagation();close();}};
     window.addEventListener('keydown',key,true);
     return()=>{window.removeEventListener('keydown',key,true);if(trigger.current?.isConnected)trigger.current.focus({preventScroll:true});};
-  },[visible]);
+  },[visible,close]);
   useEffect(()=>{
-    setData(null);setError(null);setZoom(false);setImageError(false);setCopyState('');
+    setZoom(false);setImageError(false);setCopyState('');
     if(copyTimer.current!==undefined){window.clearTimeout(copyTimer.current);copyTimer.current=undefined;}
-    if(!current)return;
+  },[current]);
+  useEffect(()=>{
+    if(!current || result)return;
     const controller=new AbortController();
-    void api('/document?'+new URLSearchParams(current),{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])})
-      .then(value=>{if(!controller.signal.aborted)setData(value);})
-      .catch(e=>{
-        if(!controller.signal.aborted) {
-          setError({
-            message: e?.message || '',
-            ...(typeof e?.code==='string'?{code:e.code}:{}),
-            ...(typeof e?.errorKey==='string'?{errorKey:e.errorKey}:{}),
-            ...(e?.errorParams && typeof e.errorParams==='object'?{errorParams:e.errorParams}:{}),
-            ...(typeof e?.localPath==='string'?{localPath:e.localPath}:{}),
-          });
-        }
-      });
+    void load(current,controller.signal).then(value=>{if(!controller.signal.aborted)setLoaded(value);});
     return()=>controller.abort();
-  },[current,api,retry]);
+  },[current,load,result]);
   useEffect(()=>()=>{if(copyTimer.current!==undefined)window.clearTimeout(copyTimer.current);},[]);
   useEffect(()=>{
     if(!data || !body.current)return;
@@ -126,11 +162,13 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
     }
   },[data]);
   function download(){
-    if(!data || data.kind==='image')return;
+    if(data?.kind!=='text')return;
     const url=URL.createObjectURL(new Blob([data.text],{type:'text/plain;charset=utf-8'}));
     const a=document.createElement('a');a.href=url;a.download=data.name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
   const isImage = data?.kind === 'image';
+  const isDownload = data?.kind === 'download';
+  const downloadUrl = isDownload && current ? '/api/document/download?' + new URLSearchParams(current) : '';
   const rawImageUrl = isImage && current ? '/api/document/raw?' + new URLSearchParams(current) : '';
   const downloadImageUrl = rawImageUrl ? rawImageUrl + '&download=1' : '';
   const protectedPath = error?.code === 'DOCUMENT_PROTECTED'
@@ -150,10 +188,10 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
     <dialog ref={dialog} className="document-preview" aria-label={t('doc.dialogAria')} onCancel={e=>{e.preventDefault();close();}} onClick={e=>{if(e.target===e.currentTarget)close();}}>
       <div className="document-preview-frame">
         <header>
-          {stack.length>1 && <button aria-label={t('doc.backAria')} onClick={()=>setStack(old=>old.slice(0,-1))}><span className="rtl-flip" aria-hidden="true">←</span></button>}
+          {stack.length>1 && <button aria-label={t('doc.backAria')} onClick={()=>{cancelProbes();setStack(old=>old.slice(0,-1));}}><span className="rtl-flip" aria-hidden="true">&larr;</span></button>}
           <strong title={headerTitle}>{headerName}</strong>
           {isImage && <button type="button" onClick={()=>setZoom(v=>!v)}>{zoom?t('img.fit'):t('img.fullSize')}</button>}
-          {isImage ? <a className="document-download" href={downloadImageUrl} download={data.name}>{t('img.download')}</a>
+          {isImage || isDownload ? <a className="document-download" href={isImage ? downloadImageUrl : downloadUrl} download={data.name}>{t('img.download')}</a>
             : data ? <button type="button" onClick={download}>{t('img.download')}</button> : null}
           <button type="button" aria-label={t('doc.closeAria')} onClick={close}>✕</button>
         </header>
@@ -172,8 +210,11 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
               {copyState==='fail' && <p className="document-copy-hint">{t('doc.copyFallbackHint')}</p>}
             </div>
           ) : (
-            <p role="alert">{localizedError} <button type="button" onClick={()=>setRetry(n=>n+1)}>{t('common.retry')}</button></p>
-          )) : !data ? <p role="status">{t('doc.loading')}</p> : isImage ? <>
+            <p role="alert">{localizedError} <button type="button" onClick={()=>setLoaded(null)}>{t('common.retry')}</button></p>
+          )) : !data ? <p role="status">{t('doc.loading')}</p> : isDownload ? <>
+            <p className="document-path">{data.path} - {fmt.bytes(data.size)}</p>
+            <p>{t('preview.unsupportedBody')} <a href={downloadUrl} download={data.name}>{t('preview.downloadOriginal')}</a></p>
+          </> : isImage ? <>
             <p className="document-path">{data.path}{typeof data.size==='number' && data.size>=0 ? ' · ' + fmt.bytes(data.size) : ''}</p>
             <div className={'document-preview-image'+(zoom?' zoomed':'')}>
               {imageError
@@ -243,13 +284,16 @@ export const ChatMarkdown = memo(function ChatMarkdown({
           );
         if (isDocumentLink(href) || (base && href.startsWith('#'))) {
           const request = {path: href, project: owner, base};
+          const directDownload = isDirectDownloadDocumentLink(href);
           return (
             <a
-              href={'/api/document?' + new URLSearchParams(request)}
-              title={title || t('doc.openLinkTitle')}
+              href={(directDownload ? '/api/document/download?' : '/api/document?') + new URLSearchParams(request)}
+              download={directDownload ? titleFromDocumentPath(href) || true : undefined}
+              title={title || (directDownload ? t('preview.download') : t('doc.openLinkTitle'))}
               onClick={(e) => {
+                if (!open || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
                 e.preventDefault();
-                open?.(request);
+                open({...request, directDownload});
               }}
             >
               {children}

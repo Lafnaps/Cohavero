@@ -12,13 +12,17 @@ export function FileLink({file,className='',children,inline=false}:{file:FileRef
   const { t } = useI18n();
   const open = useContext(OpenFile), name = file.name || t('progress.attachment');
   if (!validFileId(file.id)) return <span>{children || name}</span>;
+  const directDownload = Boolean((file.name || file.mime) && fileKind(file.name, file.mime) === 'unsupported');
   const separate = !file.name || fileKind(file.name,file.mime)==='html';
   return <span className={'file-attachment-actions'+(inline?' file-link-inline':'')}>
-    <a className={className} href={previewUrl(file)} target="_blank" rel="noopener noreferrer" aria-label={`${t('common.open')} ${name}`}
+    {!directDownload && <a className={className} href={previewUrl(file)} target="_blank" rel="noopener noreferrer" aria-label={`${t('common.open')} ${name}`}
       onClick={e=>{if(open && !separate && e.button===0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey){e.preventDefault();open(file);}}}>
       {children || <span dir="ltr">{name}{separate?' ↗':''}</span>}
+    </a>}
+    <a className={directDownload ? className : 'file-download'} href={'/api/files/'+file.id} download={file.name || true}
+      aria-label={`${t('preview.download')} ${name}`} title={t('preview.download')}>
+      {directDownload ? children || <span dir="ltr">{name}</span> : <span aria-hidden="true">&darr;</span>}
     </a>
-    <a className="file-download" href={'/api/files/'+file.id} download={file.name || true} aria-label={`${t('preview.download')} ${name}`} title={t('preview.download')}>↓</a>
   </span>;
 }
 function FileContent({file,close}:{file:FileRef;close?:()=>void}) {

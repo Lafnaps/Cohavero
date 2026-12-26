@@ -184,6 +184,7 @@ const rules = {
   'document.integrity': {},
   'document.DOCUMENT_NOT_FILE': {},
   'document.DOCUMENT_TOO_LARGE': {},
+  'document.DOCUMENT_DOWNLOAD_TOO_LARGE': {},
   'document.DOCUMENT_CHANGED': {},
   'document.DOCUMENT_INVALID_IMAGE': {},
   'document.DOCUMENT_UNSUPPORTED_RAW': {},
