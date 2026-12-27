@@ -385,16 +385,15 @@ export class TaskDispositionEngine {
     return {exhausted: true as const, limitKind, used, limit, reason};
   }
 
-  revokeContinuation(chatId: string, reason: ContinuationRevokeReason, options?: {onlyIfAuthRev?: number; now?: number}): boolean {
+  revokeContinuation(chatId: string, reason: ContinuationRevokeReason, options?: {onlyIfAuthRev?: number; now?: number; preserveQueuedJournal?: boolean}): boolean {
     return this.store.transaction(() => {
       const now = options?.now ?? Date.now();
       let changed = false;
       const w = this.getWork(this.store.get(chatId).activeTaskId);
-      if (!w) { if (options?.onlyIfAuthRev === undefined) this.cancelQueuedTaskDispatches(chatId); return false; }
+      if (!w) { if (!options?.preserveQueuedJournal && options?.onlyIfAuthRev === undefined) this.cancelQueuedTaskDispatches(chatId); return false; }
       if (w.origin !== 'chat' || w.conversationId !== chatId) return false;
       if (options?.onlyIfAuthRev !== undefined && w.continuationAuth?.revision !== options.onlyIfAuthRev) return false;
-
-      this.cancelQueuedTaskDispatches(chatId);
+      if (!options?.preserveQueuedJournal) this.cancelQueuedTaskDispatches(chatId);
       if (w.parentWakePending) { w.parentWakePending = undefined; changed = true; }
       if (w.continuationAuth) {
         if (w.continuationAuth.revokedAt === undefined) {
@@ -411,9 +410,9 @@ export class TaskDispositionEngine {
       }
       const existing = allActiveDispatches(w.taskDisposition);
       if (existing.some((d) => d.state === 'queued')) {
-        const nonQueued = existing.filter((d) => d.state !== 'queued');
-        w.taskDisposition = withActiveDispatches(w.taskDisposition!, nonQueued.length ? orderUnknownFirst(nonQueued) : [{...existing[0], state: 'cancelled' as const}]);
-        changed = true;
+        const next = options?.preserveQueuedJournal ? orderUnknownFirst(existing.map((d) => d.state === 'queued' ? {...d, state: 'cancelled' as const} : d))
+          : (() => { const kept = existing.filter((d) => d.state !== 'queued'); return kept.length ? orderUnknownFirst(kept) : [{...existing[0], state: 'cancelled' as const}]; })();
+        w.taskDisposition = withActiveDispatches(w.taskDisposition!, next); changed = true;
       }
       if (changed) this.mail.save(w);
       return changed;

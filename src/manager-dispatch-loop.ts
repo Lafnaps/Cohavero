@@ -6,7 +6,7 @@ import type { NativeQuestion } from "./manager-types.ts";
 import { CommandRejectedError } from "./command-errors.ts";
 import type { ManagerContext } from "./manager-context.ts";
 import { UNSTARTED_STOP_REQUEUE_REASON } from "./workspace-mail.ts";
-import { profiles, entities, bindingToken, requireLocalEntity } from "./catalog.ts";
+import { profilesForEngine, entities, bindingToken, requireLocalEntity } from "./catalog.ts";
 import { profileCanAttempt } from "./gemini-profiles.ts";
 import { findEntitySpec, sameLane } from "./lane-identity.ts";
 import {
@@ -87,7 +87,7 @@ export function createWorkspaceDispatch(ctx: ManagerContext) {
       };
     }
     capacity.refresh();
-    const all = profiles(cfg),
+    const all = profilesForEngine(cfg, c.engine),
       accounts = all.map((p) => capacity.account(p));
     const states = Object.fromEntries(
       all.map((p) => {
@@ -178,7 +178,7 @@ export function createWorkspaceDispatch(ctx: ManagerContext) {
     if (c) return c;
     if (!fs.existsSync(spec.cwd)) throw Error("Working directory is unavailable");
     const binding = spec.engines[engine];
-    const allProfiles = profiles(cfg);
+    const allProfiles = profilesForEngine(cfg, engine);
     let profile = binding.profile
       ? allProfiles.find((p) => p.id === binding.profile && p.engine === engine)
       : undefined;

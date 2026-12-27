@@ -81,6 +81,7 @@ export function RotateSessionDialog({
 
   const blocked = data && !data.allowed ? data.reason || t('rotate.unavailable') : '';
   const cur = data?.current;
+  const queuedMessagesCount = data?.queuedMessagesCount ?? 0;
 
   return createPortal(
     <dialog
@@ -137,6 +138,12 @@ export function RotateSessionDialog({
               <div className="switch-engine-warning">{cur.removeBlockedReason}</div>
             )}
           </div>
+        )}
+
+        {data?.allowed && data.recoveryMode === 'missing_native_file' && queuedMessagesCount > 0 && (
+          <p className="switch-engine-note" role="status">
+            {t('rotate.missingRecoveryQueuedHint', {count: queuedMessagesCount})}
+          </p>
         )}
 
         {cur?.canRemoveFile && (

@@ -4,7 +4,13 @@ import type {SwitchEngineOptionsView, SwitchEngineResult} from '../src/switch-en
 import type {Engine} from '../src/types';
 import {engineLabel} from './gemini-state';
 import {containModalTab} from './modal-focus';
-import {submitEngineSwitch} from './switch-engine-state';
+import {
+  applySavedSessionChangedError,
+  applySavedSessionUnavailableError,
+  buildSwitchIntent,
+  submitEngineSwitch,
+  type SavedSessionNotice,
+} from './switch-engine-state';
 import {
   CUSTOM_MODEL_SENTINEL,
   buildModelPickerOptions,
@@ -39,7 +45,8 @@ export function SwitchEngineDialog({
   const submitting = useRef(false);
   const [data, setData] = useState<SwitchEngineOptionsView>();
   const [reload, setReload] = useState(0);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<string | (SavedSessionNotice & {requiresReload?: true})>('');
+  const hasSessionNotice = typeof error !== 'string';
   const [busy, setBusy] = useState(false);
   const [engine, setEngine] = useState<Engine>();
   const [profileId, setProfile] = useState('');
@@ -189,7 +196,8 @@ export function SwitchEngineDialog({
 
   const denied = deniedReason || (data && !data.allowed ? data.reason || t('switchEngine.unavailable') : '');
   const same = data?.current.engine === engine && data?.current.profile === profileId && data?.current.model === model.trim();
-  const enabled = !!(data?.allowed && !denied && profile?.available && model.trim() && !same && !busy);
+  const controlsDisabled = busy || !!denied || (hasSessionNotice && error.requiresReload);
+  const enabled = !!(data?.allowed && !controlsDisabled && profile?.available && model.trim() && !same);
 
   useEffect(() => {
     if (customMode) return;
@@ -242,6 +250,7 @@ export function SwitchEngineDialog({
   function selectProfile(targetEngine: Engine, id?: string) {
     const profiles = data?.options.find((g) => g.engine === targetEngine)?.profiles || [];
     const next = id ? profiles.find((p) => p.id === id) : profiles.find((p) => p.available);
+    if (hasSessionNotice) setError('');
     setEngine(targetEngine);
     setProfile(next?.id || '');
     setModel(next?.model || '');
@@ -267,22 +276,20 @@ export function SwitchEngineDialog({
               : selectedModelOption.defaultEffort || selectedModelOption.efforts[0]
             : ''
           : effort.trim() || profile.effort || undefined;
-      const result = await submitEngineSwitch(
-        chatId,
-        {
-          targetEngine: engine,
-          targetProfile: profile.id,
-          targetModel: model.trim(),
-          targetEffort,
-          preserveSessionMode: saved && profile.hasSavedSession ? 'resume_saved' : 'fresh',
-        },
-        post,
-        newId,
-      );
+      const intent = buildSwitchIntent(engine, profile, model.trim(), targetEffort, saved);
+      const result = await submitEngineSwitch(chatId, intent, post, newId);
       onResult(result);
       onClose();
     } catch (e) {
-      setError((e as Error).message);
+      const changed = applySavedSessionChangedError(data, engine, profile.id, e);
+      const rejected = changed ?? applySavedSessionUnavailableError(data, engine, profile.id, e);
+      if (rejected) {
+        setData(rejected.data);
+        setSaved(false);
+        setError({...rejected.notice, requiresReload: changed?.requiresReload});
+      } else {
+        setError((e as Error).message);
+      }
     } finally {
       submitting.current = false;
       setBusy(false);
@@ -332,7 +339,7 @@ export function SwitchEngineDialog({
       {!data && !error && <p role="status">{t('switchEngine.loadingOptions')}</p>}
       {data && (
         <>
-          <fieldset disabled={busy || !!denied}>
+          <fieldset disabled={controlsDisabled}>
             <legend>{t('switchEngine.targetLegend')}</legend>
             <label>
               {t('newChat.engine')}
@@ -432,6 +439,11 @@ export function SwitchEngineDialog({
                 </select>
               </label>
             )}
+            {!hasSessionNotice && profile && !profile.hasSavedSession && profile.missingSavedSessionId && (
+              <small className="engine-switch-hint" role="status">
+                {t('switchEngine.savedSessionMissing', {id: profile.missingSavedSessionId.slice(0, 8)})}
+              </small>
+            )}
           </fieldset>
           <p className="engine-switch-hint">
             {t('switchEngine.historyPreservedHint', {engine: engineLabel(data.current.engine)})}
@@ -448,7 +460,7 @@ export function SwitchEngineDialog({
         </>
       )}
       {busy && <p role="status">{t('switchEngine.switching')}</p>}
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{hasSessionNotice ? t(error.key, error.params) : error}</p>}
       {(error || denied) && (
         <button type="button" disabled={busy} onClick={() => setReload((n) => n + 1)}>
           {t('switchEngine.refreshOptions')}

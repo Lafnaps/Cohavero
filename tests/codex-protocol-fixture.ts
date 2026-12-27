@@ -15,7 +15,10 @@ fs.writeFileSync(path.join(root, "scenario.json"), JSON.stringify({ mode }));
 const sid = "12345678-1234-4234-8234-123456789abc";
 if (mode === "large-resume") {
   fs.mkdirSync(path.join(root, "profile", "sessions"));
-  fs.writeFileSync(path.join(root, "profile", "sessions", "rollout-"+sid+".jsonl"), "");
+  fs.writeFileSync(
+    path.join(root, "profile", "sessions", "rollout-"+sid+".jsonl"),
+    JSON.stringify({ type: "session_meta", payload: { id: sid } }) + "\n",
+  );
 }
 const agent = new CodexAgent({
   testMode: true,

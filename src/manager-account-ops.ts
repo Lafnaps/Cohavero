@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import {bindingToken, entities, profiles} from './catalog.ts';
+import {bindingToken, entities, profilesForEngine} from './catalog.ts';
 import {findEntitySpec} from './lane-identity.ts';
 import {bindEntitySession, prepareEntitySession, updateCharterFrontmatter} from './entity-session.ts';
 import {accountQueuedInput} from './account-queued-input.ts';
@@ -124,7 +124,7 @@ export function createAccountOps(ctx: ManagerContext) {
       return;
     }
     assertNotChanging(c.id);
-    const from = profiles(cfg).find((p) => p.id === c.profile);
+    const from = profilesForEngine(cfg, c.engine).find((p) => p.id === c.profile);
     if (!from || from.engine !== to.engine || to.engine !== c.engine || c.executionHostId || c.agentLaneBinding) {
       throw Object.assign(Error('Exact local account binding is not verified.'), {status: 409});
     }
@@ -478,7 +478,7 @@ export function createAccountOps(ctx: ManagerContext) {
       let c = store.get(id);
       if (c.profile === targetId) return;
       if (!c.pool.includes(targetId)) throw new Error('Account is not in the selected pool');
-      const all = profiles(cfg);
+      const all = profilesForEngine(cfg, c.engine);
       const from = all.find((p) => p.id === c.profile)!;
       const to = all.find((p) => p.id === targetId && p.engine === c.engine);
       if (!from || !to || !to.hasLogin) throw new Error('Profile is unavailable');

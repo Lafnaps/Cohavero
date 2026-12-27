@@ -5,7 +5,7 @@ import type { ManagerContext } from "./manager-context.ts";
 import { CodexAgent } from "./codex.ts";
 import { GeminiAgent } from "./gemini.ts";
 import { ClaudeAgent } from "./claude-sdk.ts";
-import { profiles, entities } from "./catalog.ts";
+import { profilesForEngine, entities } from "./catalog.ts";
 import { findEntitySpec } from "./lane-identity.ts";
 import {
   finalizeTaskWorkDir,
@@ -155,7 +155,8 @@ export function createTurnEngine(ctx: ManagerContext) {
     event,
     patch,
   } = ctx;
-  const allProfiles = () => (ctx.allProfiles ? ctx.allProfiles() : profiles(cfg));
+  const conversationProfile = (c: Conversation) =>
+    (ctx.allProfiles ? ctx.allProfiles() : profilesForEngine(cfg, c.engine)).find((p) => p.id === c.profile);
   const triggerPump = (id: string) => {
     if (ctx.schedulePump) ctx.schedulePump(id);
     else setImmediate(() => void pump(id));
@@ -308,7 +309,7 @@ export function createTurnEngine(ctx: ManagerContext) {
     if (lanes.isFinishing(id)) return;
     const c = store.get(id);
     if (c.engine === "gemini") {
-      const gp = allProfiles().find((p) => p.id === c.profile);
+      const gp = conversationProfile(c);
       if (gp) {
         void quotaRefresh
           .refresh(gp)
@@ -677,7 +678,7 @@ export function createTurnEngine(ctx: ManagerContext) {
         const kind = classifyFailure(turn.error);
         if (kind === "quota" || kind === "auth" || kind === "transient") {
           const prior = store.profileState(c.profile);
-          const profile = allProfiles().find((p) => p.id === c.profile);
+          const profile = conversationProfile(c);
           const quota = profile
             ? evaluateWindows(capacity.account(profile).windows, c.engine, c.model)
             : quotaCache(cfg.testMode ? "" : undefined)[c.profile];
@@ -1123,7 +1124,7 @@ export function createTurnEngine(ctx: ManagerContext) {
     lanes.setPumpAttempt(id, { token: pumpToken, inputId: m.id });
     let rollbackNotSubmitted: (() => boolean) | undefined;
     try {
-      const profile = allProfiles().find((p) => p.id === c.profile);
+      const profile = conversationProfile(c);
       const observed = profile
         ? evaluateWindows(capacity.account(profile).windows, c.engine, c.model)
         : null;

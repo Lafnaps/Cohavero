@@ -34,7 +34,7 @@ import { ReadQueue } from "./read-queue.ts";
 import { acquireManagerStorageLocks } from "./store-lock.ts";
 import { QuotaRefresh } from "./quota-refresh.ts";
 import { Store, type MessageMetadata } from "./store.ts";
-import { profiles, entities, ProjectCatalog } from "./catalog.ts";
+import { profiles, profilesForEngine, entities, ProjectCatalog } from "./catalog.ts";
 import { CatalogReadCache } from "./catalog-read-cache.ts";
 import { findEntitySpec } from "./lane-identity.ts";
 import { NetworkRecovery } from "./network-recovery.ts";
@@ -272,7 +272,7 @@ async function body(req: http.IncomingMessage) {
 }
 
 function conversationProfile(c: Conversation) {
-  return profiles(cfg).find((p) => p.id === c.profile && p.engine === c.engine);
+  return profilesForEngine(cfg, c.engine).find((p) => p.id === c.profile);
 }
 
 function event(id: string, type: string, title: string, value: any = {}) {

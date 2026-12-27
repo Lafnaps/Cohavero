@@ -588,7 +588,11 @@ test('G159-R1 Parts A & B (A01..A04, AB01, B01..B04): strict schema, cross-engin
     const mail = new WorkspaceMail(store);
     const ownerTasks = new OwnerTasks(store, mail);
     const mgrCfg = {userRoot, databasePath: dbPath, testMode: true} as Config;
-    const ctx = createTestManagerContext({cfg: mgrCfg, store, workspaceMail: mail, ownerTasks});
+    const ctx = createTestManagerContext({
+      cfg: mgrCfg, store, workspaceMail: mail, ownerTasks,
+      // Isolate the real open-handle check from host process enumeration, covered by R2.
+      observeExternalProcesses: async () => ({checkedAt: new Date().toISOString(), processes: [], error: null}),
+    });
     (ctx.sessions as any).currentSessionForConversation = async () => ({controlRevision: 'r1', execution: {kind: 'idle'}});
 
     let lockCalls = 0;

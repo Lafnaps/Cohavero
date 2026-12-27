@@ -5,7 +5,6 @@ import {
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import fs from "node:fs";
-import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { laneChildEnv, type Config } from "./config.ts";
 import { CodexTurnNotSubmitted } from "./codex-speed.ts";
@@ -17,7 +16,7 @@ export class ClaudeTurnNotSubmitted extends CodexTurnNotSubmitted {
     this.name = "ClaudeTurnNotSubmitted";
   }
 }
-import { nativeFile } from "./native-history.ts";
+import { locateClaudeResumeFile } from "./native-session-verify.ts";
 import { taskServer, taskInstructions } from "./task.ts";
 import {harnessV2Append} from './harness-v2/resolver.ts';
 import {claudeInstructionsLoadedEvidence} from './harness-runtime/native-instruction-evidence.ts';
@@ -71,8 +70,8 @@ export class ClaudeAgent implements Agent {
   profile!: Profile;
   cb!: AgentCallbacks;
   active?: Query;
-  turnId = "";
-  interruptedTurn = "";
+  turnId?: string;
+  interruptedTurn?: string;
   closed = false;
   running?: Promise<void>;
   fresh = false;
@@ -95,20 +94,19 @@ export class ClaudeAgent implements Agent {
     this.fresh = !c.nativeId || c.newNative === true;
     return { id: c.nativeId || randomUUID() };
   }
+  private resumeFile(id: string) {
+    const located = locateClaudeResumeFile(this.profile.path, id);
+    if (!located.available)
+      throw new Error(`Native Claude history is ${located.reason}. Cannot resume the previous session.`);
+    return located.receipt.filePath;
+  }
   async send(m: Message, attachments: Attachment[]) {
     if (this.running) await this.running;
     const c = this.conversation;
     const id = c.nativeId!;
-    const root = path.join(this.profile.path, "projects");
-    const exists =
-      fs.existsSync(root) &&
-      fs
-        .readdirSync(root)
-        .some((dir) => fs.existsSync(path.join(root, dir, id + ".jsonl")));
-    if (!exists && !this.fresh)
-      throw new Error(
-        "Native Claude history is missing; creating an empty history under the previous ID is disallowed",
-      );
+    const resume = !this.fresh;
+    if (resume) this.resumeFile(id);
+    const turnId = "claude-" + m.id;
     const sentModel = (c.model || "").trim();
     const sentEffort = ["low", "medium", "high", "xhigh", "max"].includes(c.effort) ? c.effort : "";
     const sentSpeed = c.codexSpeed === "fast" || c.codexSpeed === "default" ? c.codexSpeed : "";
@@ -172,7 +170,7 @@ export class ClaudeAgent implements Agent {
         yield input;
       }
       this.fresh = false;
-      this.turnId = "claude-" + m.id;
+      this.turnId = turnId;
       this.active = this.queryFn({
         prompt: prompt(),
         options: {
@@ -192,7 +190,7 @@ export class ClaudeAgent implements Agent {
             return {}; // Observation only; never block, edit, or supply additional prompt context.
           }]}]},
           mcpServers: { agent_workspace: taskServer(this.cfg, c) },
-          ...(exists ? { resume: id } : { sessionId: id }),
+          ...(resume ? { resume: id } : { sessionId: id }),
           ...(sentModel ? { model: sentModel } : {}),
           ...(sentEffort ? { effort: sentEffort as "low" | "medium" | "high" | "xhigh" | "max" } : {}),
           ...(fastModeSetting ? { settings: fastModeSetting } : {}),
@@ -244,15 +242,17 @@ export class ClaudeAgent implements Agent {
         ...identity,
         version: 1,
         inputId: m.id,
-        turnId: this.turnId,
+        turnId,
         phase: "running",
         requestedModel: sentModel || null,
         model: sentModel ? {value: sentModel, status: "accepted", source: "turn_start_ack"} : {value: null, status: "unknown", source: null},
         effort: sentEffort ? {value: sentEffort, status: "accepted", source: "turn_start_ack"} : {value: null, status: "unknown", source: null},
         serviceTier: sentSpeed ? {value: sentSpeed, status: "accepted", source: "turn_start_ack"} : {value: null, status: "unknown", source: null},
       });
-      this.cb.event("turn/started", { threadId: id, turn: { id: this.turnId } });
+      this.cb.event("turn/started", { threadId: id, turn: { id: turnId } });
     } catch (err) {
+      this.turnId = undefined;
+      this.interruptedTurn = undefined;
       if (this.active) {
         try {
           this.active.close();
@@ -265,13 +265,13 @@ export class ClaudeAgent implements Agent {
     this.running = this.consume(
       this.active,
       id,
-      this.turnId,
+      turnId,
       identity,
       ownsRunAlloc ? runAlloc : null,
     ).finally(() => {
       this.running = undefined;
     });
-    return this.turnId;
+    return turnId;
   }
   private async consume(
     active: Query,
@@ -391,6 +391,8 @@ export class ClaudeAgent implements Agent {
         closeFailed = true;
       }
       if (this.active === active) this.active = undefined;
+      if (this.turnId === turnId) this.turnId = undefined;
+      if (this.interruptedTurn === turnId) this.interruptedTurn = undefined;
       if (ownedRunAlloc) {
         const finalState = closeFailed
           ? "uncertain_reconcile"
@@ -406,7 +408,7 @@ export class ClaudeAgent implements Agent {
     }
   }
   async interrupt() {
-    if (this.active) {
+    if (this.active && this.turnId) {
       this.interruptedTurn = this.turnId;
       await this.active.interrupt();
     }
@@ -414,7 +416,7 @@ export class ClaudeAgent implements Agent {
   async read() {
     const records = fs
       .readFileSync(
-        nativeFile(this.profile, this.conversation.nativeId!),
+        this.resumeFile(this.conversation.nativeId!),
         "utf8",
       )
       .split(/\r?\n/)
@@ -470,6 +472,7 @@ export class ClaudeAgent implements Agent {
   }
   async close() {
     this.closed = true;
+    this.turnId = undefined;
     this.active?.close();
     if (this.running) await this.running;
   }

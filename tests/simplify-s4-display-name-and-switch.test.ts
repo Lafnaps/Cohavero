@@ -18,6 +18,9 @@ import {
 import type {Config} from '../src/config.ts';
 import type {Conversation, Profile} from '../src/types.ts';
 
+const codexId = '12345678-1000-4000-8000-000000000001';
+const claudeId = '12345678-1000-4000-8000-000000000002';
+
 function makeFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cohavero-s4-'));
   const projects = path.join(root, 'projects');
@@ -48,7 +51,7 @@ function makeFixture() {
     'engine: codex',
     'codex_home_profile: .codex-1',
     'codex_model: gpt-5.4',
-    'codex_session_id: codex-sid-1',
+    `codex_session_id: ${codexId}`,
     '---',
     '',
     '# Advisor charter body',
@@ -92,7 +95,7 @@ test('S4: retired 1700-LOC entity-rename.ts is removed and replaced by SQLite en
       engine: 'codex',
       profile: '.codex-1',
       model: 'gpt-5.4',
-      nativeId: 'codex-sid-1',
+      nativeId: codexId,
       status: 'running', // Safe even while actively running!
     });
 
@@ -127,6 +130,10 @@ test('S4: retired 1700-LOC entity-rename.ts is removed and replaced by SQLite en
 test('S4: direct switch-engine preserves chat history, saves/restores per-engine sessions, and blocks while running', async () => {
   const f = makeFixture();
   try {
+    const sessions = path.join(f.cfg.userRoot, '.codex-1', 'sessions');
+    fs.mkdirSync(sessions);
+    fs.writeFileSync(path.join(sessions, `rollout-test-${codexId}.jsonl`),
+      JSON.stringify({type: 'session_meta', payload: {id: codexId}}) + '\n');
     const c = f.store.create({
       project: f.projectId,
       entity: 'Advisor',
@@ -136,7 +143,7 @@ test('S4: direct switch-engine preserves chat history, saves/restores per-engine
       engine: 'codex',
       profile: '.codex-1',
       model: 'gpt-5.4',
-      nativeId: 'codex-sid-1',
+      nativeId: codexId,
       status: 'idle',
     });
     const priorMsgId = randomUUID();
@@ -193,7 +200,7 @@ test('S4: direct switch-engine preserves chat history, saves/restores per-engine
     assert.equal(r1.conversation.model, 'claude-opus-4-6');
     assert.equal(r1.conversation.nativeId, null);
     assert.equal(r1.conversation.newNative, true);
-    assert.equal(r1.conversation.savedSessionsByEngine?.codex?.nativeId, 'codex-sid-1');
+    assert.equal(r1.conversation.savedSessionsByEngine?.codex?.nativeId, codexId);
     assert.equal(r1.switched.charterUpdated, true);
 
     // Entire prior chat history MUST remain intact + divider message appended!
@@ -206,7 +213,10 @@ test('S4: direct switch-engine preserves chat history, saves/restores per-engine
     assert.match(msgs1[2].text, /codex.*claude/i);
 
     // Simulate Claude gaining a native session ID on its turn
-    f.store.update(c.id, {nativeId: 'claude-sid-99', newNative: false});
+    const projects = path.join(f.cfg.userRoot, '.claude-1', 'projects', 'demo');
+    fs.mkdirSync(projects, {recursive: true});
+    fs.writeFileSync(path.join(projects, `${claudeId}.jsonl`), JSON.stringify({sessionId: claudeId}) + '\n');
+    f.store.update(c.id, {nativeId: claudeId, newNative: false});
 
     // 3. Options view MUST advertise saved Codex session for instant return!
     const opts = inspectSwitchEngineOptions({
@@ -220,9 +230,9 @@ test('S4: direct switch-engine preserves chat history, saves/restores per-engine
     assert.equal(opts.allowed, true);
     const codexOpt = opts.options.find((o) => o.engine === 'codex')?.profiles[0];
     assert.equal(codexOpt?.hasSavedSession, true);
-    assert.equal(codexOpt?.savedSessionId, 'codex-sid-1');
+    assert.equal(codexOpt?.savedSessionId, codexId);
 
-    // 4. Switch back Claude -> Codex with resume_saved -> restores codex-sid-1 AND preserves claude-sid-99!
+    // 4. Switching back resumes Codex and preserves the Claude session.
     const r2 = await executeSwitchEngine({
       store: f.store,
       chatId: c.id,
@@ -235,9 +245,9 @@ test('S4: direct switch-engine preserves chat history, saves/restores per-engine
       refreshCatalog: () => {},
     });
     assert.equal(r2.conversation.engine, 'codex');
-    assert.equal(r2.conversation.nativeId, 'codex-sid-1');
+    assert.equal(r2.conversation.nativeId, codexId);
     assert.equal(r2.conversation.newNative, false);
-    assert.equal(r2.conversation.savedSessionsByEngine?.claude?.nativeId, 'claude-sid-99');
+    assert.equal(r2.conversation.savedSessionsByEngine?.claude?.nativeId, claudeId);
     assert.equal(f.store.messages(c.id).length, 4);
   } finally {
     f.store.close();

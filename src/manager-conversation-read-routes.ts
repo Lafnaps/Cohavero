@@ -12,10 +12,9 @@ import {chatProgressVersion, historyRevision} from './history-revision.ts';
 import {resolveDisplayMessageOriginCode} from './system-facts.ts';
 import {historyPageView, nativeHistoryBinding} from './history-view.ts';
 import {messageWindow, type WindowDirection} from './message-window.ts';
-import {inspectSwitchEngineOptions} from './switch-engine.ts';
+import {inspectSwitchEngineOptionsAsync, switchProfiles} from './switch-engine.ts';
 import {inspectRotateSession} from './session-rotate.ts';
 import {buildEmergencyRunCommand} from './entity-session.ts';
-import {profiles} from './catalog.ts';
 import {chatContext, chatMessageState} from './chat-context.ts';
 import {chatProgress} from './chat-progress.ts';
 import type {ReadQueue} from './read-queue.ts';
@@ -529,14 +528,20 @@ export async function handleConversationReadRoute(
 
   if (parts[3] === 'switch-engine-options') {
     const current = store.get(id);
-    const session = await ctx.sessions.currentSessionForConversation(current, true);
-    const options = inspectSwitchEngineOptions({
+    const session = await ctx.sessions.currentSessionForConversation(current, true, false, {
+      observeExternalProcesses: true,
+    });
+    const options = await inspectSwitchEngineOptionsAsync({
       store,
+      cfg,
       chat: current,
       session,
-      busy: lanes.isBusy(id),
+      busy:
+        lanes.isBusy(id, {includeLiveTurn: true, includeRequests: true, includeAssignment: true}) ||
+        Boolean(ctx.workerPool?.hasActiveForConversation(id)),
+      activeAudit: ctx.sidecarAudit?.activeSummaryForConversation(id) ?? null,
       spec: ctx.entitySpec(current),
-      profiles: profiles(cfg),
+      profiles: switchProfiles(cfg, ctx.allProfiles),
       isProjectStopped: ctx.isProjectStopped,
     });
     json(res, 200, options);

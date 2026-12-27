@@ -6,8 +6,9 @@
  *
  * Fail-closed guarantees (G159 R1 hardened):
  * - Verifies controlRevision, expected session identity, absence of external_run,
- *   queued/pending inputs, and running/stopping Sidecar Audit under manager changing lock.
- * - Uses resolveConversationNativeSource (supporting canonicalBinding fallback and
+ *   in-flight inputs, and running/stopping Sidecar Audit under manager changing lock.
+ *   Only a failed chat with missing native history may keep unstarted queued inputs.
+ * - Uses shared native history discovery (supporting canonicalBinding fallback and
  *   refusing ambiguity/read errors).
  * - Verifies full zstd decompression + session_meta header for both plain and already-compressed
  *   .jsonl.zst sources, storing container and logical SHA-256 separately.
@@ -34,7 +35,8 @@ import type {CurrentSessionObservation} from './current-session.ts';
 import type {ActiveSidecarAuditSummary} from './sidecar-audit-schema.ts';
 import {bindingToken, header as readCharterHeader} from './catalog.ts';
 import {updateCharterFrontmatter} from './entity-session.ts';
-import {resolveConversationNativeSource} from './native-read.ts';
+import {verifyConversationOutgoingHistoryAsync, verifyConversationOutgoingHistorySync, type NativeSessionCheck} from './native-session-verify.ts';
+import {sessionExternalOrUnknown, unstartedSessionQueueSize} from './switch-engine.ts';
 import {nativeBackupRequirements} from './backup-local-native.ts';
 import {sameFileIdentity} from './native-archive-storage.ts';
 import {bumpStorageReferenceRevision} from './storage-reference-revision.ts';
@@ -59,6 +61,8 @@ export interface RotateSessionRequest {
 export interface RotateSessionOptionsView {
   allowed: boolean;
   reason?: string;
+  recoveryMode?: 'missing_native_file';
+  queuedMessagesCount?: number;
   controlRevision: string;
   archiveRoot: string;
   current: {
@@ -81,6 +85,7 @@ export interface RotateSessionOptionsView {
 
 export interface RotateSessionResult {
   ok: true;
+  queuedInputsPending?: boolean;
   rotated: {
     engine: Engine;
     profile: string;
@@ -142,21 +147,26 @@ export function rotatedSessionArchiveRoot(cfg: Config): string {
   return path.join(path.dirname(dbDir), 'archive', 'rotated-sessions');
 }
 
+function isMissingNativeHistoryForRecovery(probe: NativeProbeOutcome | NativeProbeFailure): boolean {
+  return probe.ok && probe.missing;
+}
+
 function rotateBlockReason(params: {
-  store: Store;
+  probe: NativeProbeOutcome | NativeProbeFailure;
+  queuedCount: number | null;
   chat: Conversation;
   busy: boolean;
   session?: CurrentSessionObservation | null;
   activeAudit?: ActiveSidecarAuditSummary | null;
 }): string | undefined {
-  const {store, chat, busy, session, activeAudit} = params;
+  const {probe, queuedCount, chat, busy, session, activeAudit} = params;
   if (chat.executionHostId) return 'Remote LAN chat is deprecated.';
   if (!chat.nativeId) return 'This chat has no active native session to rotate.';
-  if (session?.execution?.kind === 'external_run') {
-    return 'Session is open in an external terminal; close the terminal before rotating the session.';
-  }
-  if (session && (session.execution?.kind === 'unknown' || session.ownership?.mode === 'unknown')) {
-    return session.execution?.reason || 'Could not verify executor state; session rotation held.';
+  if (sessionExternalOrUnknown(session)) {
+    if (session?.execution?.kind === 'external_run') {
+      return 'Session is open in an external terminal; close the terminal before rotating the session.';
+    }
+    return session?.execution?.reason || 'Could not verify executor state; session rotation held.';
   }
   if (busy || chat.status === 'running' || chat.status === 'reconciling' || chat.status === 'queued') {
     return 'Wait for the current turn and queue to finish before rotating the session.';
@@ -168,10 +178,10 @@ function rotateBlockReason(params: {
   if (effectiveAudit && (effectiveAudit.status === 'running' || effectiveAudit.status === 'stopping')) {
     return 'Wait for the audit to finish before rotating the session.';
   }
-  if (store.pendingInputMetadata(chat.id, true).length > 0 || store.anyPendingControlMetadata(chat.id)) {
-    return 'This chat has unfinished or queued messages; wait for them to finish or clear the queue.';
-  }
-  return undefined;
+  if (queuedCount === 0) return undefined;
+  if (queuedCount !== null && !chat.released && chat.status === 'failed' &&
+      isMissingNativeHistoryForRecovery(probe)) return undefined;
+  return 'This chat has unfinished or queued messages; wait for them to finish or clear the queue.';
 }
 
 function findOtherChatsSharingSession(
@@ -232,47 +242,23 @@ function isSubagentReferencedElsewhere(
   return false;
 }
 
-function probeNativeFile(cfg: Config, chat: Conversation): NativeProbeOutcome | NativeProbeFailure {
-  if (!chat.nativeId || chat.engine === 'gemini') {
-    return {
-      ok: true,
-      missing: true,
-      effectiveProfile: chat.profile,
-      filePath: null,
-      fileBytes: null,
-      compressed: false,
-      fileAgeDays: null,
-    };
-  }
+function probeNativeFile(cfg: Config, chat: Conversation, check?: NativeSessionCheck): NativeProbeOutcome | NativeProbeFailure {
+  const empty = {ok: true as const, missing: true, effectiveProfile: chat.profile,
+    filePath: null, fileBytes: null, compressed: false, fileAgeDays: null};
+  if (!chat.nativeId) return empty;
+  const resolved = check ?? verifyConversationOutgoingHistorySync(chat, cfg);
+  if (!resolved.available && resolved.reason !== 'missing') return {ok: false, error: resolved.detail};
+  const base = {...empty, missing: !resolved.available};
+  if (!resolved.available || chat.engine === 'gemini') return base;
+  const {filePath, profileId} = resolved.receipt;
   try {
-    const resolved = resolveConversationNativeSource(cfg, chat);
-    const st = fs.lstatSync(resolved.file);
-    if (!st.isFile() || st.isSymbolicLink()) {
-      return {ok: false, error: 'Native session file is a symbolic link or non-regular file.'};
-    }
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return {ok: false, error: 'Invalid native session file.'};
     const ageDays = Math.max(0, (Date.now() - st.mtimeMs) / 86400000);
-    return {
-      ok: true,
-      missing: false,
-      effectiveProfile: resolved.profile,
-      filePath: resolved.file,
-      fileBytes: st.size,
-      compressed: resolved.compressed,
-      fileAgeDays: Math.round(ageDays * 10) / 10,
-    };
-  } catch (err: any) {
-    if (err?.code === 'NATIVE_HISTORY_MISSING') {
-      return {
-        ok: true,
-        missing: true,
-        effectiveProfile: chat.profile,
-        filePath: null,
-        fileBytes: null,
-        compressed: false,
-        fileAgeDays: null,
-      };
-    }
-    return {ok: false, error: err?.message || 'Failed to read native session file.'};
+    return {...base, effectiveProfile: profileId, filePath, fileBytes: st.size,
+      compressed: filePath.toLowerCase().endsWith('.zst'), fileAgeDays: Math.round(ageDays * 10) / 10};
+  } catch {
+    return {ok: false, error: 'Failed to read native session file.'};
   }
 }
 
@@ -595,8 +581,9 @@ export function inspectRotateSession(params: {
   activeAudit?: ActiveSidecarAuditSummary | null;
 }): RotateSessionOptionsView {
   const {store, cfg, chat, session, busy, activeAudit} = params;
-  const blockReason = rotateBlockReason({store, chat, busy, session, activeAudit});
   const probe = probeNativeFile(cfg, chat);
+  const queuedCount = unstartedSessionQueueSize(store, chat);
+  const blockReason = rotateBlockReason({probe, queuedCount, chat, busy, session, activeAudit});
   const effectiveProfile = probe.ok ? probe.effectiveProfile : chat.profile;
   const fileLookupError = probe.ok ? undefined : probe.error;
   const sharedWithChatIds = chat.nativeId
@@ -604,7 +591,7 @@ export function inspectRotateSession(params: {
     : [];
   const supportsFileArchive = chat.engine === 'codex' || chat.engine === 'claude';
   const coverageBlock =
-    probe.ok && !probe.missing && chat.nativeId
+    supportsFileArchive && probe.ok && !probe.missing && chat.nativeId
       ? quickCheckCanonicalCoverageForInspect(store, chat.engine, effectiveProfile, chat.nativeId, probe.fileBytes, probe.compressed)
       : undefined;
   const reason = blockReason || fileLookupError;
@@ -617,6 +604,7 @@ export function inspectRotateSession(params: {
   return {
     allowed: !reason,
     ...(reason ? {reason} : {}),
+    ...(!reason && queuedCount ? {recoveryMode: 'missing_native_file' as const, queuedMessagesCount: queuedCount} : {}),
     controlRevision: session.controlRevision,
     archiveRoot: rotatedSessionArchiveRoot(cfg),
     current: {
@@ -925,16 +913,17 @@ function charterMatchesRotatedSession(
   engine: Engine,
   expectedProfiles: string[],
   oldNativeId: string,
-): boolean {
+): {matched: boolean; clearLegacyKey: boolean} {
   try {
     const h = readCharterHeader(charterPath);
-    const curSid = (h[`${engine}_session_id`] || '').trim().toLowerCase();
-    if (!curSid || curSid !== oldNativeId.toLowerCase()) return false;
-    const curProf = (h[`${engine}_home_profile`] || '').trim();
-    if (curProf && !expectedProfiles.includes(curProf)) return false;
-    return true;
+    const legacy = (h.engine || 'claude') === engine;
+    const engineSid = h[`${engine}_session_id`];
+    const curSid = (engineSid ?? (legacy ? h.session_id : '') ?? '').trim().toLowerCase();
+    const curProf = (h[`${engine}_home_profile`] ?? (legacy ? h.home_profile : '') ?? '').trim();
+    const matched = curSid === oldNativeId.toLowerCase() && (!curProf || expectedProfiles.includes(curProf));
+    return {matched, clearLegacyKey: matched && legacy && engineSid === undefined};
   } catch {
-    return false;
+    return {matched: false, clearLegacyKey: false};
   }
 }
 
@@ -1010,6 +999,7 @@ export async function executeRotateSession(params: {
   activeAudit?: (chatId: string) => ActiveSidecarAuditSummary | null | undefined;
   entitySpec: (chat: Conversation) => EntitySpec | undefined;
   readCurrentSession: (chat: Conversation) => Promise<CurrentSessionObservation>;
+  onCommitInTransaction?: (ctx: {queuedInputsPending: boolean}) => void;
   closeIdleAgent: (chatId: string) => Promise<boolean | void>;
   refreshCatalog: () => void;
   assertNoHygieneBarrier?: (target?: HygieneBarrierTarget) => void;
@@ -1023,6 +1013,7 @@ export async function executeRotateSession(params: {
     activeAudit,
     entitySpec,
     readCurrentSession,
+    onCommitInTransaction,
     closeIdleAgent,
     refreshCatalog,
     assertNoHygieneBarrier,
@@ -1036,15 +1027,34 @@ export async function executeRotateSession(params: {
   let committed = false;
   try {
     const chat = store.get(chatId);
+    // Re-read the binding, effective inputs and physical history after each await and at commit.
+    const checkRotation = (session: CurrentSessionObservation, expectedRecovery?: boolean, history?: NativeSessionCheck) => {
+      const current = store.get(chatId);
+      if (current.nativeId !== chat.nativeId || current.engine !== chat.engine || current.profile !== chat.profile) {
+        throw httpError('Chat session changed during rotation; please retry.', 409);
+      }
+      const probe = probeNativeFile(cfg, current, history);
+      const queuedCount = unstartedSessionQueueSize(store, current);
+      const blockReason = rotateBlockReason({
+        probe,
+        queuedCount,
+        chat: current,
+        busy: isBusy(chatId),
+        session,
+        activeAudit: activeAudit?.(chatId),
+      });
+      if (blockReason) throw httpError(blockReason, 409);
+      if (!probe.ok) throw httpError(probe.error, 409);
+      const recovery = Boolean(queuedCount);
+      if (expectedRecovery !== undefined && recovery !== expectedRecovery) {
+        throw httpError('Chat queue changed during rotation. Please retry.', 409);
+      }
+      return {current, probe, recovery};
+    };
+
     const initialObs = await readCurrentSession(chat);
-    const blockReason = rotateBlockReason({
-      store,
-      chat,
-      busy: isBusy(chatId),
-      session: initialObs,
-      activeAudit: activeAudit?.(chatId),
-    });
-    if (blockReason) throw httpError(blockReason, 409);
+    const initialHistory = await verifyConversationOutgoingHistoryAsync(chat, cfg);
+    const {probe: fileProbe, recovery} = checkRotation(initialObs, undefined, initialHistory);
 
     // G159-C04: Verify expected revision & session identity BEFORE closing agent or archiving!
     if (request.expectedRevision && initialObs.controlRevision !== request.expectedRevision) {
@@ -1064,18 +1074,13 @@ export async function executeRotateSession(params: {
     const oldEngine = chat.engine;
     const oldProfile = chat.profile;
     const oldModel = chat.model || '';
-    const removeRequested = request.removeNativeFile !== false;
+    const removeRequested = !recovery && request.removeNativeFile !== false;
     const pruneSubagentsRequested = request.pruneSubagents !== false;
     const reasonText =
       typeof request.reason === 'string' && request.reason.trim()
         ? request.reason.trim().slice(0, 200)
         : 'owner_rotate_session';
 
-    // G159-C08: Use authoritative resolveConversationNativeSource; fail closed on ambiguity or I/O errors
-    const fileProbe = probeNativeFile(cfg, chat);
-    if (!fileProbe.ok) {
-      throw httpError(fileProbe.error, 409);
-    }
     const effectiveProfile = fileProbe.effectiveProfile;
 
     // Close idle live agent process before touching files or DB state.
@@ -1083,23 +1088,8 @@ export async function executeRotateSession(params: {
     const closedOwnAgent = closeResult === true || (closeResult === undefined && initialObs?.ownership?.mode === 'managed');
 
     // Re-check external_run, live state & control fence right after closing agent
-    const afterCloseChat = store.get(chatId);
-    const afterCloseObs = await readCurrentSession(afterCloseChat);
-    const afterCloseBlock = rotateBlockReason({
-      store,
-      chat: afterCloseChat,
-      busy: isBusy(chatId),
-      session: afterCloseObs,
-      activeAudit: activeAudit?.(chatId),
-    });
-    if (afterCloseBlock) throw httpError(afterCloseBlock, 409);
-    if (
-      afterCloseChat.nativeId !== oldNativeId ||
-      afterCloseChat.engine !== oldEngine ||
-      afterCloseChat.profile !== oldProfile
-    ) {
-      throw httpError('Chat session changed while preparing rotation; please retry.', 409);
-    }
+    const afterCloseObs = await readCurrentSession(store.get(chatId));
+    const {current: afterCloseChat} = checkRotation(afterCloseObs, recovery);
     assertControlStateUnchanged(chat, initialObs, afterCloseChat, afterCloseObs, closedOwnAgent);
     const postCloseRevision = afterCloseObs.controlRevision;
 
@@ -1111,7 +1101,9 @@ export async function executeRotateSession(params: {
     let sealPlans: VerifiedArchiveSealPlan[] = [];
     let fileRetainedReason: string | undefined;
 
-    if (oldEngine === 'gemini') {
+    if (recovery) {
+      fileRetainedReason = 'native_file_absent';
+    } else if (oldEngine === 'gemini') {
       fileRetainedReason = 'gemini_managed_storage';
     } else if (fileProbe.missing || !fileProbe.filePath) {
       fileRetainedReason = 'native_file_absent';
@@ -1195,13 +1187,15 @@ export async function executeRotateSession(params: {
     }
 
     const spec = entitySpec(chat);
-    const charterProfiles = [...new Set([oldProfile, effectiveProfile])];
+    const canonicalSource = extractCanonicalBindingRef(chat, oldEngine, cfg);
+    const charterProfiles = [...new Set([oldProfile, effectiveProfile,
+      ...(canonicalSource?.sessionId === oldNativeId.toLowerCase() ? [canonicalSource.profile] : [])])];
     // G160: Released/retired chats never claim charter ownership and never modify entity charters.
     const ownsCharterBefore =
       !chat.released &&
       !!spec?.charter &&
       fs.existsSync(spec.charter) &&
-      charterMatchesRotatedSession(spec.charter, oldEngine, charterProfiles, oldNativeId);
+      charterMatchesRotatedSession(spec.charter, oldEngine, charterProfiles, oldNativeId).matched;
 
     const nextCanonicalBinding =
       spec && chat.entity && ownsCharterBefore
@@ -1210,12 +1204,7 @@ export async function executeRotateSession(params: {
               ...spec,
               engines: {
                 ...spec.engines,
-                [oldEngine]: {
-                  profile: oldProfile,
-                  model: oldModel,
-                  sessionId: '',
-                  filter: spec.engines[oldEngine]?.filter || '',
-                },
+                [oldEngine]: {...spec.engines[oldEngine], sessionId: ''},
               },
             },
             oldEngine,
@@ -1230,16 +1219,8 @@ export async function executeRotateSession(params: {
       : `Started a fresh ${oldEngine} · ${oldProfile} session. Previous session ${shortOld}${sizeNote} is preserved in Cohavero history; all previous messages remain available.`;
 
     // G159-R2-04: Final external_run + control-state + controlRevision check immediately before SQLite write transaction!
-    const preTxChat = store.get(chatId);
-    const preTxObs = await readCurrentSession(preTxChat);
-    const preTxBlock = rotateBlockReason({
-      store,
-      chat: preTxChat,
-      busy: isBusy(chatId),
-      session: preTxObs,
-      activeAudit: activeAudit?.(chatId),
-    });
-    if (preTxBlock) throw httpError(preTxBlock, 409);
+    const preTxObs = await readCurrentSession(store.get(chatId));
+    const {current: preTxChat} = checkRotation(preTxObs, recovery);
     assertControlStateUnchanged(chat, initialObs, preTxChat, preTxObs, closedOwnAgent);
     if (postCloseRevision && preTxObs?.controlRevision && preTxObs.controlRevision !== postCloseRevision) {
       throw httpError('Chat control state changed before committing rotation; please retry.', 409);
@@ -1258,18 +1239,7 @@ export async function executeRotateSession(params: {
 
     store.transaction(() => {
       assertNoHygieneBarrier?.({engine: oldEngine, profile: effectiveProfile, sessionId: oldNativeId});
-      const fresh = store.get(chatId);
-      const recheck = rotateBlockReason({
-        store,
-        chat: fresh,
-        busy: isBusy(chatId),
-        session: preTxObs,
-        activeAudit: activeAudit?.(chatId),
-      });
-      if (recheck) throw httpError(recheck, 409);
-      if (fresh.nativeId !== oldNativeId || fresh.engine !== oldEngine || fresh.profile !== oldProfile) {
-        throw httpError('Chat session changed during rotation; please retry.', 409);
-      }
+      const {current: fresh} = checkRotation(preTxObs, recovery);
       if (
         JSON.stringify(fresh.ownerStop ?? null) !== JSON.stringify(chat.ownerStop ?? null) ||
         (fresh.canonicalBinding ?? null) !== (chat.canonicalBinding ?? null) ||
@@ -1376,7 +1346,9 @@ export async function executeRotateSession(params: {
         status:
           fresh.released || fresh.status === 'waiting_owner' || fresh.status === 'paused_by_owner'
             ? fresh.status
-            : 'idle',
+            : fresh.ownerStop?.stopped
+              ? 'paused_by_owner'
+              : 'idle',
         released: fresh.released,
         error: fresh.status === 'waiting_owner' ? fresh.error : null,
         retryAt: null,
@@ -1409,6 +1381,7 @@ export async function executeRotateSession(params: {
         logicalBytes: archiveInfo?.logicalBytes ?? null,
         reason: reasonText,
       });
+      onCommitInTransaction?.({queuedInputsPending: store.pendingInputMetadata(chatId, true).some(m => m.status === 'queued')});
     });
     committed = true;
 
@@ -1453,15 +1426,13 @@ export async function executeRotateSession(params: {
     // G159-C05 & G160: Conditionally clear <engine>_session_id in charter ONLY for active (non-released) chats
     // when charter STILL binds the rotated pair!
     let charterUpdated = false;
-    if (
-      !chat.released &&
-      spec?.charter &&
-      fs.existsSync(spec.charter) &&
-      charterMatchesRotatedSession(spec.charter, oldEngine, charterProfiles, oldNativeId)
-    ) {
+    const match = !chat.released && spec?.charter
+      ? charterMatchesRotatedSession(spec.charter, oldEngine, charterProfiles, oldNativeId) : undefined;
+    if (spec?.charter && match?.matched) {
       try {
         updateCharterFrontmatter(spec.charter, {
           [`${oldEngine}_session_id`]: '',
+          ...(match.clearLegacyKey ? {session_id: ''} : {}),
         });
         charterUpdated = true;
       } catch {
@@ -1497,6 +1468,7 @@ export async function executeRotateSession(params: {
     const currentSession = await readCurrentSession(updated);
     return {
       ok: true,
+      queuedInputsPending: store.pendingInputMetadata(chatId, true).some((m) => m.status === 'queued'),
       rotated: {
         engine: oldEngine,
         profile: oldProfile,

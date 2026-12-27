@@ -12,7 +12,7 @@ import type {
   Attachment,
   NativeChildObservation,
 } from "./types.ts";
-import {prepareCodexNativeFile} from './codex-native-write.ts';
+import {prepareCodexNativeFileAsync} from './codex-native-write.ts';
 import { taskServer, taskInstructions } from "./task.ts";
 import { parseRpcMessage } from "./rpc-protocol.ts";
 import {catalogTiers, checkedCodexSpeed, requestedTier, hasPerTurnSpeed, CodexTurnNotSubmitted, type SpeedCatalog} from "./codex-speed.ts";
@@ -236,7 +236,7 @@ export class CodexAgent implements Agent {
     this.localProvider = !!p.local;
     this.callbacks = callbacks;
     // Resolve exact selected-profile history before starting any native writer.
-    const resumePath=c.nativeId?prepareCodexNativeFile(p.path,c.nativeId,this.cfg.cache):undefined;
+    const resumePath = c.nativeId ? await prepareCodexNativeFileAsync(p.path, c.nativeId, this.cfg.cache) : undefined;
     const env = laneChildEnv(this.cfg, p.path, "codex", this.laneRunEnv);
     if (p.local) {
       const connection = modelConnections(this.cfg).find(
@@ -253,6 +253,7 @@ export class CodexAgent implements Agent {
         throw Error(health.error || "Local model is unavailable");
     }
     if (c.runFile) env.RUN_KIT_CONTEXT = c.runFile;
+    if (this.closed) throw Error("Session is closing");
     this.child = spawn(
       this.cfg.codex,
       [

@@ -527,6 +527,7 @@ export class WorkspaceConnection {
         notAccepted: data?.notAccepted === true, notSent: data?.notSent === true,
         uncertain: data?.uncertain === true,
         ...(typeof data?.code === 'string' ? {code: data.code} : {}),
+        ...(typeof data?.reason === 'string' ? {reason: data.reason} : {}),
         ...(typeof data?.errorKey === 'string' ? {errorKey: data.errorKey} : {}),
         ...(data?.errorParams && typeof data.errorParams === 'object' && !Array.isArray(data.errorParams) ? {errorParams: data.errorParams} : {}),
         ...(typeof data?.blockingWorkId === 'string' ? {blockingWorkId: data.blockingWorkId} : {}),

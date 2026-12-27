@@ -73,7 +73,14 @@ describe('S1-S8 Audit P1 Regression Suite (S1S8-P1-01..09)', () => {
       path.join(projectDir, '.cohavero', 'project.json'),
       JSON.stringify({schemaVersion: 1, projectId, name: 'Demo', description: 'p1', revision: 1}),
     );
+    const oldCodexSid = randomUUID();
     const oldClaudeSid = randomUUID();
+    const codexSessionsDir = path.join(userRoot, '.codex-1', 'sessions');
+    fs.mkdirSync(codexSessionsDir, {recursive: true});
+    fs.writeFileSync(
+      path.join(codexSessionsDir, `rollout-test-${oldCodexSid}.jsonl`),
+      JSON.stringify({type: 'session_meta', payload: {id: oldCodexSid}}) + '\n',
+    );
     const charterPath = path.join(entitiesDir, 'Advisor.md');
     const initialCharter = [
       '---',
@@ -85,7 +92,7 @@ describe('S1-S8 Audit P1 Regression Suite (S1S8-P1-01..09)', () => {
       'last_engine: codex',
       'codex_home_profile: .codex-1',
       'codex_model: gpt-5.4',
-      'codex_session_id: codex-sid-1',
+      `codex_session_id: ${oldCodexSid}`,
       'claude_home_profile: .claude-1',
       'claude_model: claude-opus-4-6',
       `claude_session_id: ${oldClaudeSid}`,
@@ -130,7 +137,7 @@ describe('S1-S8 Audit P1 Regression Suite (S1S8-P1-01..09)', () => {
         engine: 'codex',
         profile: '.codex-1',
         model: 'gpt-5.4',
-        nativeId: 'codex-sid-1',
+        nativeId: oldCodexSid,
         status: 'idle',
       });
 
@@ -207,7 +214,7 @@ describe('S1-S8 Audit P1 Regression Suite (S1S8-P1-01..09)', () => {
       };
       assert.equal(prepareEntitySession(cfg, switched.conversation, staleSpec).sessionId, '');
 
-      // Now switch back with resume_saved -> MUST restore codex-sid-1!
+      // Now switch back with resume_saved -> MUST restore oldCodexSid!
       const resumed = await executeSwitchEngine({
         store,
         chatId: c.id,
@@ -219,9 +226,9 @@ describe('S1-S8 Audit P1 Regression Suite (S1S8-P1-01..09)', () => {
         closeIdleAgent: async () => {},
         refreshCatalog: () => {},
       });
-      assert.equal(resumed.conversation.nativeId, 'codex-sid-1');
+      assert.equal(resumed.conversation.nativeId, oldCodexSid);
       assert.equal(resumed.conversation.newNative, false);
-      assert.equal(prepareEntitySession(cfg, resumed.conversation, entities(cfg)[0]).sessionId, 'codex-sid-1');
+      assert.equal(prepareEntitySession(cfg, resumed.conversation, entities(cfg)[0]).sessionId, oldCodexSid);
     } finally {
       store.close();
       try { fs.rmSync(root, {recursive: true, force: true, maxRetries: 5, retryDelay: 50}); } catch {}
