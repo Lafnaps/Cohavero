@@ -2574,23 +2574,25 @@ function App() {
               <WorkElapsed key={c.id} chat={c} activity={currentActivity} phase={networkState.phase}
                 messages={detail.messages || []} authors={context.messages} execution={detail.execution} serverNow={detail.serverNow} clock={executionClock}
                 onProgress={()=>setRightPanel('progress')}/>
-              <PendingDelivery key={'pending:'+c.id} chatId={c.id}
-                revision={JSON.stringify([detail.messageRevision,c.updatedAt,detail.pendingRequests])}
-                snapshotData={detail.pendingInputs}
-                api={api}
-                post={post}
-                onCancelled={()=>refreshQueue.current?.request({list:true,detail:true},true)}/>
-              {readReceipts.error && readReceipts.unreadCount > 0 && (
-                <div className="read-receipt-banner" role="status">
-                  <span>{readReceipts.error}</span>
-                  <button type="button" disabled={readReceipts.busy} onClick={() => void readReceipts.markAllRead()}>
-                    {t('main.menuMarkCountRead', { count: readReceipts.unreadCount })}
-                  </button>
-                </div>
-              )}
-              <BlockedChildDecisionsBar lane={primarySession.boundCurrentSession?.laneView}
-                project={c.project} post={post} onOpen={choose}
-                onRefresh={() => refreshQueue.current?.request({list:true,detail:true},true)} />
+              <div className="composer-aux-stack">
+                <PendingDelivery key={'pending:'+c.id} chatId={c.id}
+                  revision={JSON.stringify([detail.messageRevision,c.updatedAt,detail.pendingRequests])}
+                  snapshotData={detail.pendingInputs}
+                  api={api}
+                  post={post}
+                  onCancelled={()=>refreshQueue.current?.request({list:true,detail:true},true)}/>
+                {readReceipts.error && readReceipts.unreadCount > 0 && (
+                  <div className="read-receipt-banner" role="status">
+                    <span>{readReceipts.error}</span>
+                    <button type="button" disabled={readReceipts.busy} onClick={() => void readReceipts.markAllRead()}>
+                      {t('main.menuMarkCountRead', { count: readReceipts.unreadCount })}
+                    </button>
+                  </div>
+                )}
+                <BlockedChildDecisionsBar lane={primarySession.boundCurrentSession?.laneView}
+                  project={c.project} post={post} onOpen={choose}
+                  onRefresh={() => refreshQueue.current?.request({list:true,detail:true},true)} />
+              </div>
               <ChatComposer
                 chatId={c.id}
                 chatTitle={c.title}

@@ -1,8 +1,12 @@
-import React, { useCallback, useEffect, useState, type RefObject } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useState, type RefObject } from 'react';
 import { useI18n } from './i18n/index.ts';
 
 export const SCROLL_TO_BOTTOM_THRESHOLD_PX = 140;
 export const INSTANT_SCROLL_DISTANCE_PX = 1600;
+export const MIN_SCROLL_BUTTON_CLIENT_HEIGHT_PX = 44;
+export const MIN_COMPACT_SCROLL_BUTTON_CLIENT_HEIGHT_PX = 38;
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export interface ScrollBottomMetrics {
   scrollHeight: number;
@@ -10,18 +14,26 @@ export interface ScrollBottomMetrics {
   clientHeight: number;
   hasNewer?: boolean;
   thresholdPx?: number;
+  minClientHeightPx?: number;
 }
 
 /**
  * Pure visibility predicate for the floating scroll-to-bottom button.
- * Returns true when either older history pages are loaded (`hasNewer`) or the user
+ * Returns false whenever the message viewport is too short to contain the
+ * floating control without overflowing into the header above it. Otherwise
+ * returns true when older history pages are loaded (`hasNewer`) or the user
  * has scrolled above the bottom edge by more than `thresholdPx`.
  */
 export function shouldShowScrollToBottom(metrics: ScrollBottomMetrics): boolean {
+  const clientHeight = Number.isFinite(metrics.clientHeight) ? metrics.clientHeight : 0;
+  const minClientHeight =
+    typeof metrics.minClientHeightPx === 'number' && Number.isFinite(metrics.minClientHeightPx)
+      ? Math.max(0, metrics.minClientHeightPx)
+      : 0;
+  if (minClientHeight > 0 && clientHeight < minClientHeight) return false;
   if (metrics.hasNewer) return true;
   const scrollHeight = Number.isFinite(metrics.scrollHeight) ? metrics.scrollHeight : 0;
   const scrollTop = Number.isFinite(metrics.scrollTop) ? metrics.scrollTop : 0;
-  const clientHeight = Number.isFinite(metrics.clientHeight) ? metrics.clientHeight : 0;
   if (scrollHeight <= clientHeight) return false;
   const threshold =
     typeof metrics.thresholdPx === 'number' && Number.isFinite(metrics.thresholdPx)
@@ -58,6 +70,54 @@ export function scrollElementToBottom(el: HTMLElement | null): void {
   }
 }
 
+export function attachScrollToBottomObserver(options: {
+  el: HTMLElement;
+  sync: () => void;
+  raf?: (cb: FrameRequestCallback) => number;
+  cancelRaf?: (id: number) => void;
+  ResizeObserverCtor?: typeof ResizeObserver | null;
+}): () => void {
+  const raf = options.raf ?? ((cb) => requestAnimationFrame(cb));
+  const cancelRaf = options.cancelRaf ?? ((id) => cancelAnimationFrame(id));
+  const ResizeObserverCtor =
+    options.ResizeObserverCtor !== undefined
+      ? options.ResizeObserverCtor
+      : typeof ResizeObserver !== 'undefined'
+        ? ResizeObserver
+        : null;
+  let pendingRaf = 0;
+  const scheduleSync = () => {
+    if (pendingRaf) return;
+    pendingRaf = raf(() => {
+      pendingRaf = 0;
+      options.sync();
+    });
+  };
+  const onResize = () => {
+    if (pendingRaf) {
+      cancelRaf(pendingRaf);
+      pendingRaf = 0;
+    }
+    options.sync();
+  };
+  options.sync();
+  options.el.addEventListener('scroll', scheduleSync, { passive: true });
+  let observer: ResizeObserver | undefined;
+  if (ResizeObserverCtor) {
+    observer = new ResizeObserverCtor(onResize);
+    observer.observe(options.el);
+    if (options.el.firstElementChild) observer.observe(options.el.firstElementChild);
+  }
+  return () => {
+    if (pendingRaf) {
+      cancelRaf(pendingRaf);
+      pendingRaf = 0;
+    }
+    options.el.removeEventListener('scroll', scheduleSync);
+    observer?.disconnect();
+  };
+}
+
 export interface ScrollToBottomButtonProps {
   scrollerRef: RefObject<HTMLElement | null>;
   onScrollToBottom: () => void;
@@ -82,12 +142,15 @@ export const ScrollToBottomButton = React.memo(function ScrollToBottomButton({
   enableHotkey = false,
 }: ScrollToBottomButtonProps) {
   const { t } = useI18n();
-  const [visible, setVisible] = useState(hasNewer);
+  const [visible, setVisible] = useState(false);
+  const minClientHeightPx = compact
+    ? MIN_COMPACT_SCROLL_BUTTON_CLIENT_HEIGHT_PX
+    : MIN_SCROLL_BUTTON_CLIENT_HEIGHT_PX;
 
   const sync = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) {
-      setVisible(hasNewer);
+      setVisible(false);
       return;
     }
     const next = shouldShowScrollToBottom({
@@ -95,34 +158,18 @@ export const ScrollToBottomButton = React.memo(function ScrollToBottomButton({
       scrollTop: el.scrollTop,
       clientHeight: el.clientHeight,
       hasNewer,
+      minClientHeightPx,
     });
     setVisible((prev) => (prev === next ? prev : next));
-  }, [scrollerRef, hasNewer]);
+  }, [scrollerRef, hasNewer, minClientHeightPx]);
 
-  useEffect(() => {
-    sync();
+  useIsomorphicLayoutEffect(() => {
     const el = scrollerRef.current;
-    if (!el) return;
-    let raf = 0;
-    const scheduleSync = () => {
-      if (raf) return;
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        sync();
-      });
-    };
-    el.addEventListener('scroll', scheduleSync, { passive: true });
-    let observer: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(scheduleSync);
-      observer.observe(el);
-      if (el.firstElementChild) observer.observe(el.firstElementChild);
+    if (!el) {
+      sync();
+      return;
     }
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      el.removeEventListener('scroll', scheduleSync);
-      observer?.disconnect();
-    };
+    return attachScrollToBottomObserver({ el, sync });
   }, [scrollerRef, sync]);
 
   useEffect(() => {

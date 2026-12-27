@@ -4,6 +4,7 @@ import {executionDispatchedStart, executionStart, type ExecutionClock} from './e
 import {useExecutionClock} from './use-execution-clock';
 import {workElapsedState} from './work-elapsed-state';
 import {observeActivityIntersection} from './activity-intersection';
+import {COMPOSER_RESIZED_EVENT} from './viewport';
 import {useI18n} from './i18n/index.ts';
 import './work-elapsed.css';
 
@@ -18,6 +19,12 @@ export function WorkElapsed({chat, activity, phase, execution, serverNow, clock,
   const {now, visible} = useExecutionClock(clock, phase === 'ready' && (activity || laneActivity(chat)).kind === 'running' && hasClock);
   const state = workElapsedState({chat, activity, phase, execution, serverNow, messages, authors, now, t});
   const indicator = useRef<HTMLSpanElement>(null), [inViewport, setInViewport] = useState(true);
+  const shown = Boolean(state);
+  useEffect(() => {
+    if (typeof window !== 'undefined' && typeof Event === 'function') {
+      window.dispatchEvent(new Event(COMPOSER_RESIZED_EVENT));
+    }
+  }, [shown]);
   useEffect(() => {
     if (state?.kind !== 'running' || !indicator.current) return;
     return observeActivityIntersection(indicator.current, setInViewport);

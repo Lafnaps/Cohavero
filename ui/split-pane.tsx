@@ -403,8 +403,10 @@ export const SplitPane = React.memo(function SplitPane({
           messages={detail?.messages || []} execution={detail?.execution} serverNow={detail?.serverNow} clock={executionClock}
           onProgress={() => (onOpenProgress ? onOpenProgress(chatId) : onPromoteToPrimary(chatId))} />
       )}
-      <BlockedChildDecisionsBar lane={session.boundCurrentSession?.laneView}
-        project={chat?.project} post={post} onOpen={onSelectSecond} onRefresh={() => refreshDetailRef.current()} />
+      <div className="composer-aux-stack">
+        <BlockedChildDecisionsBar lane={session.boundCurrentSession?.laneView}
+          project={chat?.project} post={post} onOpen={onSelectSecond} onRefresh={() => refreshDetailRef.current()} />
+      </div>
       <ChatComposer
         currentExternalRun={session.isExternalRun}
         compact

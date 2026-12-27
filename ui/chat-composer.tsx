@@ -1,10 +1,11 @@
-import React, {useMemo, useRef, useSyncExternalStore} from 'react';
+import React, {useEffect, useMemo, useRef, useSyncExternalStore} from 'react';
 import {ComposerOptions} from './composer-options';
 import {DeliverySend} from './delivery';
 import {isImeComposing, useI18n} from './i18n/index.ts';
 import {PreviewImage} from './image-preview';
 import {MobileAttachments, MobilePasteHint} from './mobile-attachments';
 import {buildEntityTree, formatEntityValueLabel} from './entity-tree-picker';
+import {COMPOSER_RESIZED_EVENT} from './viewport';
 import {AutoTextarea} from './workbench';
 import type {BlockingIncomingWorkView} from '../src/lane-view';
 import type {ComposerFileItem} from './use-chat-composer';
@@ -111,6 +112,11 @@ export const ChatComposer = React.memo(function ChatComposer(props: ChatComposer
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const { t, fmt } = useI18n();
   const draft = useSyncExternalStore(subscribeDraft, getDraft, getDraft);
+  useEffect(() => {
+    if (typeof window !== 'undefined' && typeof Event === 'function') {
+      window.dispatchEvent(new Event(COMPOSER_RESIZED_EVENT));
+    }
+  }, [chatId]);
   const recipientLabel = useMemo(
     () => (recipient ? formatEntityValueLabel(buildEntityTree(projects, entities), recipient, recipient) : ''),
     [projects, entities, recipient],
