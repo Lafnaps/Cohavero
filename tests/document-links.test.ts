@@ -7,15 +7,35 @@ import {pathToFileURL} from 'node:url';
 import {
   DOCUMENT_DOWNLOAD_MAX_BYTES,
   DOCUMENT_IMAGE_MAX_BYTES,
+  DOCUMENT_TEXT_MAX_BYTES,
   DocumentReadError,
   detectRasterImageMime,
+  listProjectFiles,
   openDocumentDownload,
+  previewProjectFile,
   readBoundedImageDescriptor,
+  readBoundedTextDescriptor,
   readDocument,
   readDocumentImage,
+  safeProjectFile,
 } from '../src/document-reader.ts';
-import {safeProjectFile} from '../src/document-reader.ts';
-import {documentFragment,isDirectDownloadDocumentLink,isDocumentLink,isPreviewableDocumentPath} from '../src/document-links.ts';
+import {
+  documentFragment,
+  isDirectDownloadDocumentLink,
+  isDocumentLink,
+  isLineReferenceFragment,
+  isPreviewableDocumentPath,
+  isTextDocumentFileName,
+  isTextDocumentPath,
+  parseDocumentLineFragment,
+} from '../src/document-links.ts';
+import {
+  getLoadedConfigFile,
+  normalizeValidatedLocalRoot,
+  readConfig,
+  validateStartupConfigObject,
+} from '../src/config.ts';
+import {writeManagerRouteError} from '../src/http.ts';
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==',
@@ -476,4 +496,511 @@ test('document reader strips invisible zero-width chars and supports host-valida
   assert.throws(()=>readDocument(cfgStrict,stagingPath,f.projectId),(err:any)=>err instanceof DocumentReadError && err.code==='DOCUMENT_PROTECTED' && err.status===403);
   assert.throws(()=>readDocument(cfgStrict,outsideFile,f.projectId),/outside project directories/);
   assert.throws(()=>readDocument(cfgStrict,path.join(workJunction,'scratch.txt'),f.projectId),(err:any)=>err instanceof DocumentReadError && err.code==='DOCUMENT_LINK_UNAVAILABLE' && err.status===403);
+});
+
+test('auditAllowedWorkdirs and documentAllowedRoots unlock code repo links with dotfiles, line ranges, and strict boundaries', async () => {
+  const f = fixture();
+  // Create a Vault-rooted entity (cwd === f.project) with separate code repo in auditAllowedWorkdirs,
+  // plus a second standalone repo in documentAllowedRoots and a second project Beta to verify isolation.
+  const codeRepo = path.join(f.root, 'CodeRepo');
+  const entityRepo = path.join(f.root, 'EntityScopedRepo');
+  const headerDir = path.join(codeRepo, 'tests', 'common', 'include', 'ts', 'test');
+  const extraRepo = path.join(f.root, 'ExtraRepo');
+  const betaProject = path.join(f.cfg.projects, 'Beta');
+  const BETA_PROJECT_ID = '22222222-2222-4222-8222-222222222222';
+  for (const d of [headerDir, entityRepo, extraRepo, path.join(betaProject, '.cohavero'), path.join(betaProject, 'Entities')]) {
+    fs.mkdirSync(d, {recursive: true});
+  }
+  fs.writeFileSync(path.join(betaProject, '.cohavero', 'project.json'), JSON.stringify({
+    schemaVersion: 1, projectId: BETA_PROJECT_ID, name: 'Beta', description: 'Other project', revision: 1,
+  }));
+  fs.writeFileSync(path.join(betaProject, 'Entities', 'Beta.md'), `---\nentity: Beta\nworkdir: ${betaProject}\n---\n`);
+
+  const hppFile = path.join(headerDir, 'scoped_no_alloc.hpp');
+  fs.writeFileSync(hppFile, '#pragma once\nstruct ScopedNoAlloc {};\n');
+  const entityFile = path.join(entityRepo, 'entity-only.cc');
+  fs.writeFileSync(entityFile, 'int entityOnly() { return 1; }\n');
+  const clangFormat = path.join(codeRepo, '.clang-format');
+  fs.writeFileSync(clangFormat, 'BasedOnStyle: LLVM\nColumnLimit: 100\n');
+  const clangTidy = path.join(codeRepo, '.clang-tidy');
+  fs.writeFileSync(clangTidy, 'Checks: "bugprone-*"\n');
+  const makefile = path.join(codeRepo, 'Makefile');
+  fs.writeFileSync(makefile, 'all:\n\techo ok\n');
+  const binArtifact = path.join(codeRepo, 'artifact.bin');
+  fs.writeFileSync(binArtifact, binary);
+  const npmrc = path.join(codeRepo, '.npmrc');
+  fs.writeFileSync(npmrc, '//registry.example.invalid/:_authToken=synthetic\n');
+  const pypirc = path.join(codeRepo, '.pypirc');
+  fs.writeFileSync(pypirc, '[pypi]\npassword = synthetic\n');
+  const netrc = path.join(codeRepo, '.netrc');
+  fs.writeFileSync(netrc, 'machine example.invalid login user password synthetic\n');
+  const envSecret = path.join(codeRepo, '.env');
+  fs.writeFileSync(envSecret, 'SECRET=1\n');
+  const privateFile = path.join(codeRepo, 'Private', 'secret.hpp');
+  fs.mkdirSync(path.dirname(privateFile), {recursive: true});
+  fs.writeFileSync(privateFile, 'secret');
+  const extraFile = path.join(extraRepo, 'book.cpp');
+  fs.writeFileSync(extraFile, 'int main() { return 0; }\n');
+  const betaDoc = path.join(betaProject, 'Docs', 'beta-note.md');
+  fs.mkdirSync(path.dirname(betaDoc), {recursive: true});
+  fs.writeFileSync(betaDoc, '# Beta\n');
+
+  // Re-point Alpha entity cwd to Vault folder (mirroring Vault-rooted lanes).
+  fs.writeFileSync(path.join(f.project, 'Entities', 'Alpha.md'), `---\nentity: Alpha\nworkdir: ${f.project}\n---\n`);
+
+  // Without auditAllowedWorkdirs / documentAllowedRoots, codeRepo throws structured DocumentReadError('outsideProjects').
+  assert.throws(
+    () => readDocument(f.cfg, pathToFileURL(hppFile).href, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'outsideProjects' && err.errorKey === 'document.outsideProjects' && err.status === 400,
+  );
+
+  // With auditAllowedWorkdirs (project key + project/entity key) and documentAllowedRoots configured, code repo links resolve cleanly.
+  const cfgWithRepos = {
+    ...f.cfg,
+    auditAllowedWorkdirs: {
+      [f.projectId]: [codeRepo, 'relative/ignored', path.parse(codeRepo).root],
+      [`${f.projectId}/Alpha`]: [entityRepo],
+    },
+    documentAllowedRoots: [extraRepo],
+  } as any;
+
+  const hppDoc = readDocument(cfgWithRepos, pathToFileURL(hppFile).href, f.projectId);
+  assert.equal(hppDoc.kind, 'text');
+  assert.equal(hppDoc.name, 'scoped_no_alloc.hpp');
+  assert.match(hppDoc.text, /ScopedNoAlloc/);
+
+  // R2-03: Relative links enforce project-scoped audit roots across bare names, parent-relative traversal,
+  // and base-relative Markdown links, while preserving explicitly shared documentAllowedRoots.
+  const relHpp = readDocument(cfgWithRepos, 'tests/common/include/ts/test/scoped_no_alloc.hpp', f.projectId);
+  assert.equal(relHpp.kind, 'text');
+  assert.equal(relHpp.path, hppFile);
+  const relEntity = readDocument(cfgWithRepos, 'entity-only.cc', f.projectId);
+  assert.equal(relEntity.kind, 'text');
+  assert.equal(relEntity.path, entityFile);
+  assert.throws(
+    () => readDocument(cfgWithRepos, 'entity-only.cc', BETA_PROJECT_ID),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_NOT_FOUND' && err.status === 404,
+  );
+  const betaToAlphaCode = path.relative(betaProject, hppFile).replaceAll('\\', '/');
+  assert.throws(
+    () => readDocument(cfgWithRepos, betaToAlphaCode, BETA_PROJECT_ID),
+    (err: any) => err instanceof DocumentReadError && err.code === 'outsideProjects' && err.status === 400,
+  );
+  const betaDocToAlphaCode = path.relative(path.dirname(betaDoc), hppFile).replaceAll('\\', '/');
+  assert.throws(
+    () => readDocument(cfgWithRepos, betaDocToAlphaCode, BETA_PROJECT_ID, betaDoc),
+    (err: any) => err instanceof DocumentReadError && err.code === 'outsideProjects' && err.status === 400,
+  );
+  assert.throws(
+    () => readDocument(cfgWithRepos, betaDocToAlphaCode, '', betaDoc),
+    (err: any) => err instanceof DocumentReadError && err.code === 'outsideProjects' && err.status === 400,
+  );
+  assert.throws(
+    () => readDocument(cfgWithRepos, 'scoped_no_alloc.hpp', BETA_PROJECT_ID, path.join(headerDir, 'other.md')),
+    (err: any) => err instanceof DocumentReadError && err.code === 'base' && err.status === 400,
+  );
+  // Explicitly shared documentAllowedRoots remains reachable via relative traversal from Beta,
+  // and Alpha can still follow nested base links inside its own auditAllowedWorkdirs.
+  const betaDocToShared = path.relative(path.dirname(betaDoc), extraFile).replaceAll('\\', '/');
+  assert.equal(readDocument(cfgWithRepos, betaDocToShared, BETA_PROJECT_ID, betaDoc).path, extraFile);
+  assert.equal(
+    readDocument(cfgWithRepos, 'scoped_no_alloc.hpp', f.projectId, path.join(headerDir, 'sibling.md')).path,
+    hppFile,
+  );
+  assert.equal(
+    readDocument(cfgWithRepos, 'scoped_no_alloc.hpp', '', path.join(headerDir, 'sibling.md')).path,
+    hppFile,
+  );
+
+  // Dotfiles (.clang-format, .clang-tidy) and extensionless build files (Makefile) preview as text.
+  for (const cfgFile of [clangFormat, clangTidy, makefile]) {
+    assert.equal(isTextDocumentPath(cfgFile), true, cfgFile);
+    assert.equal(isPreviewableDocumentPath(cfgFile), true, cfgFile);
+    assert.equal(isDirectDownloadDocumentLink(cfgFile), false, cfgFile);
+    const doc = readDocument(cfgWithRepos, pathToFileURL(cfgFile).href, f.projectId);
+    assert.equal(doc.kind, 'text');
+  }
+
+  // R2-01: Credential-bearing dotfiles (.npmrc, .pypirc, .netrc, .env) and Private are fully protected
+  // across preview, download, project-file listing, and safeProjectFile (attachment path).
+  const codeListing = listProjectFiles(codeRepo).files.map((x: any) => x.path);
+  for (const credFile of [npmrc, pypirc, netrc, envSecret, privateFile]) {
+    const relName = path.relative(codeRepo, credFile).replaceAll('\\', '/');
+    assert.equal(codeListing.includes(relName), false, relName);
+    assert.throws(
+      () => safeProjectFile(codeRepo, relName),
+      (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_UNAVAILABLE' && err.status === 400,
+      relName,
+    );
+    for (const fn of [readDocument, openDocumentDownload]) {
+      assert.throws(
+        () => fn(cfgWithRepos, pathToFileURL(credFile).href, f.projectId),
+        (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_PROTECTED' && err.status === 403,
+        relName,
+      );
+      assert.throws(
+        () => fn(cfgWithRepos, relName, f.projectId),
+        (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_PROTECTED' && err.status === 403,
+        relName,
+      );
+    }
+  }
+
+  // Line range fragments (#L35-L61, #L35-61, #L42) parse cleanly.
+  assert.equal(isLineReferenceFragment('L35-L61'), true);
+  assert.equal(isLineReferenceFragment('L42'), true);
+  assert.equal(isLineReferenceFragment('limits'), false);
+  assert.equal(parseDocumentLineFragment('L35-L61'), 35);
+  assert.equal(parseDocumentLineFragment('L35-61'), 35);
+  assert.equal(parseDocumentLineFragment('L42'), 42);
+  assert.equal(parseDocumentLineFragment('limits'), 0);
+
+  const rangeDoc = readDocument(cfgWithRepos, pathToFileURL(extraFile).href + '#L35-L61', f.projectId);
+  assert.equal(rangeDoc.kind, 'text');
+  assert.equal(rangeDoc.line, 35);
+  assert.equal(rangeDoc.fragment, 'L35-L61');
+
+  // Target pointing at an allowed root directory itself returns 400 DOCUMENT_NOT_FILE.
+  assert.throws(
+    () => readDocument(cfgWithRepos, pathToFileURL(codeRepo).href, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_NOT_FILE' && err.status === 400,
+  );
+
+  // Symlink escape inside auditAllowedWorkdirs is rejected uniformly with 403 DOCUMENT_LINK_UNAVAILABLE.
+  const outsideFile = path.join(f.root, 'outside-secret.txt');
+  fs.writeFileSync(outsideFile, 'nope');
+  const codeLink = path.join(codeRepo, 'link-out');
+  fs.symlinkSync(f.root, codeLink, 'junction');
+  assert.throws(
+    () => readDocument(cfgWithRepos, path.join(codeLink, 'outside-secret.txt'), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_LINK_UNAVAILABLE' && err.status === 403,
+  );
+
+  // R1-01: Oversized newly previewable files (> 1 MiB, <= 256 MiB) preserve textSize with downloadable=true
+  // and remain downloadable via openDocumentDownload; files > 256 MiB omit downloadable.
+  const bigCc = path.join(codeRepo, 'oversized.cc');
+  const bigPayload = Buffer.alloc(1024 * 1024 + 1, 0x61);
+  fs.writeFileSync(bigCc, bigPayload);
+  assert.throws(
+    () => readDocument(cfgWithRepos, pathToFileURL(bigCc).href, f.projectId),
+    (err: any) =>
+      err instanceof DocumentReadError &&
+      err.code === 'textSize' &&
+      err.errorKey === 'document.textSize' &&
+      err.status === 400 &&
+      err.downloadable === true,
+  );
+  const bigDownload = openDocumentDownload(cfgWithRepos, pathToFileURL(bigCc).href, f.projectId);
+  const bigChunks: Buffer[] = [];
+  for await (const chunk of fs.createReadStream('', {fd: bigDownload.fd, autoClose: true})) bigChunks.push(chunk);
+  assert.equal(bigDownload.size, bigPayload.length);
+  assert.deepEqual(Buffer.concat(bigChunks), bigPayload);
+
+  const hugeCc = path.join(codeRepo, 'too-huge.cc');
+  fs.writeFileSync(hugeCc, '');
+  fs.truncateSync(hugeCc, DOCUMENT_DOWNLOAD_MAX_BYTES + 1);
+  assert.throws(
+    () => readDocument(cfgWithRepos, pathToFileURL(hugeCc).href, f.projectId),
+    (err: any) =>
+      err instanceof DocumentReadError &&
+      err.code === 'textSize' &&
+      err.status === 400 &&
+      err.downloadable === undefined,
+  );
+  assert.throws(
+    () => openDocumentDownload(cfgWithRepos, pathToFileURL(hugeCc).href, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_DOWNLOAD_TOO_LARGE' && err.status === 400,
+  );
+
+  // R1-02: Non-UTF-8 files without NUL bytes (e.g. Windows-1252) fall back cleanly to byte-preserving download
+  // instead of lossy UTF-8 decoding.
+  const latin1Cc = path.join(codeRepo, 'legacy-win1252.cc');
+  const latin1Bytes = Buffer.from([0x2f, 0x2f, 0x20, 0x63, 0x61, 0x66, 0xe9, 0x0a]); // "// café\n" in Windows-1252
+  fs.writeFileSync(latin1Cc, latin1Bytes);
+  const latin1Doc = readDocument(cfgWithRepos, pathToFileURL(latin1Cc).href, f.projectId);
+  assert.equal(latin1Doc.kind, 'download');
+  assert.equal(latin1Doc.size, latin1Bytes.length);
+  assert.throws(
+    () => previewProjectFile(codeRepo, 'legacy-win1252.cc'),
+    (err: any) => err instanceof DocumentReadError && err.code === 'binary' && err.errorKey === 'document.binary',
+  );
+  const latin1Dl = openDocumentDownload(cfgWithRepos, pathToFileURL(latin1Cc).href, f.projectId);
+  const latin1Chunks: Buffer[] = [];
+  for await (const chunk of fs.createReadStream('', {fd: latin1Dl.fd, autoClose: true})) latin1Chunks.push(chunk);
+  assert.deepEqual(Buffer.concat(latin1Chunks), latin1Bytes);
+
+  // R1-03: Control characters (including leading/trailing \t, \r, \n, \0, and \x7f DEL) are rejected
+  // BEFORE trimming in both config validation and runtime document root normalization.
+  const badRoots = [
+    'relative/path',
+    path.parse(extraRepo).root,
+    '\\\\server\\share',
+    '//server/share',
+    `\t${extraRepo}`,
+    `${extraRepo}\r\n`,
+    `${extraRepo}\n`,
+    `${extraRepo}\0`,
+    `${extraRepo}\x7f`,
+    ...(process.platform === 'win32' ? ['\\drive-relative', '/drive-relative'] : []),
+  ];
+  for (const bad of badRoots) {
+    assert.equal(normalizeValidatedLocalRoot(bad), null, JSON.stringify(bad));
+    assert.throws(
+      () => validateStartupConfigObject({documentAllowedRoots: [bad]}, path.join(f.root, 'dummy-config.json')),
+      /documentAllowedRoots/,
+      JSON.stringify(bad),
+    );
+  }
+  const cfgControlChars = {
+    ...f.cfg,
+    auditAllowedWorkdirs: {[f.projectId]: [`\t${codeRepo}`, `${codeRepo}\r\n`, `${codeRepo}\x7f`]},
+    documentAllowedRoots: [`\t${extraRepo}`, `${extraRepo}\x7f`],
+  } as any;
+  assert.throws(
+    () => readDocument(cfgControlChars, pathToFileURL(hppFile).href, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'outsideProjects' && err.status === 400,
+  );
+  assert.throws(
+    () => readDocument(cfgControlChars, pathToFileURL(extraFile).href, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'outsideProjects' && err.status === 400,
+  );
+
+  // R1-04 & R2-06: Literal filesystem paths containing `#` (e.g. a `C#` directory, `notes#1.md`, `app#2.bin`)
+  // work via encoded file URLs, relative links, AND raw absolute filesystem paths without fragment truncation.
+  const csharpRoot = path.join(f.root, 'C#');
+  const csFile = path.join(csharpRoot, 'lib', 'Program.cs');
+  const hashMd = path.join(csharpRoot, 'notes#1.md');
+  const hashBin = path.join(csharpRoot, 'app#2.bin');
+  fs.mkdirSync(path.dirname(csFile), {recursive: true});
+  fs.writeFileSync(csFile, 'class Program { static void Main() {} }\n');
+  fs.writeFileSync(hashMd, '# Hash filename\n\n## Limits\n');
+  fs.writeFileSync(hashBin, binary);
+  assert.equal(isTextDocumentFileName('Program.cs'), true);
+  assert.equal(isTextDocumentFileName('notes#1.md'), true);
+  assert.equal(isTextDocumentFileName(csFile), true);
+  assert.equal(isTextDocumentPath(pathToFileURL(csFile).href + '#L1-L2'), true);
+  assert.equal(isTextDocumentPath(csFile), true);
+  assert.equal(isTextDocumentPath(hashMd), true);
+  assert.equal(isDirectDownloadDocumentLink(pathToFileURL(csFile).href), false);
+  assert.equal(isDirectDownloadDocumentLink(hashBin), true);
+  const listed = listProjectFiles(csharpRoot).files;
+  assert.equal(listed.find((x: any) => x.path === 'lib/Program.cs')?.text, true);
+  assert.equal(listed.find((x: any) => x.path === 'notes#1.md')?.text, true);
+  assert.match(previewProjectFile(csharpRoot, 'lib/Program.cs').text, /class Program/);
+  assert.match(previewProjectFile(csharpRoot, 'notes#1.md').text, /Hash filename/);
+  const cfgCsharp = {
+    ...f.cfg,
+    auditAllowedWorkdirs: {[f.projectId]: [csharpRoot]},
+  } as any;
+  const csViaUrl = readDocument(cfgCsharp, pathToFileURL(csFile).href + '#L1-L2', f.projectId);
+  assert.equal(csViaUrl.kind, 'text');
+  assert.equal(csViaUrl.line, 1);
+  assert.equal(csViaUrl.fragment, 'L1-L2');
+  const csViaRaw = readDocument(cfgCsharp, csFile, f.projectId);
+  assert.equal(csViaRaw.kind, 'text');
+  assert.equal(csViaRaw.path, csFile);
+  assert.match(csViaRaw.text, /class Program/);
+  const csViaRawRange = readDocument(cfgCsharp, csFile + '#L1-L2', f.projectId);
+  assert.equal(csViaRawRange.kind, 'text');
+  assert.equal(csViaRawRange.line, 1);
+  assert.equal(csViaRawRange.fragment, 'L1-L2');
+  const hashMdViaRaw = readDocument(cfgCsharp, hashMd, f.projectId);
+  assert.equal(hashMdViaRaw.kind, 'text');
+  assert.equal(hashMdViaRaw.path, hashMd);
+  assert.equal(hashMdViaRaw.fragment, '');
+  const hashMdViaRawHeading = readDocument(cfgCsharp, hashMd + '#limits', f.projectId);
+  assert.equal(hashMdViaRawHeading.kind, 'text');
+  assert.equal(hashMdViaRawHeading.path, hashMd);
+  assert.equal(hashMdViaRawHeading.fragment, 'limits');
+  assert.equal(readDocument(cfgCsharp, hashBin, f.projectId).kind, 'download');
+  await checkDownload(openDocumentDownload(cfgCsharp, hashBin, f.projectId), hashBin);
+  const csViaRel = readDocument(cfgCsharp, 'lib/Program.cs', f.projectId);
+  assert.equal(csViaRel.kind, 'text');
+  assert.equal(csViaRel.path, csFile);
+
+  // R2-04: Bounded descriptor read for newly previewable text formats rejects concurrent growth over 1 MiB
+  // and concurrent modification/replacement while always closing the descriptor.
+  assert.equal(DOCUMENT_TEXT_MAX_BYTES, 1024 * 1024);
+  const raceCc = path.join(codeRepo, 'race-check.cc');
+  fs.writeFileSync(raceCc, 'int ok = 1;\n');
+  let growthFd = -1;
+  assert.throws(
+    () =>
+      readBoundedTextDescriptor(raceCc, 16, (fd, buf, offset, length, pos) => {
+        growthFd = fd;
+        fs.appendFileSync(raceCc, 'x'.repeat(64));
+        return fs.readSync(fd, buf, offset, length, pos);
+      }),
+    (err: any) =>
+      err instanceof DocumentReadError &&
+      err.code === 'textSize' &&
+      err.status === 400 &&
+      err.downloadable === true,
+  );
+  assert.ok(growthFd >= 0);
+  assert.throws(() => fs.fstatSync(growthFd), {code: 'EBADF'});
+
+  fs.writeFileSync(raceCc, 'int stable = 1;\n');
+  let modifyFd = -1;
+  let calls = 0;
+  assert.throws(
+    () =>
+      readBoundedTextDescriptor(raceCc, DOCUMENT_TEXT_MAX_BYTES, (fd, buf, offset, length, pos) => {
+        modifyFd = fd;
+        const n = fs.readSync(fd, buf, offset, length, pos);
+        if (++calls === 1) fs.appendFileSync(raceCc, '// mutated\n');
+        return n;
+      }),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_CHANGED' && err.status === 409,
+  );
+  assert.ok(modifyFd >= 0);
+  assert.throws(() => fs.fstatSync(modifyFd), {code: 'EBADF'});
+
+  fs.writeFileSync(raceCc, 'int original = 1;\n');
+  let replaceFd = -1;
+  let replaced = false;
+  assert.throws(
+    () =>
+      readBoundedTextDescriptor(raceCc, DOCUMENT_TEXT_MAX_BYTES, (fd, buf, offset, length, pos) => {
+        replaceFd = fd;
+        const n = fs.readSync(fd, buf, offset, length, pos);
+        if (n > 0 && !replaced) {
+          replaced = true;
+          fs.renameSync(raceCc, raceCc + '.old');
+          fs.writeFileSync(raceCc, 'int replaced = 2;\n');
+        }
+        return n;
+      }),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_CHANGED' && err.status === 409,
+  );
+  assert.ok(replaceFd >= 0);
+  assert.throws(() => fs.fstatSync(replaceFd), {code: 'EBADF'});
+
+  // R1-05: writeManagerRouteError preserves structured document.* errorKey and errorParams for DocumentReadError.
+  const invokeManagerErr = (fn: () => unknown) => {
+    let thrown: unknown;
+    try { fn(); } catch (e) { thrown = e; }
+    assert.ok(thrown instanceof DocumentReadError);
+    let status = 0;
+    let body = '';
+    const fakeRes = {
+      destroyed: false,
+      writableEnded: false,
+      headersSent: false,
+      getHeader: () => undefined,
+      setHeader: () => {},
+      writeHead: (code: number) => { status = code; },
+      end: (chunk?: string | Buffer) => { body = chunk ? String(chunk) : ''; fakeRes.writableEnded = true; },
+    } as any;
+    writeManagerRouteError(fakeRes, thrown);
+    return {status, json: JSON.parse(body)};
+  };
+  for (const [fn, expectedKey] of [
+    [() => safeProjectFile(codeRepo, hppFile), 'document.relative'],
+    [() => safeProjectFile(codeRepo, 'Private/secret.hpp'), 'document.DOCUMENT_UNAVAILABLE'],
+    [() => previewProjectFile(codeRepo, 'oversized.cc'), 'document.textSize'],
+    [() => previewProjectFile(codeRepo, 'artifact.bin'), 'document.download'],
+    [() => previewProjectFile(codeRepo, 'legacy-win1252.cc'), 'document.binary'],
+  ] as const) {
+    const out = invokeManagerErr(fn);
+    assert.equal(out.status, 400, expectedKey);
+    assert.equal(out.json.errorKey, expectedKey);
+    assert.deepEqual(out.json.errorParams, {});
+  }
+
+  // R1-06, R2-02 & R2-05: Real readConfig() attaches LOADED_CONFIG_FILE; config.json, staging files,
+  // ALL app-owned SQLite stores + sidecars (workspace, content, cold-history, search-index, history-catalog),
+  // runtime state, event-bodies, and both default & explicit attachment dirs remain 403 DOCUMENT_PROTECTED
+  // (with localPath omitted) even when an ancestor directory is in documentAllowedRoots.
+  const appRoot = path.join(f.root, 'AppInstall');
+  const stateDir = path.join(appRoot, 'state');
+  const dataDir = path.join(appRoot, 'data');
+  const cfgDir = path.join(appRoot, 'config');
+  const docsDir = path.join(appRoot, 'public-docs');
+  const eventBodiesDir = path.join(dataDir, 'event-bodies');
+  const defaultAttachmentsDir = path.join(f.cfg.work, 'attachments', 'att-default');
+  const explicitAttachmentsDir = path.join(dataDir, 'custom-attachments', 'att-explicit');
+  for (const d of [stateDir, dataDir, cfgDir, docsDir, eventBodiesDir, defaultAttachmentsDir, explicitAttachmentsDir]) {
+    fs.mkdirSync(d, {recursive: true});
+  }
+  const cfgPath = path.join(cfgDir, 'config.json');
+  const cfgLock = cfgPath + '.lock';
+  const cfgTmp = cfgPath + '.tmp';
+  const dbPath = path.join(dataDir, 'workspace.sqlite');
+  const contentDb = path.join(dataDir, 'content.sqlite');
+  const contentWal = contentDb + '-wal';
+  const coldDb = path.join(dataDir, 'cold-history.sqlite');
+  const coldShm = coldDb + '-shm';
+  const searchDb = path.join(dataDir, 'search-index.sqlite');
+  const historyCatDb = path.join(dataDir, 'history-catalog.sqlite');
+  const eventBodyFile = path.join(eventBodiesDir, 'body.json');
+  const stateFile = path.join(stateDir, 'snapshot.json');
+  const defaultAttachmentFile = path.join(defaultAttachmentsDir, 'upload.txt');
+  const explicitAttachmentFile = path.join(explicitAttachmentsDir, 'upload.txt');
+  const publicDoc = path.join(docsDir, 'notes.md');
+  const writeCfg = (extra: Record<string, unknown> = {}) => {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      testMode: true,
+      projects: f.cfg.projects,
+      work: f.cfg.work,
+      runtime: stateDir,
+      databasePath: dbPath,
+      documentAllowedRoots: [appRoot],
+      ...extra,
+    }));
+  };
+  writeCfg();
+  for (const p of [
+    cfgLock, cfgTmp, dbPath, contentDb, contentWal, coldDb, coldShm,
+    searchDb, historyCatDb, eventBodyFile, stateFile, defaultAttachmentFile, explicitAttachmentFile,
+  ]) {
+    fs.writeFileSync(p, 'internal-app-data');
+  }
+  fs.writeFileSync(publicDoc, '# Allowed sibling doc\n');
+
+  const loadWithTempEnv = () => {
+    const prevAwConfig = process.env.AW_CONFIG;
+    try {
+      process.env.AW_CONFIG = cfgPath;
+      return readConfig({createDirs: false});
+    } finally {
+      if (prevAwConfig === undefined) delete process.env.AW_CONFIG;
+      else process.env.AW_CONFIG = prevAwConfig;
+    }
+  };
+  const loadedCfgDefault = loadWithTempEnv();
+  assert.equal(getLoadedConfigFile(loadedCfgDefault), path.resolve(cfgPath));
+  assert.equal(readDocument(loadedCfgDefault, publicDoc, f.projectId).kind, 'text');
+  for (const sensitiveTarget of [
+    cfgPath, cfgLock, cfgTmp, dbPath, contentDb, contentWal, coldDb, coldShm,
+    searchDb, historyCatDb, eventBodyFile, stateFile, defaultAttachmentFile,
+  ]) {
+    for (const fn of [readDocument, openDocumentDownload]) {
+      assert.throws(
+        () => fn(loadedCfgDefault, sensitiveTarget, f.projectId),
+        (err: any) =>
+          err instanceof DocumentReadError &&
+          err.code === 'DOCUMENT_PROTECTED' &&
+          err.errorKey === 'document.DOCUMENT_PROTECTED' &&
+          err.status === 403 &&
+          err.localPath === undefined,
+        sensitiveTarget,
+      );
+    }
+  }
+  writeCfg({attachmentsPath: path.join(dataDir, 'custom-attachments')});
+  const loadedCfgExplicit = loadWithTempEnv();
+  for (const attFile of [explicitAttachmentFile, defaultAttachmentFile]) {
+    for (const fn of [readDocument, openDocumentDownload]) {
+      assert.throws(
+        () => fn(loadedCfgExplicit, attFile, f.projectId),
+        (err: any) =>
+          err instanceof DocumentReadError &&
+          err.code === 'DOCUMENT_PROTECTED' &&
+          err.status === 403 &&
+          err.localPath === undefined,
+        attFile,
+      );
+    }
+  }
 });

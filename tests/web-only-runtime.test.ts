@@ -26,7 +26,13 @@ test('live document downloads serve bounded binary GET and HEAD and deny protect
   const root = testRoot.path;
   const projects = path.join(root,'projects');
   const project = path.join(projects,'Example');
+  const codeRepo = path.join(root,'code-repo');
+  const cfgWrap = path.join(root,'cfg-wrap');
+  const outsideDir = path.join(root,'outside-area');
   fs.mkdirSync(project,{recursive:true});
+  fs.mkdirSync(codeRepo,{recursive:true});
+  fs.mkdirSync(cfgWrap,{recursive:true});
+  fs.mkdirSync(outsideDir,{recursive:true});
   const host = '127.0.0.1';
   const reservation = createServer().listen(0,host);
   await once(reservation,'listening');
@@ -34,9 +40,16 @@ test('live document downloads serve bounded binary GET and HEAD and deny protect
   assert.ok(address && typeof address==='object');
   const port = address.port;
   await new Promise<void>(resolve=>reservation.close(()=>resolve()));
-  const config = path.join(root,'web-config.json');
+  const config = path.join(cfgWrap,'web-config.json');
+  const webDataDir = path.join(cfgWrap,'data');
+  const webWorkDir = path.join(cfgWrap,'work');
+  fs.mkdirSync(webDataDir,{recursive:true});
+  fs.mkdirSync(path.join(webWorkDir,'attachments','att1'),{recursive:true});
   fs.writeFileSync(config,JSON.stringify({
-    testMode:true,host,port,projects,userRoot:path.join(root,'profiles'),assets:path.join(root,'assets'),
+    testMode:true,host,port,projects,work:webWorkDir,databasePath:path.join(webDataDir,'workspace.sqlite'),
+    userRoot:path.join(root,'profiles'),assets:path.join(root,'assets'),
+    auditAllowedWorkdirs:{'11111111-1111-4111-8111-111111111111':[codeRepo]},
+    documentAllowedRoots:[cfgWrap],
   }));
   const web = spawn(process.execPath,['--experimental-transform-types','src/web.ts'],{
     env:{...process.env,AW_ROOT:root,AW_CONFIG:config},windowsHide:true,stdio:'ignore',
@@ -114,6 +127,89 @@ test('live document downloads serve bounded binary GET and HEAD and deny protect
         assert.equal(error.localPath,protectedFile);
       }
     }
+  }
+  const codeHeader = path.join(codeRepo,'scoped_no_alloc.hpp');
+  const clangCfg = path.join(codeRepo,'.clang-format');
+  const outsideFile = path.join(outsideDir,'not-allowed.hpp');
+  fs.writeFileSync(codeHeader,'#pragma once\nint ok = 1;\n');
+  fs.writeFileSync(clangCfg,'BasedOnStyle: LLVM\n');
+  fs.writeFileSync(outsideFile,'int nope = 0;\n');
+
+  const hppResp = await fetch(origin+'/api/document?'+new URLSearchParams({path:pathToFileURL(codeHeader).href+'#L35-L61'}),{signal:AbortSignal.timeout(5000)});
+  assert.equal(hppResp.status,200);
+  const hppJson = await hppResp.json();
+  assert.equal(hppJson.kind,'text');
+  assert.equal(hppJson.name,'scoped_no_alloc.hpp');
+  assert.equal(hppJson.line,35);
+  assert.equal(hppJson.fragment,'L35-L61');
+
+  const dotResp = await request(clangCfg,'GET','/api/document');
+  assert.equal(dotResp.status,200);
+  assert.equal((await dotResp.json()).kind,'text');
+
+  const outsideResp = await request(outsideFile,'GET','/api/document');
+  assert.equal(outsideResp.status,400);
+  const outsideJson = await outsideResp.json();
+  assert.equal(outsideJson.code,'outsideProjects');
+  assert.equal(outsideJson.errorKey,'document.outsideProjects');
+
+  // R1-01: Oversized newly previewable .cc returns textSize with downloadable=true and streams via /api/document/download.
+  const oversizedCc = path.join(codeRepo,'large.cc');
+  const oversizedBytes = Buffer.alloc(1024*1024+1,0x78);
+  fs.writeFileSync(oversizedCc,oversizedBytes);
+  const oversizedDocResp = await request(oversizedCc,'GET','/api/document');
+  assert.equal(oversizedDocResp.status,400);
+  const oversizedDocJson = await oversizedDocResp.json();
+  assert.equal(oversizedDocJson.code,'textSize');
+  assert.equal(oversizedDocJson.errorKey,'document.textSize');
+  assert.equal(oversizedDocJson.downloadable,true);
+  const oversizedDlResp = await request(oversizedCc,'GET','/api/document/download');
+  assert.equal(oversizedDlResp.status,200);
+  assert.deepEqual(Buffer.from(await oversizedDlResp.arrayBuffer()),oversizedBytes);
+
+  // R1-02: Non-UTF-8 newly previewable .cc without NUL falls back to download and preserves exact raw bytes.
+  const latin1Cc = path.join(codeRepo,'latin1.cc');
+  const latin1Bytes = Buffer.from([0x2f,0x2f,0x20,0x63,0x61,0x66,0xe9,0x0a]);
+  fs.writeFileSync(latin1Cc,latin1Bytes);
+  const latin1DocResp = await request(latin1Cc,'GET','/api/document');
+  assert.equal(latin1DocResp.status,200);
+  assert.equal((await latin1DocResp.json()).kind,'download');
+  const latin1DlResp = await request(latin1Cc,'GET','/api/document/download');
+  assert.equal(latin1DlResp.status,200);
+  assert.deepEqual(Buffer.from(await latin1DlResp.arrayBuffer()),latin1Bytes);
+
+  // R1-06, R2-01, R2-02 & R2-05: Live loaded config, staging lock, all app-owned SQLite stores + sidecars,
+  // default attachment storage, and credential dotfiles (.npmrc) return 403 DOCUMENT_PROTECTED.
+  const cfgSibling = path.join(cfgWrap,'sibling.hpp');
+  const cfgLock = config + '.lock';
+  const wsDb = path.join(webDataDir,'workspace.sqlite');
+  const contentDb = path.join(webDataDir,'content.sqlite');
+  const contentWal = contentDb + '-wal';
+  const coldDb = path.join(webDataDir,'cold-history.sqlite');
+  const searchDb = path.join(webDataDir,'search-index.sqlite');
+  const defaultAtt = path.join(webWorkDir,'attachments','att1','secret.txt');
+  const npmrc = path.join(codeRepo,'.npmrc');
+  fs.writeFileSync(cfgSibling,'#pragma once\n');
+  for (const p of [cfgLock, wsDb, contentDb, contentWal, coldDb, searchDb, defaultAtt, npmrc]) {
+    fs.writeFileSync(p,'sensitive');
+  }
+  assert.equal((await request(cfgSibling,'GET','/api/document')).status,200);
+  for (const sensitive of [config, cfgLock, wsDb, contentDb, contentWal, coldDb, searchDb, defaultAtt]) {
+    for (const route of ['/api/document','/api/document/download']) {
+      const resp = await request(sensitive,'GET',route);
+      assert.equal(resp.status,403,`${route} ${sensitive}`);
+      const errJson = await resp.json();
+      assert.equal(errJson.code,'DOCUMENT_PROTECTED');
+      assert.equal(errJson.errorKey,'document.DOCUMENT_PROTECTED');
+      assert.equal(errJson.localPath,undefined);
+    }
+  }
+  for (const route of ['/api/document','/api/document/download']) {
+    const resp = await request(npmrc,'GET',route);
+    assert.equal(resp.status,403,`${route} .npmrc`);
+    const errJson = await resp.json();
+    assert.equal(errJson.code,'DOCUMENT_PROTECTED');
+    assert.equal(errJson.errorKey,'document.DOCUMENT_PROTECTED');
   }
 });
 

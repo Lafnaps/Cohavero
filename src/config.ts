@@ -78,6 +78,7 @@ export interface Config {
   gemini?: string; // Explicit existing agy executable; no download or fallback.
   geminiProfiles?: Array<{id: string; path: string; appDataDir: string; model: string; effort: string; addDirs?: string[]; sandbox?: boolean; mode?: 'manual'|'auto'}>;
   auditAllowedWorkdirs?: Record<string, string[]>;
+  documentAllowedRoots?: string[];
   auditMaxConcurrentGlobal?: number;
   workerPool?: WorkerPoolConfig;
   powershell: string;
@@ -160,6 +161,17 @@ export function resolveConfigFilePath(env: NodeJS.ProcessEnv = process.env): str
 export function getLoadedConfigFile(cfg: Config | null | undefined): string | null {
   const val = cfg ? (cfg as any)[LOADED_CONFIG_FILE] : undefined;
   return typeof val === 'string' && val.trim() ? val : null;
+}
+
+export function normalizeValidatedLocalRoot(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /^(?:\\\\|\/\/)/.test(trimmed) || !path.isAbsolute(trimmed)) return null;
+  if (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(trimmed)) return null;
+  const resolved = path.resolve(trimmed);
+  if (resolved.toLowerCase() === path.parse(resolved).root.toLowerCase()) return null;
+  return resolved;
 }
 
 export function validateAuditMaxConcurrentGlobal(value: unknown): number {
@@ -455,6 +467,20 @@ function buildAndValidateConfig(
   if(cfg.trustProxy!==undefined&&typeof cfg.trustProxy!=='boolean')throw Error('trustProxy must be boolean');
   if(cfg.allowedHosts!==undefined&&(!Array.isArray(cfg.allowedHosts)||cfg.allowedHosts.some(h=>typeof h!=='string'||!h.trim())))throw Error('allowedHosts must be an array of non-empty host strings');
   if(cfg.engineInstallAllowedRoots!==undefined&&(!Array.isArray(cfg.engineInstallAllowedRoots)||cfg.engineInstallAllowedRoots.some(r=>typeof r!=='string'||!r.trim())))throw Error('engineInstallAllowedRoots must be an array of non-empty path strings');
+  if (cfg.documentAllowedRoots !== undefined) {
+    if (!Array.isArray(cfg.documentAllowedRoots)) {
+      throw Error('documentAllowedRoots must be an array of non-empty absolute non-root local directory paths');
+    }
+    const normalizedRoots: string[] = [];
+    for (const r of cfg.documentAllowedRoots) {
+      const normalized = normalizeValidatedLocalRoot(r);
+      if (!normalized) {
+        throw Error('documentAllowedRoots must be an array of non-empty absolute non-root local directory paths');
+      }
+      normalizedRoots.push(normalized);
+    }
+    cfg.documentAllowedRoots = normalizedRoots;
+  }
   if(cfg.historyCatalog!==undefined) {
     if(typeof cfg.historyCatalog==='string') {
       if(!cfg.historyCatalog.trim())throw Error('historyCatalog path must be non-empty');

@@ -535,6 +535,7 @@ export class WorkspaceConnection {
         ...(typeof data?.outcome === 'string' ? {outcome: data.outcome} : {}),
         ...(typeof data?.retryable === 'boolean' ? {retryable: data.retryable} : {}),
         ...(typeof data?.localPath === 'string' ? {localPath: data.localPath} : {}),
+        ...(data?.downloadable === true ? {downloadable: true} : {}),
         ...(response.status===409 && method==='POST' && /\/conversations\/[^/]+\/model$/.test(url) && data?.code==='NATIVE_BRANCH_CONFLICT'
           ?{code:data.code,continuation:data.continuation,continuations:data.continuations}:{}),
         ...(resumeRejected?{resumeRejected:true,...(eligibility?{eligibility}:{})}:{}),

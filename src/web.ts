@@ -88,9 +88,10 @@ const listener: http.RequestListener = (req, res) => diagnosticRequest('web',req
           return json(res,e.status,{
             error:e.message,
             code:e.code,
-            errorKey:'document.'+e.code,
-            errorParams:{},
+            errorKey:e.errorKey,
+            errorParams:e.errorParams,
             ...(typeof e.localPath==='string'?{localPath:e.localPath}:{}),
+            ...(e.downloadable?{downloadable:true}:{}),
           });
         }
         return json(res,400,{error:e?.code ? 'Failed to open document' : (e?.message || 'Failed to open document'),errorKey:'web.document',errorParams:{}});
@@ -113,7 +114,7 @@ const listener: http.RequestListener = (req, res) => diagnosticRequest('web',req
         return;
       } catch(e:any) {
         if (e instanceof DocumentReadError) {
-          return json(res,e.status,{error:e.message,code:e.code,errorKey:'document.'+e.code,errorParams:{}});
+          return json(res,e.status,{error:e.message,code:e.code,errorKey:e.errorKey,errorParams:e.errorParams});
         }
         return json(res,400,{error:e?.code ? 'Failed to open image' : (e?.message || 'Failed to open image'),errorKey:'web.image',errorParams:{}});
       }

@@ -4,7 +4,7 @@ import Markdown, {defaultUrlTransform} from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   documentFragment, documentLinkPath, isDirectDownloadDocumentLink,
-  isDocumentLink, stripInvisibleUrlChars,
+  isDocumentLink, isLineReferenceFragment, stripInvisibleUrlChars,
 } from '../src/document-links';
 import type {readDocument} from '../src/document-reader';
 import {userQuoteBoundaries} from './user-quotes';
@@ -14,7 +14,7 @@ import {useI18n, translateServerError} from './i18n/index.ts';
 
 type DocumentRequest = {path:string; project:string; base:string};
 type DocumentOpenRequest = DocumentRequest & {directDownload:boolean};
-type DocumentErrorInfo = {message:string; code?:string; errorKey?:string; errorParams?:Record<string,unknown>; localPath?:string};
+type DocumentErrorInfo = {message:string; code?:string; errorKey?:string; errorParams?:Record<string,unknown>; localPath?:string; downloadable?:boolean};
 type DocumentResult = {request:DocumentRequest} & (
   {data:ReturnType<typeof readDocument>; error?:never} | {error:DocumentErrorInfo; data?:never}
 );
@@ -105,6 +105,7 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
         ...(typeof e?.errorKey==='string'?{errorKey:e.errorKey}:{}),
         ...(e?.errorParams && typeof e.errorParams==='object'?{errorParams:e.errorParams}:{}),
         ...(typeof e?.localPath==='string'?{localPath:e.localPath}:{}),
+        ...(e?.downloadable===true?{downloadable:true}:{}),
       }};
     }
   },[api]);
@@ -156,19 +157,18 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
   useEffect(()=>{
     if(!data || !body.current)return;
     body.current.scrollTop=0;
-    if(data.fragment && !/^L\d+$/i.test(data.fragment)) {
+    if(data.fragment && !isLineReferenceFragment(data.fragment)) {
       const target=[...body.current.querySelectorAll('[id]')].find(n=>n.id===data.fragment || n.id===documentFragment(data.fragment));
       if(target)body.current.scrollTop=target.getBoundingClientRect().top-body.current.getBoundingClientRect().top+body.current.scrollTop;
     }
   },[data]);
-  function download(){
-    if(data?.kind!=='text')return;
-    const url=URL.createObjectURL(new Blob([data.text],{type:'text/plain;charset=utf-8'}));
-    const a=document.createElement('a');a.href=url;a.download=data.name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
-  }
   const isImage = data?.kind === 'image';
   const isDownload = data?.kind === 'download';
-  const downloadUrl = isDownload && current ? '/api/document/download?' + new URLSearchParams(current) : '';
+  const isText = data?.kind === 'text';
+  const isOversizedDownloadable = error?.code === 'textSize' && error.downloadable === true;
+  const downloadUrl = (isDownload || isText || isOversizedDownloadable) && current
+    ? '/api/document/download?' + new URLSearchParams(current)
+    : '';
   const rawImageUrl = isImage && current ? '/api/document/raw?' + new URLSearchParams(current) : '';
   const downloadImageUrl = rawImageUrl ? rawImageUrl + '&download=1' : '';
   const protectedPath = error?.code === 'DOCUMENT_PROTECTED'
@@ -191,8 +191,9 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
           {stack.length>1 && <button aria-label={t('doc.backAria')} onClick={()=>{cancelProbes();setStack(old=>old.slice(0,-1));}}><span className="rtl-flip" aria-hidden="true">&larr;</span></button>}
           <strong title={headerTitle}>{headerName}</strong>
           {isImage && <button type="button" onClick={()=>setZoom(v=>!v)}>{zoom?t('img.fit'):t('img.fullSize')}</button>}
-          {isImage || isDownload ? <a className="document-download" href={isImage ? downloadImageUrl : downloadUrl} download={data.name}>{t('img.download')}</a>
-            : data ? <button type="button" onClick={download}>{t('img.download')}</button> : null}
+          {isImage ? <a className="document-download" href={downloadImageUrl} download={data.name}>{t('img.download')}</a>
+            : downloadUrl ? <a className="document-download" href={downloadUrl} download={headerName}>{t('img.download')}</a>
+            : null}
           <button type="button" aria-label={t('doc.closeAria')} onClick={close}>✕</button>
         </header>
         <div ref={body} className="document-preview-body">
@@ -210,7 +211,15 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
               {copyState==='fail' && <p className="document-copy-hint">{t('doc.copyFallbackHint')}</p>}
             </div>
           ) : (
-            <p role="alert">{localizedError} <button type="button" onClick={()=>setLoaded(null)}>{t('common.retry')}</button></p>
+            <p role="alert">
+              {localizedError}{' '}
+              {isOversizedDownloadable && downloadUrl && (
+                <>
+                  <a href={downloadUrl} download={headerName}>{t('preview.downloadOriginal')}</a>{' '}
+                </>
+              )}
+              <button type="button" onClick={()=>setLoaded(null)}>{t('common.retry')}</button>
+            </p>
           )) : !data ? <p role="status">{t('doc.loading')}</p> : isDownload ? <>
             <p className="document-path">{data.path} - {fmt.bytes(data.size)}</p>
             <p>{t('preview.unsupportedBody')} <a href={downloadUrl} download={data.name}>{t('preview.downloadOriginal')}</a></p>
