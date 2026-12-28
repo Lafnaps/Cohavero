@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { childEnv, rpcTimeout, type Config } from "./config.ts";
+import { killProcessTree, scheduleGracefulProcessTreeKill } from "./process-lifecycle.ts";
 import type { Profile } from "./types.ts";
 export async function accountRpc(cfg: Config, p: Profile) {
   const child = spawn(
@@ -78,11 +79,16 @@ export async function accountRpc(cfg: Config, p: Profile) {
       pending.set(id, { resolve, reject, timer });
       child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
     });
-  function close() {
+  function close(force = false) {
     closed = true;
     rejectAll();
     lines.close();
-    child.kill();
+    try { child.stdin.end(); } catch {}
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    if (force) {
+      return killProcessTree(child);
+    }
+    return scheduleGracefulProcessTreeKill(child, 500);
   }
   try {
     await call("initialize", {
@@ -92,9 +98,9 @@ export async function accountRpc(cfg: Config, p: Profile) {
     child.stdin.write(
       JSON.stringify({ method: "initialized", params: {} }) + "\n",
     );
-    return { call, close };
+    return { call, close: () => { void close(false); } };
   } catch (e) {
-    close();
+    close(true);
     throw e;
   }
 }

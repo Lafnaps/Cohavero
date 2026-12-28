@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn, type ChildProcess} from 'node:child_process';
-import type {WorkerPoolConfig} from './config.ts';
+import {killProcessTree} from './process-lifecycle.ts';
+import {applyNonInteractiveGitEnv, type WorkerPoolConfig} from './config.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
 import type {WorkerEngineExecInput, WorkerEngineExecOutput} from './worker-pool-exec.ts';
 import {DEFAULT_WSL_CODEX_PATH, isWslDistro, redactWorkerSecrets, type WorkerLiveTelemetry, type WorkerVerifyResult} from './worker-pool-schema.ts';
@@ -292,7 +293,14 @@ def read_output(out):
 def run():
     for d in (home,tmp,sqlite): os.mkdir(d,0o700)
     user = pwd.getpwuid(os.getuid()).pw_name
-    env = dict(os.environ, HOME=home, USER=user, LOGNAME=user, SHELL='/bin/bash', TMPDIR=tmp, TEMP=tmp, TMP=tmp)
+    env = dict(os.environ, HOME=home, USER=user, LOGNAME=user, SHELL='/bin/bash', TMPDIR=tmp, TEMP=tmp, TMP=tmp,
+               GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never')
+    git_env = job.get('git_env')
+    if isinstance(git_env, dict):
+        for k in ('GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE'):
+            v = git_env.get(k)
+            if isinstance(v, str) and v.strip():
+                env[k] = v
     out = base + '/result'
     if verify:
         args = ['/bin/bash','-lc',job['command']]
@@ -429,7 +437,8 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
     // Let Linux finish group teardown and credential removal before releasing the slot.
     if (watchdog) return;
     child.stdin?.end();
-    watchdog = setTimeout(() => child.kill(), 15_000);
+    watchdog = setTimeout(() => { void killProcessTree(child); }, 15_000);
+    watchdog.unref?.();
   };
   const timer = setTimeout(() => { result.timedOut = true; cancel(); }, input.timeoutMs + (auth ? 15_000 : 0));
   input.signal.addEventListener('abort', cancel, {once: true});
@@ -526,11 +535,23 @@ export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPo
   }
 }
 
-export async function runWslVerify(input: Launch & {wslDistro: string; command: string},
+export async function runWslVerify(
+    input: Launch & {wslDistro: string; command: string; gitEnv?: {GIT_TERMINAL_PROMPT?: string; GCM_INTERACTIVE?: string}},
     pool?: WorkerPoolConfig, start?: Launcher): Promise<WorkerVerifyResult> {
   assertWslAllowed(pool, input.wslDistro, start ? 'win32' : process.platform);
   checkId(input.workerId);
+  const normalizedGit = applyNonInteractiveGitEnv({...input.gitEnv}, {preserveExisting: true});
+  const gitEnv = {
+    GIT_TERMINAL_PROMPT: normalizedGit.GIT_TERMINAL_PROMPT!,
+    GCM_INTERACTIVE: normalizedGit.GCM_INTERACTIVE!,
+  };
   const before = Date.now();
-  const {rawOutput, ...result} = await launch(input, input.wslDistro, {command: input.command.replace(/\r/g, '')}, undefined, start);
+  const {rawOutput, ...result} = await launch(
+    input,
+    input.wslDistro,
+    {command: input.command.replace(/\r/g, ''), git_env: gitEnv},
+    undefined,
+    start,
+  );
   return {...result, command: input.command, durationMs: Date.now() - before};
 }

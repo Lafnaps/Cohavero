@@ -4,11 +4,12 @@ import {resolveAuditScratchRoot, trackChildScratch} from './ephemeral-scratch.ts
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
-import {spawn, execFile, type ChildProcess} from 'node:child_process';
+import {spawn, type ChildProcess} from 'node:child_process';
 import {Readable} from 'node:stream';
 import type {Capacity} from './capacity.ts';
 import type {Config} from './config.ts';
 import {childEnv} from './config.ts';
+import {guardPostExitPipeClose, killProcessTree, waitForChildExitConfirmation} from './process-lifecycle.ts';
 import type {Store} from './store.ts';
 import type {WorkspaceMail} from './workspace-mail.ts';
 import type {OwnerTasks} from './owner-tasks.ts';
@@ -112,6 +113,7 @@ interface ActiveRun {
   taskId: string | null;
   summary: ActiveSidecarAuditSummary;
   finished?: boolean;
+  unconfirmedExit?: boolean;
   controller: AbortController;
   child?: ChildProcess;
   drainChild?: DrainChild;
@@ -156,6 +158,7 @@ interface PendingFinalization {
   /** True ONLY when transcriptAttachmentId was built for an already-cancelled run with partial output (R6-P2-01, R7-P1-01). */
   transcriptMatchesCancelledRun?: boolean;
   pendingTranscript?: PendingAuditTranscript | null;
+  unconfirmedExit?: boolean;
   finishedAt: string;
   wakeState: SidecarAuditWakeState;
 }
@@ -347,7 +350,7 @@ function createCancelNotDurableError(): CommandRejectedError {
   );
 }
 
-function sanitizedAuditEnv(cfg: Config, profilePath?: string, engine?: string): NodeJS.ProcessEnv {
+export function sanitizedAuditEnv(cfg: Config, profilePath?: string, engine?: string): NodeJS.ProcessEnv {
   const env = childEnv(cfg, profilePath, engine);
   for (const key of Object.keys(env)) {
     if (/^(AW_|AGENT_WORKSPACE_|COHAVERO_)/i.test(key)) {
@@ -357,26 +360,7 @@ function sanitizedAuditEnv(cfg: Config, profilePath?: string, engine?: string): 
   return env;
 }
 
-function killProcessTree(child: ChildProcess | undefined): void {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const pid = child.pid;
-  if (process.platform === 'win32' && pid) {
-    try {
-      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], {windowsHide: true}, () => {});
-    } catch {}
-  }
-  try {
-    child.kill('SIGTERM');
-  } catch {}
-  const forceTimer = setTimeout(() => {
-    try {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    } catch {}
-  }, 1500);
-  forceTimer.unref?.();
-}
-
-function runCliProcess(params: {
+export function runCliProcess(params: {
   bin: string;
   args: string[];
   cwd: string;
@@ -385,6 +369,8 @@ function runCliProcess(params: {
   timeoutMs: number;
   signal: AbortSignal;
   onChild?: (child: ChildProcess) => void;
+  confirmExitTimeoutMs?: number;
+  postExitPipeGraceMs?: number;
 }): Promise<{
   stdout: string;
   stderr: string;
@@ -422,19 +408,43 @@ function runCliProcess(params: {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      pipeGuard.dispose();
       params.signal.removeEventListener('abort', onAbort);
       resolve({stdout, stderr, exitCode: code, exitSignal: sig, timedOut, aborted});
     };
 
+    const failWith = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pipeGuard.dispose();
+      params.signal.removeEventListener('abort', onAbort);
+      reject(err);
+    };
+
+    const pipeGuard = guardPostExitPipeClose(child, {
+      graceMs: params.postExitPipeGraceMs ?? 2000,
+      confirmExitTimeoutMs: params.confirmExitTimeoutMs ?? 2000,
+      onForcedClose: (code, sig) => finish(code, sig),
+      onUnconfirmedExit: () => {
+        failWith(
+          Object.assign(new Error('Auditor process termination could not be confirmed'), {
+            code: 'AUDIT_TERMINATION_UNCONFIRMED',
+            processStillAlive: true,
+          }),
+        );
+      },
+    });
+
     const onAbort = () => {
       aborted = true;
-      killProcessTree(child);
+      pipeGuard.onTeardown(killProcessTree(child));
     };
     params.signal.addEventListener('abort', onAbort, {once: true});
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProcessTree(child);
+      pipeGuard.onTeardown(killProcessTree(child));
     }, params.timeoutMs);
     timer.unref?.();
 
@@ -444,12 +454,15 @@ function runCliProcess(params: {
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderr.length < MAX_BUFFER_CHARS) stderr += chunk.toString('utf8');
     });
-    child.once('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      params.signal.removeEventListener('abort', onAbort);
-      reject(err);
+    child.on('error', (err) => {
+      const isSpawnFailure = typeof child.pid !== 'number' || child.pid <= 0;
+      if (isSpawnFailure || child.exitCode !== null || child.signalCode !== null) {
+        failWith(err);
+        return;
+      }
+      // Post-spawn error (e.g. failed signal delivery) while process may still be alive:
+      // keep exit observation active and route through unconfirmed teardown handling.
+      pipeGuard.onTeardown(killProcessTree(child));
     });
     child.once('close', (code, sig) => finish(code, sig));
 
@@ -570,11 +583,17 @@ export function buildAgyReadOnlySettings(
 
 function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
   return async (input) => {
+    const ownsScratch = !input.scratchRoot;
     const scratchRoot = input.scratchRoot ?? resolveAuditScratchRoot(cfg, input.auditId);
     fs.mkdirSync(scratchRoot, {recursive: true});
     const schemaFile = path.join(scratchRoot, 'verdict-schema.json');
     const outputFile = path.join(scratchRoot, 'last-message.json');
     fs.writeFileSync(schemaFile, JSON.stringify(AUDIT_VERDICT_JSON_SCHEMA, null, 2), 'utf8');
+    let spawnedChild: ChildProcess | undefined;
+    const trackChild = (c: ChildProcess) => {
+      spawnedChild = c;
+      input.onChild?.(c);
+    };
 
     try {
       if (input.engine === 'codex') {
@@ -618,7 +637,7 @@ function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
           stdinText: input.prompt,
           timeoutMs: input.timeoutMs,
           signal: input.signal,
-          onChild: input.onChild,
+          onChild: trackChild,
         });
         let fileText = '';
         try {
@@ -676,7 +695,7 @@ function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
           stdinText: input.prompt,
           timeoutMs: input.timeoutMs,
           signal: input.signal,
-          onChild: input.onChild,
+          onChild: trackChild,
         });
         return {
           rawOutput: res.stdout.trim(),
@@ -739,7 +758,7 @@ function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
         stdinText: '',
         timeoutMs: input.timeoutMs,
         signal: input.signal,
-        onChild: input.onChild,
+        onChild: trackChild,
       });
       return {
         rawOutput: res.stdout.trim(),
@@ -751,9 +770,11 @@ function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
         aborted: res.aborted,
       };
     } finally {
-      try {
-        fs.rmSync(scratchRoot, {recursive: true, force: true});
-      } catch {}
+      if (ownsScratch && (!spawnedChild || spawnedChild.exitCode !== null || spawnedChild.signalCode !== null)) {
+        try {
+          fs.rmSync(scratchRoot, {recursive: true, force: true});
+        } catch {}
+      }
     }
   };
 }
@@ -888,7 +909,7 @@ function buildWakeMessageText(rec: SidecarAuditRunRecord): string {
 }
 
 const CANCEL_DURABLE_BUDGET_MS = 3_500;
-const SHUTDOWN_DURABLE_BUDGET_MS = 15_000;
+const SHUTDOWN_DURABLE_BUDGET_MS = 18_000;
 const FINALIZE_INLINE_BUDGET_MS = 800;
 const TRANSCRIPT_INLINE_BUDGET_MS = 1_500;
 
@@ -1195,22 +1216,32 @@ export class SidecarAuditService {
       if (!currentRow || !['running', 'stopping'].includes(currentRow.status)) {
         return this.get(pf.auditId);
       }
+      const unconfirmed = Boolean(pf.unconfirmedExit || activeRun?.unconfirmedExit);
       // R2-P1-02: Re-read live cancellation state of activeRun on EVERY retry attempt so a cancel()
       // that encountered SQLITE_BUSY while writing 'stopping' can NEVER commit 'completed' or wake!
+      // Preserve explicit termination uncertainty instead of masking a live auditor as cleanly cancelled.
       const liveCancelled =
         Boolean(activeRun?.controller.signal.aborted) ||
         Boolean(activeRun?.cancelReason) ||
         this.shuttingDown;
       const forceCancelled =
-        (currentRow.status === 'stopping' || liveCancelled) && pf.committedStatus !== 'cancelled';
-      const status: SidecarAuditStatus = forceCancelled ? 'cancelled' : pf.committedStatus;
-      const verdict = forceCancelled ? null : pf.committedVerdict;
-      const error = forceCancelled
-        ? (activeRun?.cancelReason ? redactAuditSecrets(activeRun.cancelReason) : null) ||
-          pf.committedError ||
-          'Cancelled'
-        : pf.committedError;
-      const wakeState: SidecarAuditWakeState = forceCancelled ? 'none' : pf.wakeState;
+        !unconfirmed &&
+        (currentRow.status === 'stopping' || liveCancelled) &&
+        pf.committedStatus !== 'cancelled';
+      const status: SidecarAuditStatus = unconfirmed
+        ? 'failed'
+        : forceCancelled
+          ? 'cancelled'
+          : pf.committedStatus;
+      const verdict = unconfirmed || forceCancelled ? null : pf.committedVerdict;
+      const error = unconfirmed
+        ? pf.committedError || 'Auditor process termination could not be confirmed; scratch cleanup deferred until exit.'
+        : forceCancelled
+          ? (activeRun?.cancelReason ? redactAuditSecrets(activeRun.cancelReason) : null) ||
+            pf.committedError ||
+            'Cancelled'
+          : pf.committedError;
+      const wakeState: SidecarAuditWakeState = unconfirmed || forceCancelled ? 'none' : pf.wakeState;
       // R6-P2-01: Never attach a pre-cancel `completed/approved` transcript to a cancelled audit!
       // Only a cancelled run's own partial-output transcript (`transcriptMatchesCancelledRun`) is allowed.
       const transcriptId =
@@ -1346,10 +1377,19 @@ export class SidecarAuditService {
   }
 
   private markPendingFinalizationCancelled(pf: PendingFinalization, safeReason: string): void {
-    pf.committedStatus = 'cancelled';
-    pf.committedVerdict = null;
-    pf.committedError = safeReason;
-    pf.wakeState = 'none';
+    if (pf.unconfirmedExit) {
+      pf.committedStatus = 'failed';
+      pf.committedVerdict = null;
+      pf.committedError =
+        pf.committedError ||
+        'Auditor process termination could not be confirmed; scratch cleanup deferred until exit.';
+      pf.wakeState = 'none';
+    } else {
+      pf.committedStatus = 'cancelled';
+      pf.committedVerdict = null;
+      pf.committedError = safeReason;
+      pf.wakeState = 'none';
+    }
     if (!pf.transcriptMatchesCancelledRun) {
       pf.transcriptAttachmentId = null;
       pf.transcriptMatchesCancelledRun = false;
@@ -2121,9 +2161,18 @@ export class SidecarAuditService {
         })
         .finally(() => {
           const alreadyNotified = Boolean(activeRun.finished);
-          activeRun.finished = true;
-          this.active.delete(auditId);
-          if (!alreadyNotified) {
+          const stillAlive =
+            Boolean(activeRun.unconfirmedExit) &&
+            Boolean(activeRun.child && activeRun.child.exitCode === null && activeRun.child.signalCode === null);
+          if (stillAlive) {
+            // Keep the unresolved live process visible in active summaries until OS exit is confirmed.
+            activeRun.finished = false;
+            activeRun.summary = {...activeRun.summary, status: 'stopping'};
+          } else {
+            activeRun.finished = true;
+            this.active.delete(auditId);
+          }
+          if (!alreadyNotified || stillAlive) {
             try {
               this.deps.notify(conversationId, true);
             } catch {}
@@ -2465,6 +2514,20 @@ export class SidecarAuditService {
       }
     }
     for (const id of trackedIds) {
+      const live = this.active.get(id);
+      if (live?.child && live.child.exitCode === null && live.child.signalCode === null) {
+        const remaining = shutdownDeadline - Date.now();
+        if (remaining > 200) {
+          await killProcessTree(live.child, {timeoutMs: remaining});
+        }
+        if (live.child.exitCode === null && live.child.signalCode === null) {
+          const confirmWait = Math.min(2000, Math.max(100, shutdownDeadline - Date.now()));
+          await waitForChildExitConfirmation(live.child, confirmWait);
+        }
+        if (live.child.exitCode === null && live.child.signalCode === null) {
+          failures.push(`audit ${id} process termination could not be confirmed`);
+        }
+      }
       try {
         const cur = withNonBlockingBusyTimeout(this.deps.store.db, () => this.get(id));
         if (cur && cur.status === 'running') {
@@ -2680,7 +2743,11 @@ export class SidecarAuditService {
       }
     } catch (err: any) {
       const code = err?.code;
-      if (activeRun.controller.signal.aborted || activeRun.cancelReason || code === 'AUDIT_CANCELLED') {
+      if (code === 'AUDIT_TERMINATION_UNCONFIRMED') {
+        activeRun.unconfirmedExit = true;
+        finalStatus = 'failed';
+        errorMessage = 'Auditor process termination could not be confirmed; scratch cleanup deferred until exit.';
+      } else if (activeRun.controller.signal.aborted || activeRun.cancelReason || code === 'AUDIT_CANCELLED') {
         finalStatus = 'cancelled';
         errorMessage = activeRun.cancelReason || 'Cancelled';
       } else if (code === 'AUDIT_TIMEOUT') {
@@ -2691,10 +2758,29 @@ export class SidecarAuditService {
         errorMessage = String(err?.message || err || 'Failed to start auditor').slice(0, 600);
       }
     } finally {
-      if (auditScratch) {
-        try { fs.rmSync(auditScratch, {recursive: true, force: true}); } catch { /* Retry during maintenance. */ }
+      const childStillAlive =
+        Boolean(activeRun.unconfirmedExit) &&
+        Boolean(activeRun.child && activeRun.child.exitCode === null && activeRun.child.signalCode === null);
+      if (childStillAlive && activeRun.child) {
+        const deferredScratch = auditScratch;
+        const deferredClose = closeScratch;
+        const deferredChild = activeRun.child;
+        deferredChild.once('exit', () => {
+          activeRun.unconfirmedExit = false;
+          activeRun.finished = true;
+          if (this.active.get(rec.id) === activeRun) this.active.delete(rec.id);
+          if (deferredScratch) {
+            try { fs.rmSync(deferredScratch, {recursive: true, force: true}); } catch {}
+          }
+          deferredClose?.();
+          try { this.deps.notify(rec.conversationId, true); } catch {}
+        });
+      } else {
+        if (auditScratch) {
+          try { fs.rmSync(auditScratch, {recursive: true, force: true}); } catch { /* Retry during maintenance. */ }
+        }
+        closeScratch?.();
       }
-      closeScratch?.();
     }
 
     // Sanitize errorMessage BEFORE any persistence (G152-P1-10)
@@ -2712,7 +2798,7 @@ export class SidecarAuditService {
     }
 
     // Check cancellation before transcript so cancelled runs record accurate status
-    if (activeRun.controller.signal.aborted || activeRun.cancelReason || this.shuttingDown) {
+    if (!activeRun.unconfirmedExit && (activeRun.controller.signal.aborted || activeRun.cancelReason || this.shuttingDown)) {
       finalStatus = 'cancelled';
       parsedVerdict = null;
       errorMessage = redactAuditSecrets(activeRun.cancelReason || 'Cancelled');
@@ -2786,14 +2872,18 @@ export class SidecarAuditService {
       conversationId: rec.conversationId,
       initiator: rec.initiator,
       taskId: rec.taskId,
-      committedStatus: cancelledBeforeCommit ? 'cancelled' : finalStatus,
-      committedVerdict: cancelledBeforeCommit ? null : parsedVerdict,
-      committedError: cancelledBeforeCommit ? redactAuditSecrets(activeRun.cancelReason || 'Cancelled') : errorMessage,
+      committedStatus: cancelledBeforeCommit && !activeRun.unconfirmedExit ? 'cancelled' : finalStatus,
+      committedVerdict: cancelledBeforeCommit || activeRun.unconfirmedExit ? null : parsedVerdict,
+      committedError:
+        cancelledBeforeCommit && !activeRun.unconfirmedExit
+          ? redactAuditSecrets(activeRun.cancelReason || 'Cancelled')
+          : errorMessage,
       gitDirtyChanged,
       gitCanaryStatus,
       transcriptAttachmentId: keepTranscript ? transcriptAttachmentId : null,
       transcriptMatchesCancelledRun: transcriptIsForCancelledRun && Boolean(transcriptAttachmentId),
       pendingTranscript: keepPendingTranscript,
+      unconfirmedExit: Boolean(activeRun.unconfirmedExit),
       finishedAt,
       wakeState:
         rec.initiator === 'agent' && Boolean(rec.taskId) && !cancelledBeforeCommit && !transcriptIsForCancelledRun && !this.shuttingDown
@@ -2855,7 +2945,9 @@ export class SidecarAuditService {
       }
     }
 
-    activeRun.finished = true;
+    if (!activeRun.unconfirmedExit) {
+      activeRun.finished = true;
+    }
     this.deps.notify(rec.conversationId, true);
   }
 

@@ -5,8 +5,10 @@ import {
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import fs from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { laneChildEnv, type Config } from "./config.ts";
+import { captureChildIdentityAsync, killProcessTree } from "./process-lifecycle.ts";
 import { CodexTurnNotSubmitted } from "./codex-speed.ts";
 import { closeLaneRunTemp, type LaneRunTempAllocation } from "./storage-routing.ts";
 
@@ -70,6 +72,7 @@ export class ClaudeAgent implements Agent {
   profile!: Profile;
   cb!: AgentCallbacks;
   active?: Query;
+  child?: ChildProcess;
   turnId?: string;
   interruptedTurn?: string;
   closed = false;
@@ -177,6 +180,90 @@ export class ClaudeAgent implements Agent {
           cwd: c.cwd,
           env,
           pathToClaudeCodeExecutable: this.cfg.claude,
+          spawnClaudeCodeProcess: (opts) => {
+            const child = spawn(opts.command, opts.args, {
+              cwd: opts.cwd,
+              env: opts.env,
+              windowsHide: true,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            this.child = child;
+            captureChildIdentityAsync(child);
+            let stderrClosed = false;
+            let stderrDetached = false;
+            let stderrDrainTimer: ReturnType<typeof setTimeout> | undefined;
+            const onStderrData = (data: string) => {
+              if (stderrDetached) return;
+              this.cb.event("process/log", { text: data.slice(-12000) });
+            };
+            const detachStderr = () => {
+              if (stderrDetached) return;
+              stderrDetached = true;
+              if (stderrDrainTimer) {
+                clearTimeout(stderrDrainTimer);
+                stderrDrainTimer = undefined;
+              }
+              child.stderr.off("data", onStderrData);
+              if (!stderrClosed) {
+                if (typeof (child.stderr as any).unref === "function") {
+                  (child.stderr as any).unref();
+                }
+                child.stderr.destroy();
+              }
+            };
+            child.stderr.setEncoding("utf8");
+            child.stderr.on("data", onStderrData);
+            child.stderr.on("error", () => {});
+            child.stderr.once("close", () => {
+              stderrClosed = true;
+              detachStderr();
+            });
+            const onAbort = () => {
+              void killProcessTree(child);
+            };
+            if (this.closed || opts.signal.aborted) {
+              onAbort();
+            } else {
+              opts.signal.addEventListener("abort", onAbort, { once: true });
+            }
+            const cleanup = () => {
+              opts.signal.removeEventListener("abort", onAbort);
+              if (this.child === child) this.child = undefined;
+              // Match SDK bounded stderr drain (200 ms) so detached descendants
+              // inheriting stderr cannot hold the pipe or publish logs into later turns.
+              if (!stderrClosed && !stderrDetached && !stderrDrainTimer) {
+                stderrDrainTimer = setTimeout(detachStderr, 200);
+                stderrDrainTimer.unref?.();
+              }
+            };
+            child.once("exit", cleanup);
+            child.once("error", cleanup);
+            let treeKillRequested = false;
+            return {
+              stdin: child.stdin,
+              stdout: child.stdout,
+              get killed() {
+                return child.killed || treeKillRequested;
+              },
+              get exitCode() {
+                return child.exitCode;
+              },
+              get signalCode() {
+                return child.signalCode;
+              },
+              kill() {
+                if (child.exitCode !== null || child.signalCode !== null) {
+                  return false;
+                }
+                treeKillRequested = true;
+                void killProcessTree(child);
+                return true;
+              },
+              on: child.on.bind(child) as any,
+              once: child.once.bind(child) as any,
+              off: child.off.bind(child) as any,
+            };
+          },
           permissionMode: "bypassPermissions",
           allowDangerouslySkipPermissions: true,
           settingSources: ["user", "project", "local"],
@@ -473,7 +560,31 @@ export class ClaudeAgent implements Agent {
   async close() {
     this.closed = true;
     this.turnId = undefined;
+    const child = this.child;
     this.active?.close();
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const waitExit = (timeoutMs: number) =>
+        new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            child.off?.("exit", done);
+            child.off?.("error", done);
+            resolve();
+          };
+          const timer = setTimeout(done, timeoutMs);
+          timer.unref?.();
+          child.once("exit", done);
+          child.once("error", done);
+          if (child.exitCode !== null || child.signalCode !== null) done();
+        });
+      await waitExit(2500);
+      if (child.exitCode === null && child.signalCode === null) {
+        await killProcessTree(child);
+        if (child.exitCode === null && child.signalCode === null) {
+          await waitExit(3000);
+        }
+      }
+    }
     if (this.running) await this.running;
   }
   async quiescent() {

@@ -7,6 +7,7 @@ import {GeminiAgent} from './gemini.ts';
 import {MockAgent} from './mock-agent.ts';
 import {markServiceStopping, type DrainMember} from './service-lifecycle.ts';
 import {closeStallDiagnostics, diagnosticEvent, diagnosticMeasure} from './stall-diagnostics.ts';
+import {drainOutstandingProcessTreeKills} from './process-lifecycle.ts';
 import {getStorageJobManager} from './storage-jobs.ts';
 import type {ManagerContext} from './manager-context.ts';
 
@@ -152,12 +153,23 @@ export function createShutdownController(
     await getStorageJobManager(ctx.state).drainAll();
     shutdownPhase = 'clients';
     for (const res of ctx.clients) res.end();
+    const shutdownStartedAt = Date.now();
+    const overallManagerBudgetMs = Math.max(
+      5_000,
+      Number(process.env.COHAVERO_SHUTDOWN_MANAGER_TIMEOUT_MS || 45_000) - 3_000,
+    );
     shutdownPhase = 'sidecar_audits';
     if (ctx.sidecarAudit) await ctx.sidecarAudit.shutdown();
     shutdownPhase = 'worker_pool';
     if (ctx.workerPool) await ctx.workerPool.shutdown();
     shutdownPhase = 'agents';
     for (const agent of ctx.lanes.agents()) await agent.close();
+    shutdownPhase = 'process_trees';
+    const remainingDrainMs = Math.max(
+      1_000,
+      Math.min(15_000, overallManagerBudgetMs - (Date.now() - shutdownStartedAt)),
+    );
+    await drainOutstandingProcessTreeKills(remainingDrainMs);
     shutdownPhase = 'flush_streams';
     ctx.streamingDeltas?.flushAll();
     shutdownPhase = 'store';

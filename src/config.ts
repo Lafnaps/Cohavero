@@ -553,6 +553,48 @@ export function readConfig(options: { createDirs?: boolean } = {}): Config {
     : {};
   return buildAndValidateConfig(saved, configFile, options);
 }
+export const NON_INTERACTIVE_GIT_ENV = Object.freeze({
+  GIT_TERMINAL_PROMPT: "0",
+  GCM_INTERACTIVE: "never",
+});
+
+/**
+ * Enforce non-interactive Git and Git Credential Manager defaults so child
+ * processes never hang waiting for terminal prompts or open browser OAuth windows.
+ * Removes case-insensitive variants before writing canonical keys.
+ */
+export function applyNonInteractiveGitEnv(
+  env: NodeJS.ProcessEnv,
+  options: { preserveExisting?: boolean } = {},
+): NodeJS.ProcessEnv {
+  for (const [canonical, fallback] of Object.entries(NON_INTERACTIVE_GIT_ENV)) {
+    const lower = canonical.toLowerCase();
+    const canonicalVal = env[canonical];
+    let preserved: string | undefined =
+      options.preserveExisting &&
+      typeof canonicalVal === "string" &&
+      canonicalVal.trim().length > 0
+        ? canonicalVal
+        : undefined;
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === lower) {
+        const val = env[key];
+        if (
+          options.preserveExisting &&
+          typeof val === "string" &&
+          val.trim().length > 0 &&
+          preserved === undefined
+        ) {
+          preserved = val;
+        }
+        if (key !== canonical) delete env[key];
+      }
+    }
+    env[canonical] = preserved ?? fallback;
+  }
+  return env;
+}
+
 export function childEnv(
   cfg: Config,
   profilePath?: string,
@@ -585,7 +627,7 @@ export function childEnv(
     env.DISABLE_AUTOUPDATER = "1";
     env.DISABLE_UPDATES = "1";
   }
-  return env;
+  return applyNonInteractiveGitEnv(env);
 }
 
 /**
@@ -601,7 +643,17 @@ export function laneChildEnv(
   const env = childEnv(cfg, profilePath, engine);
   if (laneEnv) {
     for (const [k, v] of Object.entries(laneEnv)) {
-      if (typeof v === "string" && v.length > 0) env[k] = v;
+      if (typeof v === "string" && v.length > 0) {
+        if (process.platform === "win32") {
+          const lower = k.toLowerCase();
+          for (const existing of Object.keys(env)) {
+            if (existing !== k && existing.toLowerCase() === lower) {
+              delete env[existing];
+            }
+          }
+        }
+        env[k] = v;
+      }
     }
   }
   return env;

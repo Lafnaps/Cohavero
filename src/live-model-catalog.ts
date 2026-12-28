@@ -4,6 +4,7 @@ import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {query} from '@anthropic-ai/claude-agent-sdk';
 import {childEnv, type Config} from './config.ts';
+import {killProcessTree, WINDOWS_TASKKILL_TIMEOUT_MS, WINDOWS_TREE_KILL_TIMEOUT_MS} from './process-lifecycle.ts';
 import {hasPerTurnSpeed} from './codex-speed.ts';
 import {resolveEngineExecutable} from './engine-versions.ts';
 import {readLines} from './line-reader.ts';
@@ -94,7 +95,25 @@ function copyProfileFiles(srcDir: string, dstDir: string, names: string[]) {
 }
 
 function sleepMs(ms: number) {
-  return new Promise<void>((r) => setTimeout(r, ms));
+  return new Promise<void>((r) => {
+    const t = setTimeout(r, ms);
+    t.unref?.();
+  });
+}
+
+async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise.then(() => undefined, () => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function removeScratchDirAsync(dir: string) {
@@ -716,10 +735,15 @@ export class LiveModelCatalogService {
         clearTimeout(timer);
         reader.close();
         try { child.stdin.end(); } catch {}
-        try { child.kill(); } catch {}
         void (async () => {
           if (child.exitCode === null && child.signalCode === null) {
-            await Promise.race([closedPromise, sleepMs(2000)]);
+            await raceWithTimeout(closedPromise, 500);
+          }
+          if (child.exitCode === null && child.signalCode === null) {
+            await raceWithTimeout(
+              Promise.all([killProcessTree(child), closedPromise]),
+              WINDOWS_TREE_KILL_TIMEOUT_MS + WINDOWS_TASKKILL_TIMEOUT_MS + 2000,
+            );
           }
           await removeScratchDirAsync(scratchDir);
           if (err) reject(err);
@@ -817,16 +841,52 @@ export class LiveModelCatalogService {
           const child = spawn(opts.command, opts.args, {
             cwd: opts.cwd,
             env: opts.env,
-            signal: opts.signal,
             windowsHide: true,
             stdio: ['pipe', 'pipe', 'pipe'],
           });
+          child.stderr.resume();
+          child.stderr.on('error', () => {});
+          const onAbort = () => { void killProcessTree(child); };
+          if (opts.signal.aborted) {
+            onAbort();
+          } else {
+            opts.signal.addEventListener('abort', onAbort, {once: true});
+          }
+          const clearAbort = () => {
+            opts.signal.removeEventListener('abort', onAbort);
+            const t = setTimeout(() => { try { child.stderr.destroy(); } catch {} }, 200);
+            t.unref?.();
+          };
+          child.once('exit', clearAbort);
+          child.once('error', clearAbort);
           procRef.child = child;
           procRef.exitPromise = new Promise<void>((res) => {
             child.once('close', () => res());
             child.once('error', () => res());
           });
-          return child;
+          let treeKillRequested = false;
+          return {
+            stdin: child.stdin,
+            stdout: child.stdout,
+            get killed() {
+              return child.killed || treeKillRequested;
+            },
+            get exitCode() {
+              return child.exitCode;
+            },
+            get signalCode() {
+              return child.signalCode;
+            },
+            kill() {
+              if (child.exitCode !== null || child.signalCode !== null) return false;
+              treeKillRequested = true;
+              void killProcessTree(child);
+              return true;
+            },
+            on: child.on.bind(child) as any,
+            once: child.once.bind(child) as any,
+            off: child.off.bind(child) as any,
+          };
         },
       },
     });
@@ -843,18 +903,18 @@ export class LiveModelCatalogService {
       clearTimeout(timer);
       try { q.close(); } catch {}
       try {
-        await Promise.race([
+        await raceWithTimeout(
           typeof (q as any).return === 'function' ? (q as any).return() : Promise.resolve(),
-          sleepMs(3000),
-        ]);
+          3000,
+        );
       } catch {}
       if (procRef.exitPromise) {
-        await Promise.race([procRef.exitPromise, sleepMs(3000)]);
+        await raceWithTimeout(procRef.exitPromise, 3000);
       }
       if (procRef.child && procRef.child.exitCode === null && procRef.child.signalCode === null) {
-        try { procRef.child.kill(); } catch {}
+        await killProcessTree(procRef.child);
         if (procRef.exitPromise) {
-          await Promise.race([procRef.exitPromise, sleepMs(2000)]);
+          await raceWithTimeout(procRef.exitPromise, 2000);
         }
       }
       await removeScratchDirAsync(scratchDir);

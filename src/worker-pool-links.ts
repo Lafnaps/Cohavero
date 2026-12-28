@@ -3,6 +3,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
+import {applyNonInteractiveGitEnv} from './config.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
 import {parseWorktreeLinkDirs} from './worker-pool-schema.ts';
 
@@ -57,7 +58,12 @@ export async function attachWorktreeIgnoredDirLinks(params: {
     throw Error('Unexpected checkout location in worker scratch');
   assertNoReparseInChain(worktreePath);
   const links: Link[] = [];
-  const opts = {cwd: repoRoot, timeout: 30_000, windowsHide: true};
+  const opts = {
+    cwd: repoRoot,
+    timeout: 30_000,
+    windowsHide: true,
+    env: applyNonInteractiveGitEnv({...process.env}),
+  };
   for (const dir of parseWorktreeLinkDirs(params.dirs)) {
     const targetRealPath = sourcePath(repoRoot, dir);
     const [ignored, tracked] = await Promise.all([

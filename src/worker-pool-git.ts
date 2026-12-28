@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {execFile, spawn, type ChildProcess} from 'node:child_process';
 import {promisify} from 'node:util';
-import type {Config} from './config.ts';
+import {applyNonInteractiveGitEnv, type Config} from './config.ts';
+import {guardPostExitPipeClose, killProcessTree} from './process-lifecycle.ts';
 import type {WorkerVerifyResult} from './worker-pool-schema.ts';
 import {redactWorkerSecrets} from './worker-pool-schema.ts';
 import {isWithinStorageRoot, assertNoReparseInChain} from './storage-routing.ts';
@@ -13,56 +14,7 @@ const GIT_TIMEOUT_MS = 30_000;
 const MAX_VERIFY_OUTPUT_BYTES = 64 * 1024;
 const DEFAULT_VERIFY_TIMEOUT_MS = 180_000;
 
-const teardowns = new WeakMap<ChildProcess, Promise<void>>();
-
-function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
-  return new Promise(resolve => {
-    const done = () => {
-      clearTimeout(timer);
-      child.off('exit', done);
-      child.off('error', done);
-      resolve();
-    };
-    const timer = setTimeout(done, timeoutMs);
-    child.once('exit', done);
-    child.once('error', done);
-    if (child.exitCode !== null || child.signalCode !== null) done();
-  });
-}
-
-async function terminateWorker(child: ChildProcess, pid: number): Promise<void> {
-  if (process.platform === 'win32') {
-    // taskkill needs the root PID alive to discover its descendants.
-    try {
-      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      await waitForExit(killer, 5000);
-      if (killer.exitCode === null && killer.signalCode === null) killer.kill('SIGKILL');
-    } catch {}
-  } else {
-    try { child.kill('SIGTERM'); } catch {}
-    await waitForExit(child, 1200);
-  }
-  if (child.exitCode === null && child.signalCode === null) {
-    try { child.kill('SIGKILL'); } catch {}
-  }
-}
-
-export function killWorkerProcessTree(child: ChildProcess | null | undefined): Promise<void> {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-  if (!child.pid) {
-    try { child.kill('SIGTERM'); } catch {}
-    return Promise.resolve();
-  }
-  // Both the abort listener and the pool may request teardown for the same child.
-  const pending = teardowns.get(child);
-  if (pending) return pending;
-  const teardown = terminateWorker(child, child.pid);
-  teardowns.set(child, teardown);
-  return teardown;
-}
+export const killWorkerProcessTree = killProcessTree;
 
 async function runGit(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<{stdout: string; stderr: string}> {
   const res = await execFileAsync('git', args, {
@@ -71,6 +23,7 @@ async function runGit(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): 
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
     encoding: 'utf8',
+    env: applyNonInteractiveGitEnv({...process.env}),
   });
   return {stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '')};
 }
@@ -481,10 +434,15 @@ export async function runWorkerVerifyCommand(params: {
   const started = Date.now();
   const timeoutMs = Math.max(5_000, params.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
 
+  const normalizedVerifyEnv = applyNonInteractiveGitEnv({...params.env}, {preserveExisting: true});
   if (params.wslDistro) {
     return runWslVerify({
       workerId: params.workerId ?? '', wslDistro: params.wslDistro, command: params.command, cwd: params.cwd,
       timeoutMs, signal: params.signal ?? new AbortController().signal, onChild: params.onChild ?? (() => {}),
+      gitEnv: {
+        GIT_TERMINAL_PROMPT: normalizedVerifyEnv.GIT_TERMINAL_PROMPT,
+        GCM_INTERACTIVE: normalizedVerifyEnv.GCM_INTERACTIVE,
+      },
     }, params.cfg.workerPool);
   }
 
@@ -507,7 +465,7 @@ export async function runWorkerVerifyCommand(params: {
       ? ['-NoProfile', '-NonInteractive', '-Command', params.command]
       : ['-c', params.command];
 
-  return await new Promise<WorkerVerifyResult>((resolve) => {
+  return await new Promise<WorkerVerifyResult>((resolve, reject) => {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -516,7 +474,7 @@ export async function runWorkerVerifyCommand(params: {
 
     const child = spawn(bin, args, {
       cwd: params.cwd,
-      env: params.env,
+      env: normalizedVerifyEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -526,6 +484,7 @@ export async function runWorkerVerifyCommand(params: {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      pipeGuard.dispose();
       params.signal?.removeEventListener('abort', onAbort);
       params.onChild?.(null);
       resolve({
@@ -540,14 +499,33 @@ export async function runWorkerVerifyCommand(params: {
       });
     };
 
+    const pipeGuard = guardPostExitPipeClose(child, {
+      graceMs: 500,
+      onForcedClose: (code, sig) => finish(code, sig),
+      onUnconfirmedExit: () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        params.signal?.removeEventListener('abort', onAbort);
+        // Keep child ownership registered until the process eventually exits.
+        child.once('exit', () => params.onChild?.(null));
+        reject(
+          Object.assign(new Error('Verification process termination could not be confirmed'), {
+            code: 'VERIFY_TERMINATION_UNCONFIRMED',
+            processStillAlive: true,
+          }),
+        );
+      },
+    });
+
     const onAbort = () => {
       aborted = true;
-      killWorkerProcessTree(child);
+      pipeGuard.onTeardown(killWorkerProcessTree(child));
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killWorkerProcessTree(child);
+      pipeGuard.onTeardown(killWorkerProcessTree(child));
     }, timeoutMs);
     timer.unref?.();
 
@@ -561,7 +539,12 @@ export async function runWorkerVerifyCommand(params: {
     });
     child.on('error', (err) => {
       stderr = appendBounded(stderr, `\n${String(err?.message || err)}`, MAX_VERIFY_OUTPUT_BYTES);
-      finish(null, null);
+      const isSpawnFailure = typeof child.pid !== 'number' || child.pid <= 0;
+      if (isSpawnFailure || child.exitCode !== null || child.signalCode !== null) {
+        finish(null, null);
+      } else {
+        pipeGuard.onTeardown(killWorkerProcessTree(child));
+      }
     });
     child.on('close', (code, sig) => {
       finish(code, sig);

@@ -17,6 +17,7 @@ import type {OwnerTasks} from './owner-tasks.ts';
 import type {Capacity} from './capacity.ts';
 import type {Conversation, Engine, Message, Profile} from './types.ts';
 import {registerDrainChild, type DrainChild, type DrainMember} from './service-lifecycle.ts';
+import {WINDOWS_TASKKILL_TIMEOUT_MS, WINDOWS_TREE_KILL_TIMEOUT_MS} from './process-lifecycle.ts';
 import {isLaneEffectivelyStopped, isProjectStoppedInDb} from './owner-stop-store.ts';
 import {resolveAuditWorkdir} from './sidecar-audit-context.ts';
 import {computeFallbackStopRevision} from './sidecar-audit-stop-guard.ts';
@@ -2920,15 +2921,24 @@ export class WorkerPoolService {
       affectedBatches.add(run.batchId);
       run.cancelReason = 'Cancelled by manager shutdown';
       run.controller.abort();
-      if (!run.wsl) killWorkerProcessTree(run.child);
+      if (!run.wsl) waitPromises.push(killWorkerProcessTree(run.child));
       waitPromises.push(run.promise);
     }
 
     if (waitPromises.length > 0) {
-      await Promise.race([
-        Promise.allSettled(waitPromises),
-        new Promise((r) => setTimeout(r, 8000)),
-      ]);
+      const shutdownWaitMs = WINDOWS_TREE_KILL_TIMEOUT_MS + WINDOWS_TASKKILL_TIMEOUT_MS + 3_000;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(waitPromises),
+          new Promise<void>((r) => {
+            timer = setTimeout(r, shutdownWaitMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
 
     for (const batchId of affectedBatches) {

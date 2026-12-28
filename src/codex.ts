@@ -25,6 +25,7 @@ import {CodexSettingsCapture, settingsIdentity, sameSettingsIdentity} from './ex
 import {CodexInstructions, currentInstructions} from './codex-instructions.ts';
 import {harnessV2Append} from './harness-v2/resolver.ts';
 import {registerDrainChild, type DrainChild} from './service-lifecycle.ts';
+import {killProcessTree, waitForChildExitConfirmation} from './process-lifecycle.ts';
 export class CodexAgent implements Agent {
   drainChild?: DrainChild;
   child?: ChildProcessWithoutNullStreams;
@@ -49,6 +50,9 @@ export class CodexAgent implements Agent {
     }
   >();
   closed = false;
+  private failed = false;
+  private exitNotified = false;
+  private failReason?: string;
   turnId = "";
   private confirmedActiveTurnId = "";
   private retiredTurnIds = new Set<string>();
@@ -199,8 +203,8 @@ export class CodexAgent implements Agent {
   }
   constructor(private cfg: Config, private trackDrain = false) {}
   call(method: string, params: any = {}): Promise<any> {
-    if (!this.child || this.closed)
-      return Promise.reject(new Error("Codex is unavailable"));
+    if (!this.child || this.closed || this.failed)
+      return Promise.reject(new Error(this.failReason || "Codex is unavailable"));
     const id = ++this.next;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(
@@ -274,13 +278,13 @@ export class CodexAgent implements Agent {
     this.reader = readLines(
       this.child.stdout,
       (line) => {
-        if (this.closed) return;
+        if (this.closed || this.failed) return;
         try {
           const v = parseRpcMessage(line);
           if (v.method) {
             if (v.id !== undefined)
               callbacks.request(v.method, v.params, (result) => {
-                if (this.closed) return;
+                if (this.closed || this.failed) return;
                 try {
                   this.child?.stdin.write(
                     JSON.stringify({ id: v.id, result }) + "\n",
@@ -370,12 +374,18 @@ export class CodexAgent implements Agent {
     this.child.stderr.on("data", (data) =>
       callbacks.event("process/log", { text: data.toString().slice(-12000) }),
     );
-    this.child.on("error", (error) => this.onExit(error.message));
+    this.child.on("error", (error) => {
+      if (typeof this.child?.pid !== "number") {
+        this.onExit(this.failReason || error.message);
+      } else {
+        this.fail(error.message);
+      }
+    });
     this.child.on("exit", (code, signal) => {
       try {
         this.onChildProcessExit?.(code, signal);
       } catch {}
-      this.onExit("Codex exited: " + (signal ?? code));
+      this.onExit(this.failReason || "Codex exited: " + (signal ?? code));
     });
     const initialized = await this.call("initialize", {
       clientInfo: { name: "personal_agent_workspace", version: "0.1.0" },
@@ -408,6 +418,8 @@ export class CodexAgent implements Agent {
         else if (rawDev === null) nativeBase = {state: "known", value: ""};
       }
     } catch {}
+    if (this.closed || this.failed)
+      throw new Error(this.failReason || "Codex session failed during startup");
     this.nativeDeveloperBaseKnown = nativeBase.state === "known";
     const composedDeveloperInstructions =
       nativeBase.state === "known"
@@ -502,6 +514,8 @@ export class CodexAgent implements Agent {
       const quota = await this.call("account/rateLimits/read");
       callbacks.event("account/rateLimits/updated", quota);
     } catch {}
+    if (this.closed || this.failed)
+      throw new Error(this.failReason || "Codex session failed during startup");
     return {
       id: result.thread.id,
       path: result.thread.path,
@@ -708,26 +722,40 @@ export class CodexAgent implements Agent {
     return { ...history, thread: { ...history.thread, turns } };
   }
   async quiescent() {
-    if (this.turnId || this.pending.size || this.closed) return false;
+    if (this.turnId || this.pending.size || this.closed || this.failed) return false;
     const history = await this.read();
     return history;
   }
-  private onExit(error: string) {
+  private rejectPending(error: string) {
     this.reader?.close();
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new Error(error));
     }
     this.pending.clear();
-    if (!this.closed) {
+  }
+  private onExit(error: string) {
+    this.rejectPending(error);
+    if ((this.failed || !this.closed) && !this.exitNotified) {
+      this.exitNotified = true;
       this.closed = true;
       this.callbacks.exit(error);
     }
   }
   private fail(error: string) {
-    this.onExit(error);
-    if (this.child?.exitCode === null && this.child.signalCode === null)
-      this.child.kill();
+    if (this.closed || this.failed) return;
+    this.failed = true;
+    this.failReason = error;
+    this.rejectPending(error);
+    try { this.child?.stdin.end(); } catch {}
+    const child = this.child;
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      this.onExit(error);
+    } else {
+      // Defer externally visible exit notification until OS exit is confirmed
+      // so recovery cannot launch a second writer for the same native session early.
+      void killProcessTree(child);
+    }
   }
   async close() {
     this.reader?.close();
@@ -737,18 +765,35 @@ export class CodexAgent implements Agent {
       p.reject(new Error("Session is closing"));
     }
     this.pending.clear();
+    const child = this.child;
     if (
-      this.child &&
-      this.child.exitCode === null &&
-      this.child.signalCode === null
+      child &&
+      child.exitCode === null &&
+      child.signalCode === null
     ) {
-      const done = new Promise<void>((resolve) =>
-        this.child!.once("exit", () => resolve()),
-      );
-      this.child.stdin.end();
-      const timeout = setTimeout(() => this.child?.kill(), 5000);
-      await done;
-      clearTimeout(timeout);
+      // Absorb post-spawn signal-delivery errors during close without treating them as confirmed exit.
+      const ignorePostSpawnError = () => {};
+      child.on?.("error", ignorePostSpawnError);
+      try {
+        try { child.stdin.end(); } catch {}
+        const exitedGracefully = this.failed
+          ? false
+          : await waitForChildExitConfirmation(child, 5000);
+        if (!exitedGracefully && child.exitCode === null && child.signalCode === null) {
+          await killProcessTree(child);
+          if (child.exitCode === null && child.signalCode === null) {
+            const confirmed = await waitForChildExitConfirmation(child, 3000);
+            if (!confirmed && child.exitCode === null && child.signalCode === null) {
+              throw Object.assign(
+                new Error("Codex process termination could not be confirmed"),
+                { code: "CODEX_TERMINATION_UNCONFIRMED", processStillAlive: true },
+              );
+            }
+          }
+        }
+      } finally {
+        child.off?.("error", ignorePostSpawnError);
+      }
     }
   }
 }

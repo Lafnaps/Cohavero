@@ -14,7 +14,7 @@ import {geminiProfileLaunchOptions} from './gemini-profiles.ts';
 import {geminiPromptContent,geminiImageIdentity,geminiContentEvent,type GeminiContent,type ImageIdentity} from './gemini-content.ts';
 import {findMessageTurn} from './native-history.ts';
 import {parseGeminiBackgroundTaskListResult,readGeminiTranscriptTurns} from './gemini-transcript.ts';
-import {trackChildLifecycle,waitProcessGone,type TrackedChildLifecycle} from './process-lifecycle.ts';
+import {killProcessTree,trackChildLifecycle,waitProcessGone,type TrackedChildLifecycle} from './process-lifecycle.ts';
 
 type RuntimeConfig=Config;
 type RuntimeProfile=Profile;
@@ -361,7 +361,7 @@ export class GeminiAgent implements Agent {
         }else{
           child.once('exit',()=>this.notifyExit(error.message));
         }
-        try{child.kill();}catch{}
+        void killProcessTree(child);
       }
     }
   }
@@ -912,15 +912,18 @@ export class GeminiAgent implements Agent {
         try{
           await waitProcessGone(this.lifecycle,3000);
         }catch{
-          try{this.child.kill();}catch{}
+          await killProcessTree(this.child);
           await waitProcessGone(this.lifecycle,3000);
         }
       }
     }else if(this.child?.exitCode===null){
       const child=this.child;
       await new Promise<void>(resolve=>{
-        const timer=setTimeout(()=>{try{child.kill();}catch{}resolve();},3000);
-        child.once('exit',()=>{clearTimeout(timer);resolve();});
+        let settled=false;
+        const done=()=>{if(settled)return;settled=true;clearTimeout(timer);child.off?.('exit',done);resolve();};
+        const timer=setTimeout(()=>{void killProcessTree(child).finally(done);},3000);
+        timer.unref?.();
+        child.once('exit',done);
       });
     }
   }

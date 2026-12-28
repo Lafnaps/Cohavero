@@ -2,7 +2,7 @@ import {runWslWorker} from './worker-pool-wsl.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn, type ChildProcess, type SpawnOptions} from 'node:child_process';
-import type {Config} from './config.ts';
+import {applyNonInteractiveGitEnv, type Config} from './config.ts';
 import type {Engine, Profile} from './types.ts';
 import type {WorkerLiveTelemetry, WorkerTimeoutKind, WorkerWorkspaceMode} from './worker-pool-schema.ts';
 import {WorkerStreamTelemetryTracker} from './worker-stream-telemetry.ts';
@@ -114,7 +114,7 @@ export function buildIsolatedWorkerEnv(params: {
   } else if (params.engine === 'claude') {
     env.CLAUDE_CONFIG_DIR = params.profilePath;
   }
-  return env;
+  return applyNonInteractiveGitEnv(env);
 }
 
 /**

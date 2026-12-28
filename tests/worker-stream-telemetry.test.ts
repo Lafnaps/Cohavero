@@ -13,6 +13,7 @@ import type {Engine, Message} from '../src/types.ts';
 import {WorkerPoolService} from '../src/worker-pool.ts';
 import {createDefaultWorkerExecutor, runWorkerCli} from '../src/worker-pool-exec.ts';
 import {killWorkerProcessTree} from '../src/worker-pool-git.ts';
+import {WINDOWS_TASKKILL_TIMEOUT_MS, WINDOWS_TREE_KILL_TIMEOUT_MS} from '../src/process-lifecycle.ts';
 import {parseWorkerReport, type WorkerLiveTelemetry} from '../src/worker-pool-schema.ts';
 import {sanitizeTelemetryLabel, WorkerStreamTelemetryTracker} from '../src/worker-stream-telemetry.ts';
 
@@ -445,12 +446,14 @@ test('the default executors never promote a tool-only activity log to a worker r
   }
 });
 
-test('Windows waits for taskkill before forcing the root to exit and bounds a stuck taskkill', {
+test('Windows waits for tree killer before forcing the root to exit, bounds a stuck killer, and falls back to taskkill', {
   skip: process.platform !== 'win32',
 }, async t => {
-  t.mock.timers.enable({apis: ['setTimeout']});
-  const killer = Object.assign(new EventEmitter(), {exitCode: null, signalCode: null, kill: t.mock.fn()});
-  const start = t.mock.method(childProcess, 'spawn', () => killer as unknown as ChildProcess);
+  t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+  const stuckPython = Object.assign(new EventEmitter(), {exitCode: null, signalCode: null, kill: t.mock.fn()});
+  const stuckTaskkill = Object.assign(new EventEmitter(), {exitCode: null, signalCode: null, kill: t.mock.fn()});
+  let callIndex = 0;
+  const start = t.mock.method(childProcess, 'spawn', () => (callIndex++ === 0 ? stuckPython : stuckTaskkill) as unknown as ChildProcess);
   syncBuiltinESMExports();
   t.after(() => {
     start.mock.restore();
@@ -461,18 +464,53 @@ test('Windows waits for taskkill before forcing the root to exit and bounds a st
   const pending = killWorkerProcessTree(root);
   assert.equal(killWorkerProcessTree(root), pending);
   assert.equal(start.mock.callCount(), 1);
-  assert.deepEqual(start.mock.calls[0].arguments.slice(0, 2), ['taskkill', ['/PID', '12345', '/T', '/F']]);
-  t.mock.timers.tick(4999);
+  assert.equal(start.mock.calls[0].arguments[0], 'python');
+  assert.deepEqual((start.mock.calls[0].arguments[1] as string[]).slice(-2), ['12345', String(process.pid)]);
+  // Primary Python helper timeout falls back to bounded taskkill before forcing root exit.
+  t.mock.timers.tick(WINDOWS_TREE_KILL_TIMEOUT_MS - 1);
+  await Promise.resolve();
+  assert.equal(callIndex, 1);
+  assert.equal(kill.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(stuckPython.kill.mock.calls[0].arguments, ['SIGKILL']);
+  assert.equal(callIndex, 2);
+  assert.deepEqual(start.mock.calls[1].arguments.slice(0, 2), ['taskkill', ['/PID', '12345', '/T', '/F']]);
+  assert.equal(kill.mock.callCount(), 0);
+  t.mock.timers.tick(WINDOWS_TASKKILL_TIMEOUT_MS - 1);
   await Promise.resolve();
   assert.equal(kill.mock.callCount(), 0);
   t.mock.timers.tick(1);
   await pending;
-  assert.deepEqual(killer.kill.mock.calls[0].arguments, ['SIGKILL']);
+  assert.deepEqual(stuckTaskkill.kill.mock.calls[0].arguments, ['SIGKILL']);
   assert.deepEqual(kill.mock.calls[0].arguments, ['SIGKILL']);
+
+  // When primary helper fails immediately (e.g. Python missing), Windows falls back to taskkill.
+  const failedPrimary = Object.assign(new EventEmitter(), {exitCode: null as number | null, signalCode: null, kill: t.mock.fn()});
+  const stuckTaskkill2 = Object.assign(new EventEmitter(), {exitCode: null, signalCode: null, kill: t.mock.fn()});
+  let spawnIdx = 0;
+  start.mock.mockImplementation(() => (spawnIdx++ === 0 ? failedPrimary : stuckTaskkill2) as unknown as ChildProcess);
+  const kill2 = t.mock.fn();
+  const root2 = Object.assign(new EventEmitter(), {pid: 23456, exitCode: null, signalCode: null, kill: kill2}) as unknown as ChildProcess;
+  const pending2 = killWorkerProcessTree(root2);
+  failedPrimary.exitCode = 9009;
+  failedPrimary.emit('exit', 9009, null);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(spawnIdx, 2);
+  assert.deepEqual(start.mock.calls[3].arguments.slice(0, 2), ['taskkill', ['/PID', '23456', '/T', '/F']]);
+  t.mock.timers.tick(WINDOWS_TASKKILL_TIMEOUT_MS - 1);
+  await Promise.resolve();
+  assert.equal(kill2.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  await pending2;
+  assert.deepEqual(stuckTaskkill2.kill.mock.calls[0].arguments, ['SIGKILL']);
+  assert.deepEqual(kill2.mock.calls[0].arguments, ['SIGKILL']);
 });
 
 test('Windows idle timeout kills the real grandchild inheriting worker stdout', {
-  skip: process.platform !== 'win32', timeout: 15_000,
+  skip: process.platform !== 'win32', timeout: 25_000,
 }, async () => {
   const parent = [
     "const child = require('node:child_process').spawn(process.execPath,",
@@ -483,7 +521,7 @@ test('Windows idle timeout kills the real grandchild inheriting worker stdout', 
   const start = Date.now();
   const result = await runWorkerCli({
     bin: process.execPath, args: ['-e', parent], env: process.env, cwd: process.cwd(), engine: 'codex',
-    timeoutMs: 12000, idleTimeoutMs: 1500, stdinText: '', signal: new AbortController().signal, onChild() {},
+    timeoutMs: 20000, idleTimeoutMs: 1500, stdinText: '', signal: new AbortController().signal, onChild() {},
   });
   assert.match(result.stdout.trim(), /^\d+$/, result.stderr);
   const pid = Number(result.stdout.trim());
@@ -491,7 +529,7 @@ test('Windows idle timeout kills the real grandchild inheriting worker stdout', 
   try {
     assert.equal(result.timedOut, true);
     assert.equal(result.timeoutKind, 'idle');
-    assert.ok(Date.now() - start < 10000);
+    assert.ok(Date.now() - start < 18000);
     assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'});
   } catch (error) {
     try { process.kill(pid, 'SIGKILL'); } catch {}

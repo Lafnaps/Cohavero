@@ -372,7 +372,7 @@ async function main() {
       let cleanShutdown = true;
       const webDrainTimeoutMs = Math.max(1000, Number(process.env.COHAVERO_SHUTDOWN_WEB_TIMEOUT_MS || 20_000));
       const webExitTimeoutMs = Math.max(1000, Number(process.env.COHAVERO_SHUTDOWN_WEB_EXIT_TIMEOUT_MS || 8_000));
-      const mgrTimeoutMs = Math.max(1000, Number(process.env.COHAVERO_SHUTDOWN_MANAGER_TIMEOUT_MS || 12_000));
+      const mgrTimeoutMs = Math.max(1000, Number(process.env.COHAVERO_SHUTDOWN_MANAGER_TIMEOUT_MS || 45_000));
 
       // 1. Stop web first, honoring 409 active writes/uploads before draining and verifying exit before stopping manager
       let webExitConfirmed = !webChild;

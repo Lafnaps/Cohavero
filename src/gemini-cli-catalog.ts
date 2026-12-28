@@ -4,6 +4,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {childEnv,type Config} from './config.ts';
+import {guardPostExitPipeClose,killProcessTree} from './process-lifecycle.ts';
 import {resolveEngineExecutable} from './engine-versions.ts';
 import type {GeminiProfileBinding,GeminiModelSelection} from './types.ts';
 
@@ -58,13 +59,24 @@ export class GeminiCliCatalogReader {
       }
       const stdout=await new Promise<string>((resolve,reject)=>{
         const child=this.io.spawn(file,['models'],{env:probeEnv,windowsHide:true,stdio:['ignore','pipe','pipe']});
-        let output='',bytes=0,problem:Error|undefined;
-        const fail=(message:string)=>{problem??=refused(message);child.kill();};
+        let output='',bytes=0,problem:Error|undefined,settled=false;
+        const finish=(code:number|null)=>{
+          if(settled)return;
+          settled=true;
+          clearTimeout(timer);
+          pipeGuard.dispose();
+          if(problem)reject(problem);
+          else if(code!==0)reject(refused('Gemini models failed; authentication and availability remain unknown'));
+          else resolve(output);
+        };
+        const pipeGuard=guardPostExitPipeClose(child,{graceMs:500,onForcedClose:(code)=>finish(code),onUnconfirmedExit:()=>{if(settled)return;settled=true;clearTimeout(timer);reject(problem??refused('Gemini model catalog process termination could not be confirmed'));}});
+        const fail=(message:string)=>{problem??=refused(message);pipeGuard.onTeardown(killProcessTree(child));};
         const timer=setTimeout(()=>fail('Gemini model catalog timed out; no session was requested'),timeout);
+        timer.unref?.();
         child.stdout?.on('data',data=>{bytes+=data.length;if(bytes>256*1024)fail('Gemini model catalog exceeds output limit');else output+=data.toString();});
         child.stderr?.on('data',data=>{bytes+=data.length;if(bytes>256*1024)fail('Gemini model catalog exceeds output limit');});
         child.once('error',error=>{problem=error;});
-        child.once('close',code=>{clearTimeout(timer);if(problem)reject(problem);else if(code!==0)reject(refused('Gemini models failed; authentication and availability remain unknown'));else resolve(output);});
+        child.once('close',code=>finish(code));
       });
       return parseGeminiModels(stdout);
     } finally {
@@ -105,13 +117,24 @@ export class GeminiCliCatalogReader {
         }
         stdout=await new Promise<string>((resolve,reject)=>{
           const child=this.io.spawn(file,['models'],{env:probeEnv,windowsHide:true,stdio:['ignore','pipe','pipe']});
-          let output='',bytes=0,problem:Error|undefined;
-          const fail=(message:string)=>{problem??=refused(message);child.kill();};
+          let output='',bytes=0,problem:Error|undefined,settled=false;
+          const finish=(code:number|null)=>{
+            if(settled)return;
+            settled=true;
+            clearTimeout(timer);
+            pipeGuard.dispose();
+            if(problem)reject(problem);
+            else if(code!==0)reject(refused('Gemini models failed; authentication and availability remain unknown'));
+            else resolve(output);
+          };
+          const pipeGuard=guardPostExitPipeClose(child,{graceMs:500,onForcedClose:(code)=>finish(code),onUnconfirmedExit:()=>{if(settled)return;settled=true;clearTimeout(timer);reject(problem??refused('Gemini model catalog process termination could not be confirmed'));}});
+          const fail=(message:string)=>{problem??=refused(message);pipeGuard.onTeardown(killProcessTree(child));};
           const timer=setTimeout(()=>fail('Gemini model catalog timed out; no session was requested'),this.timeout);
+          timer.unref?.();
           child.stdout?.on('data',data=>{bytes+=data.length;if(bytes>256*1024)fail('Gemini model catalog exceeds output limit');else output+=data.toString();});
           child.stderr?.on('data',data=>{bytes+=data.length;if(bytes>256*1024)fail('Gemini model catalog exceeds output limit');});
           child.once('error',error=>{problem=error;});
-          child.once('close',code=>{clearTimeout(timer);if(problem)reject(problem);else if(code!==0)reject(refused('Gemini models failed; authentication and availability remain unknown'));else resolve(output);});
+          child.once('close',code=>finish(code));
         });
       } finally {
         for(let attempt=0;attempt<20;attempt++){

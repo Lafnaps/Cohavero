@@ -4,6 +4,7 @@ import {randomUUID, createHash} from 'node:crypto';
 import {execFile, type ChildProcess} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
+import {registerChildIdentity, registerPendingChildIdentity} from './process-lifecycle.ts';
 
 // A watchdog must not turn an accepted maintenance stop into a crash restart.
 // The guardian gives each child generation a new token; old records cannot stop it.
@@ -49,8 +50,12 @@ export function registerDrainChild(child:ChildProcess,python:string):DrainChild 
   record.ready=(async()=>{
     if(!alive(child))return;
     const [value]=await drainIdentities(python,[child.pid!]);
-    if(alive(child) && value.pid===child.pid)record.identity=value;
+    if(alive(child) && value.pid===child.pid){
+      record.identity=value;
+      registerChildIdentity(child,value.created);
+    }
   })().catch(()=>{});
+  registerPendingChildIdentity(child,record.ready);
   return record;
 }
 export function registeredDrainRevision(members:DrainMember[]) {

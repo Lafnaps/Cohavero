@@ -1,6 +1,7 @@
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {childEnv, type Config} from './config.ts';
+import {guardPostExitPipeClose, killProcessTree} from './process-lifecycle.ts';
 import type {Profile} from './types.ts';
 import type {Capacity, QuotaWindow} from './capacity.ts';
 import {accountRpc} from './account-rpc.ts';
@@ -82,11 +83,36 @@ function readGeminiQuotaDefault(cfg: Config, p: Profile, timeoutMs = 18000): Pro
     let stderr = '';
     let bytes = 0;
     let problem: Error | undefined;
+    let settled = false;
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pipeGuard.dispose();
+      if (problem) return reject(problem);
+      if (code !== 0) return reject(Error(`Gemini /usage exited ${code}: ${stderr.trim().slice(0, 160)}`));
+      try {
+        resolve(parseGeminiUsagePayload(stdout, Date.now()));
+      } catch (err) {
+        reject(err as Error);
+      }
+    };
+    const pipeGuard = guardPostExitPipeClose(child, {
+      graceMs: 500,
+      onForcedClose: (code) => finish(code),
+      onUnconfirmedExit: () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(problem ?? Error('Gemini quota process termination could not be confirmed'));
+      },
+    });
     const fail = (message: string) => {
       problem ??= Error(message);
-      try { child.kill(); } catch {}
+      pipeGuard.onTeardown(killProcessTree(child));
     };
     const timer = setTimeout(() => fail('Gemini quota poll timed out'), timeoutMs);
+    timer.unref?.();
     child.stdout?.on('data', (chunk) => {
       bytes += chunk.length;
       if (bytes > 256 * 1024) fail('Gemini quota output exceeded limit');
@@ -96,16 +122,7 @@ function readGeminiQuotaDefault(cfg: Config, p: Profile, timeoutMs = 18000): Pro
       if (stderr.length < 2048) stderr += chunk.toString('utf8');
     });
     child.once('error', (err) => { problem = err; });
-    child.once('close', (code) => {
-      clearTimeout(timer);
-      if (problem) return reject(problem);
-      if (code !== 0) return reject(Error(`Gemini /usage exited ${code}: ${stderr.trim().slice(0, 160)}`));
-      try {
-        resolve(parseGeminiUsagePayload(stdout, Date.now()));
-      } catch (err) {
-        reject(err as Error);
-      }
-    });
+    child.once('close', (code) => finish(code));
   });
 }
 

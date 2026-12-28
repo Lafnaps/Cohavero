@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import type {Capacity} from './capacity.ts';
-import type {Config} from './config.ts';
+import {applyNonInteractiveGitEnv, type Config} from './config.ts';
 import type {Store} from './store.ts';
 import type {Conversation, Engine, Profile} from './types.ts';
 import type {LiveModelCatalogService} from './live-model-catalog.ts';
@@ -627,6 +627,7 @@ async function runGit(cwd: string, args: string[], timeout = 10_000): Promise<st
       timeout,
       maxBuffer: 2 * 1024 * 1024,
       windowsHide: true,
+      env: applyNonInteractiveGitEnv({...process.env}),
     });
     return stdout;
   } catch {
