@@ -1,4 +1,4 @@
-import {runWslWorker} from './worker-pool-wsl.ts';
+import {assignWorkerEnv, runWslWorker, safeWorkerExtraEnv} from './worker-pool-wsl.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn, type ChildProcess, type SpawnOptions} from 'node:child_process';
@@ -16,6 +16,7 @@ export interface WorkerEngineExecInput {
   workerId: string;
   linkIgnoredDirs?: string[];
   wslDistro?: string;
+  extraEnv?: Record<string, string>;
   label: string;
   engine: Engine;
   profile: Profile;
@@ -78,29 +79,37 @@ export function buildIsolatedWorkerEnv(params: {
   tempDir: string;
   linkIgnoredDirs?: string[];
   sqliteHome?: string;
+  pycacheDir?: string;
+  extraEnv?: Record<string, string>;
 }): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    TEMP: params.tempDir,
-    TMP: params.tempDir,
-    PYTHONDONTWRITEBYTECODE: '1',
-    PYTHONIOENCODING: 'utf-8',
-  };
+  const pycache = params.pycacheDir ?? path.join(params.tempDir, 'pycache');
+  fs.mkdirSync(pycache, {recursive: true});
+  const env: NodeJS.ProcessEnv = {...process.env};
   for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
     if (
-      key === 'AW_TASK_PROXY_TOKEN' ||
-      key.startsWith('COHAVERO_') ||
-      key === 'CODEX_HOME' ||
-      key === 'CODEX_SQLITE_HOME' ||
-      key === 'CLAUDE_CONFIG_DIR' ||
-      key === 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE' ||
-      key === 'CLAUDE_CODE_SESSION_ID' ||
-      key === 'GEMINI_CLI_HOME' ||
-      key === 'ANTIGRAVITY_CLI_HOME'
+      upper === 'AW_TASK_PROXY_TOKEN' ||
+      upper.startsWith('COHAVERO_') ||
+      upper === 'CODEX_HOME' ||
+      upper === 'CODEX_SQLITE_HOME' ||
+      upper === 'CLAUDE_CONFIG_DIR' ||
+      upper === 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE' ||
+      upper === 'CLAUDE_CODE_SESSION_ID' ||
+      upper === 'GEMINI_CLI_HOME' ||
+      upper === 'ANTIGRAVITY_CLI_HOME'
     ) {
       delete env[key];
     }
   }
+  assignWorkerEnv(env, safeWorkerExtraEnv(params.extraEnv));
+  assignWorkerEnv(env, {
+    TEMP: params.tempDir,
+    TMP: params.tempDir,
+    TMPDIR: params.tempDir,
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONPYCACHEPREFIX: pycache,
+    PYTHONIOENCODING: 'utf-8',
+  });
   if (params.linkIgnoredDirs?.some(dir => dir.toLowerCase() === 'node_modules')) {
     for (const key of Object.keys(env)) if (/^npm_config_(offline|audit)$/i.test(key)) delete env[key];
     env.npm_config_offline = 'true';
@@ -317,6 +326,7 @@ export function createDefaultWorkerExecutor(cfg: Config, start: CliLauncher = sp
     if (input.engine === 'codex') {
       const env = buildIsolatedWorkerEnv({
         engine: 'codex',
+        extraEnv: input.extraEnv,
         linkIgnoredDirs: input.linkIgnoredDirs,
         profilePath: input.profile.path,
         tempDir,
@@ -366,6 +376,7 @@ export function createDefaultWorkerExecutor(cfg: Config, start: CliLauncher = sp
     if (input.engine === 'claude') {
       const env = buildIsolatedWorkerEnv({
         engine: 'claude',
+        extraEnv: input.extraEnv,
         linkIgnoredDirs: input.linkIgnoredDirs,
         profilePath: input.profile.path,
         tempDir,
@@ -409,14 +420,17 @@ export function createDefaultWorkerExecutor(cfg: Config, start: CliLauncher = sp
     const binding = validateGeminiPrintProfileBinding(input.profile);
     const env = buildIsolatedWorkerEnv({
       engine: 'gemini',
+      extraEnv: input.extraEnv,
       linkIgnoredDirs: input.linkIgnoredDirs,
       profilePath: input.profile.path,
       tempDir,
     });
-    env.USERPROFILE = binding.profileHome;
-    env.HOME = binding.profileHome;
-    if (binding.homedrive) env.HOMEDRIVE = binding.homedrive;
-    if (binding.homepath) env.HOMEPATH = binding.homepath;
+    assignWorkerEnv(env, {
+      USERPROFILE: binding.profileHome,
+      HOME: binding.profileHome,
+      ...(binding.homedrive && {HOMEDRIVE: binding.homedrive}),
+      ...(binding.homepath && {HOMEPATH: binding.homepath}),
+    });
 
     const timeoutSec = Math.max(15, Math.ceil(input.timeoutMs / 1000));
     let agyPromptArg = input.prompt;

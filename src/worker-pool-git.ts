@@ -1,5 +1,6 @@
-import {runWslVerify} from './worker-pool-wsl.ts';
+import {assignWorkerEnv, runWslVerify, safeWorkerExtraEnv} from './worker-pool-wsl.ts';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {execFile, spawn, type ChildProcess} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -13,6 +14,8 @@ const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_VERIFY_OUTPUT_BYTES = 64 * 1024;
 const DEFAULT_VERIFY_TIMEOUT_MS = 180_000;
+// Git diff can refresh cached timestamps even with optional locks disabled.
+const READ_ONLY_DIFF = ['--no-optional-locks', '-c', 'diff.autoRefreshIndex=false', 'diff'];
 
 export const killWorkerProcessTree = killProcessTree;
 
@@ -58,11 +61,72 @@ export async function resolveGitBaseCommit(repoDir: string, baseRef: string): Pr
   }
 }
 
-export interface CreatedWorktree {
+export interface CreatedReadOnlyWorktree {
   repoRoot: string;
   worktreePath: string;
-  branchName: string;
   baseSha: string;
+}
+
+export interface CreatedWorktree extends CreatedReadOnlyWorktree {
+  branchName: string;
+}
+
+function requireCommitSha(sha: string): string {
+  if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/i.test(sha)) {
+    throw Object.assign(new Error('Expected a full Git commit SHA'), {status: 400, code: 'WORKER_INVALID_BASE_REF'});
+  }
+  return sha.toLowerCase();
+}
+
+function prepareWorktreePath(worktreeRootBase: string, worktreePath: string): string {
+  assertNoReparseInChain(worktreeRootBase);
+  fs.mkdirSync(worktreeRootBase, {recursive: true});
+  assertNoReparseInChain(worktreeRootBase);
+  const resolvedBase = fs.realpathSync(worktreeRootBase);
+  const resolvedTarget = path.resolve(worktreePath);
+  if (!isWithinStorageRoot(resolvedBase, resolvedTarget) || !path.relative(resolvedBase, resolvedTarget)) {
+    throw Object.assign(new Error('Worktree path escapes allowed worker scratch root'), {
+      status: 400,
+      code: 'WORKER_WORKTREE_ESCAPE',
+    });
+  }
+  if (fs.lstatSync(resolvedTarget, {throwIfNoEntry: false})) {
+    throw Object.assign(new Error(`Worktree path already exists: ${resolvedTarget}`), {
+      status: 409,
+      code: 'WORKER_WORKTREE_EXISTS',
+    });
+  }
+  const parent = path.dirname(resolvedTarget);
+  assertNoReparseInChain(parent);
+  fs.mkdirSync(parent, {recursive: true});
+  return resolvedTarget;
+}
+
+export async function createReadOnlyDetachedWorktree(params: {
+  repoRoot: string;
+  worktreeRootBase: string;
+  worktreePath: string;
+  baseSha: string;
+}): Promise<CreatedReadOnlyWorktree> {
+  const {repoRoot, worktreeRootBase, worktreePath} = params;
+  const baseSha = requireCommitSha(params.baseSha);
+  if (await resolveGitBaseCommit(repoRoot, baseSha) !== baseSha) {
+    throw Object.assign(new Error('Expected a commit object'), {status: 400, code: 'WORKER_INVALID_BASE_REF'});
+  }
+  const resolvedTarget = prepareWorktreePath(worktreeRootBase, worktreePath);
+  await runGit(repoRoot, ['worktree', 'add', '--detach', resolvedTarget, baseSha]);
+  try {
+    const {stdout} = await runGit(resolvedTarget, ['rev-parse', 'HEAD']);
+    if (stdout.trim().toLowerCase() !== baseSha) {
+      throw Object.assign(new Error('Detached worktree HEAD differs from the requested revision'), {
+        status: 409, code: 'WORKER_WORKTREE_REVISION_MISMATCH',
+      });
+    }
+    return {repoRoot, worktreePath: resolvedTarget, baseSha};
+  } catch (error) {
+    await removeWorkerWorktree({repoRoot, worktreePath: resolvedTarget, branchName: null, deleteBranch: false});
+    throw error;
+  }
 }
 
 export async function createWorkerWorktree(params: {
@@ -79,23 +143,7 @@ export async function createWorkerWorktree(params: {
       code: 'WORKER_INVALID_BRANCH',
     });
   }
-  fs.mkdirSync(worktreeRootBase, {recursive: true});
-  assertNoReparseInChain(worktreeRootBase);
-  const resolvedBase = fs.realpathSync(worktreeRootBase);
-  const resolvedTarget = path.resolve(worktreePath);
-  if (!isWithinStorageRoot(resolvedBase, resolvedTarget) || resolvedTarget === resolvedBase) {
-    throw Object.assign(new Error('Worktree path escapes allowed worker scratch root'), {
-      status: 400,
-      code: 'WORKER_WORKTREE_ESCAPE',
-    });
-  }
-  if (fs.existsSync(resolvedTarget)) {
-    throw Object.assign(new Error(`Worktree path already exists: ${resolvedTarget}`), {
-      status: 409,
-      code: 'WORKER_WORKTREE_EXISTS',
-    });
-  }
-  fs.mkdirSync(path.dirname(resolvedTarget), {recursive: true});
+  const resolvedTarget = prepareWorktreePath(worktreeRootBase, worktreePath);
   await runGit(repoRoot, ['worktree', 'add', '-b', branchName, resolvedTarget, baseSha]);
   return {
     repoRoot,
@@ -227,15 +275,14 @@ function parseNulSeparatedPaths(raw: string): string[] {
   if (!raw) return [];
   return raw
     .split('\0')
-    .map((s) => s.trim())
     .filter(Boolean)
     .map(normalizeRelPath);
 }
 
-function parsePorcelainZPaths(raw: string): {paths: string[]; dirty: boolean} {
-  if (!raw) return {paths: [], dirty: false};
+function parsePorcelainZPaths(raw: string) {
   const tokens = raw.split('\0');
   const out: string[] = [];
+  const untracked: string[] = [];
   let dirty = false;
   for (let i = 0; i < tokens.length; i++) {
     const entry = tokens[i];
@@ -244,6 +291,7 @@ function parsePorcelainZPaths(raw: string): {paths: string[]; dirty: boolean} {
     const status = entry.slice(0, 2);
     const filePath = entry.slice(3);
     if (filePath) out.push(normalizeRelPath(filePath));
+    if (status === '??' && filePath) untracked.push(filePath);
     // Renames/copies emit an extra NUL-terminated original path token immediately after
     if (status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C') {
       const origPath = tokens[i + 1];
@@ -253,7 +301,18 @@ function parsePorcelainZPaths(raw: string): {paths: string[]; dirty: boolean} {
       }
     }
   }
-  return {paths: out, dirty};
+  return {paths: out, untracked, dirty};
+}
+
+function worktreePathspec(verifiedLinks: readonly string[] = []) {
+  return ['--', '.', ...verifiedLinks.map(name => `:(exclude,top,literal)${name}`)];
+}
+
+async function readWorktreeStatus(worktreePath: string, verifiedLinks?: readonly string[]) {
+  const {stdout} = await runGit(worktreePath, [
+    '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', ...worktreePathspec(verifiedLinks),
+  ]);
+  return parsePorcelainZPaths(stdout);
 }
 
 function detectSymlinkEscapes(worktreePath: string, relPaths: readonly string[]): string[] {
@@ -290,6 +349,66 @@ function detectSymlinkEscapes(worktreePath: string, relPaths: readonly string[])
   return escapes;
 }
 
+async function workingTreeDiffNames(worktreePath: string, baseSha: string): Promise<string> {
+  // With index refresh disabled, --name-only can report timestamp-only changes.
+  // --exit-code asks Git to check content and returns 1 for a real difference.
+  try {
+    const {stdout} = await runGit(worktreePath, [...READ_ONLY_DIFF, '--name-only', '-z', '--exit-code', baseSha, '--']);
+    return stdout;
+  } catch (error) {
+    const {code, stdout} = error as {code?: number; stdout?: string};
+    if (code === 1 && stdout?.endsWith('\0')) return stdout;
+    throw error;
+  }
+}
+
+async function readWorktreeState(worktreePath: string, baseSha: string, verifiedLinks?: readonly string[]) {
+  const [porcelain, diffTreeRes, diffCachedRes, headRes] = await Promise.all([
+    // Git on Windows can descend into junctions even with a directory-only
+    // ignore rule. Limit untracked discovery, but keep every diff unrestricted.
+    readWorktreeStatus(worktreePath, verifiedLinks),
+    workingTreeDiffNames(worktreePath, baseSha),
+    runGit(worktreePath, [...READ_ONLY_DIFF, '--cached', '--name-only', '-z', baseSha, '--']),
+    runGit(worktreePath, ['rev-parse', 'HEAD']),
+  ]);
+
+  const headSha = headRes.stdout.trim().toLowerCase();
+  const committedDiffRes =
+    headSha && headSha !== baseSha
+      ? await runGit(worktreePath, [...READ_ONLY_DIFF, '--name-only', '-z', `${baseSha}..${headSha}`, '--'])
+      : {stdout: ''};
+
+  const allChanged = Array.from(
+    new Set([
+      ...porcelain.paths,
+      ...parseNulSeparatedPaths(diffTreeRes),
+      ...parseNulSeparatedPaths(diffCachedRes.stdout),
+      ...parseNulSeparatedPaths(committedDiffRes.stdout),
+    ]),
+  ).sort();
+  return {headSha, allChanged, dirtyWorkingTree: porcelain.dirty};
+}
+
+export interface ReadOnlyWorktreeIntegrity {
+  expectedSha: string;
+  actualSha: string;
+  shaMatches: boolean;
+  mutatedFiles: string[];
+  ok: boolean;
+}
+
+export async function verifyReadOnlyWorktreeIntegrity(params: {
+  worktreePath: string;
+  expectedSha: string;
+  verifiedLinks?: readonly string[];
+}): Promise<ReadOnlyWorktreeIntegrity> {
+  const expectedSha = requireCommitSha(params.expectedSha);
+  const {headSha: actualSha, allChanged: mutatedFiles} =
+    await readWorktreeState(params.worktreePath, expectedSha, params.verifiedLinks);
+  const shaMatches = actualSha === expectedSha;
+  return {expectedSha, actualSha, shaMatches, mutatedFiles, ok: shaMatches && mutatedFiles.length === 0};
+}
+
 export interface WorktreeInspectionResult {
   changedFiles: string[];
   scopeViolations: string[];
@@ -310,31 +429,7 @@ export async function inspectWorktreeChanges(params: {
   verifiedLinks?: readonly string[];
 }): Promise<WorktreeInspectionResult> {
   const {worktreePath, baseSha, allowedPaths} = params;
-  const [statusRes, diffTreeRes, diffCachedRes, headRes] = await Promise.all([
-    // Git on Windows can descend into junctions even with a directory-only
-    // ignore rule. Limit untracked discovery, but keep every diff unrestricted.
-    runGit(worktreePath, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.',
-      ...(params.verifiedLinks ?? []).map(name => `:(exclude,top,literal)${name}`)]),
-    runGit(worktreePath, ['diff', '--name-only', '-z', baseSha]),
-    runGit(worktreePath, ['diff', '--cached', '--name-only', '-z', baseSha]),
-    runGit(worktreePath, ['rev-parse', 'HEAD']),
-  ]);
-
-  const headSha = headRes.stdout.trim().toLowerCase();
-  const committedDiffRes =
-    headSha && headSha !== baseSha
-      ? await runGit(worktreePath, ['diff', '--name-only', '-z', `${baseSha}..HEAD`])
-      : {stdout: ''};
-
-  const porcelain = parsePorcelainZPaths(statusRes.stdout);
-  const allChanged = Array.from(
-    new Set([
-      ...porcelain.paths,
-      ...parseNulSeparatedPaths(diffTreeRes.stdout),
-      ...parseNulSeparatedPaths(diffCachedRes.stdout),
-      ...parseNulSeparatedPaths(committedDiffRes.stdout),
-    ]),
-  ).sort();
+  const {headSha, allChanged, dirtyWorkingTree} = await readWorktreeState(worktreePath, baseSha, params.verifiedLinks);
 
   const violations = new Set<string>();
   for (const linked of params.verifiedLinks ?? []) {
@@ -369,7 +464,7 @@ export async function inspectWorktreeChanges(params: {
   return {
     changedFiles: allChanged,
     scopeViolations: Array.from(violations).sort(),
-    dirtyWorkingTree: porcelain.dirty,
+    dirtyWorkingTree,
     headSha,
     diffStat: diffStat.slice(0, 4000),
   };
@@ -416,6 +511,111 @@ function appendBounded(current: string, chunk: string, limit: number): string {
   return current + chunk.slice(0, limit - current.length);
 }
 
+export interface HostWhitespaceCheckResult {
+  ok: boolean;
+  output: string;
+  durationMs: number;
+}
+
+const MAX_WHITESPACE_OUTPUT_BYTES = 16 * 1024;
+const MAX_UNTRACKED_TEXT_BYTES = 4 * 1024 * 1024;
+
+async function checkUntrackedWhitespace(root: string, rel: string): Promise<string> {
+  const file = path.resolve(root, rel);
+  if (!isWithinStorageRoot(root, file)) throw new Error('Untracked path escapes worktree');
+  assertNoReparseInChain(path.dirname(file));
+  const stat = await fs.promises.lstat(file);
+  if (!stat.isFile() || stat.size > MAX_UNTRACKED_TEXT_BYTES) return '';
+  const data = await fs.promises.readFile(file);
+  if (data.subarray(0, 8192).includes(0)) return '';
+
+  const text = data.toString('utf8');
+  let output = '';
+  let crlf: boolean | undefined;
+  let mixed = false;
+  let start = 0;
+  for (let n = 1; start < text.length && output.length < MAX_WHITESPACE_OUTPUT_BYTES; n++) {
+    const lf = text.indexOf('\n', start);
+    const hasCR = lf > start && text[lf - 1] === '\r';
+    const end = lf < 0 ? text.length : lf;
+    const line = text.slice(start, hasCR ? end - 1 : end);
+    if (/[ \t]\r?$/.test(line)) output += `${rel}:${n}: trailing whitespace.\n`;
+    if (/^(?:<{7}|={7}|>{7})(?: |$)/.test(line)) output += `${rel}:${n}: leftover conflict marker.\n`;
+    if (lf < 0) break;
+    if (crlf !== undefined && crlf !== hasCR && !mixed) {
+      output += `${rel}:${n}: mixed CRLF/LF line endings.\n`;
+      mixed = true;
+    }
+    crlf = hasCR;
+    start = lf + 1;
+  }
+  return output;
+}
+
+function gitDiagnostic(error: unknown): string {
+  const {stdout, stderr} = error as {stdout?: string; stderr?: string};
+  return [stdout, stderr].filter(Boolean).join('\n') || String(error);
+}
+
+// Windows owns the worktree's .git pointer, even for jobs running in WSL.
+export async function runHostWhitespaceCheck(params: {
+  worktreePath: string;
+  baseSha: string;
+  verifiedLinks?: readonly string[];
+}): Promise<HostWhitespaceCheckResult> {
+  const started = Date.now();
+  const {worktreePath, verifiedLinks} = params;
+  const baseSha = requireCommitSha(params.baseSha);
+  let output = '';
+  let ok = true;
+  try {
+    await runGit(worktreePath, [...READ_ONLY_DIFF, '--check', baseSha, ...worktreePathspec(verifiedLinks)]);
+  } catch (error) {
+    ok = false;
+    output = gitDiagnostic(error) + '\n';
+  }
+  try {
+    const {untracked} = await readWorktreeStatus(worktreePath, verifiedLinks);
+    for (const rel of untracked) {
+      if (output.length >= MAX_WHITESPACE_OUTPUT_BYTES) break;
+      const issues = await checkUntrackedWhitespace(worktreePath, rel);
+      if (issues) {
+        ok = false;
+        output += issues;
+      }
+    }
+  } catch (error) {
+    ok = false;
+    output += gitDiagnostic(error);
+  }
+  const bytes = Buffer.from(redactWorkerSecrets(output.trimEnd()));
+  // Avoid splitting a multibyte character at the byte limit.
+  output = new TextDecoder().decode(bytes.subarray(0, MAX_WHITESPACE_OUTPUT_BYTES), {stream: true});
+  return {ok, output, durationMs: Date.now() - started};
+}
+
+// Callers using buildIsolatedWorkerEnv already own their cache. Standalone
+// verification gets a private temporary directory for the life of the command.
+function prepareVerifyPycache(cwd: string, env: NodeJS.ProcessEnv) {
+  const root = fs.realpathSync(cwd);
+  const configured = env.PYTHONPYCACHEPREFIX ?? (process.platform === 'win32'
+    ? Object.entries(env).find(([key]) => key.toUpperCase() === 'PYTHONPYCACHEPREFIX')?.[1] : undefined);
+  if (configured && path.isAbsolute(configured) &&
+      !isWithinStorageRoot(cwd, configured) && !isWithinStorageRoot(root, configured)) {
+    if (!fs.existsSync(configured)) assertNoReparseInChain(configured);
+    fs.mkdirSync(configured, {recursive: true});
+    if (!isWithinStorageRoot(root, fs.realpathSync(configured))) return {dir: configured, temporary: false};
+  }
+  for (const dir of [env.TMPDIR, env.TEMP, env.TMP, os.tmpdir()]) {
+    if (!dir || !path.isAbsolute(dir) || !fs.existsSync(dir)) continue;
+    const base = fs.realpathSync(dir);
+    if (!isWithinStorageRoot(root, base)) {
+      return {dir: fs.mkdtempSync(path.join(base, 'worker-verify-pycache-')), temporary: true};
+    }
+  }
+  throw new Error('Verification requires a temporary directory outside the worktree');
+}
+
 /**
  * Executes an optional per-worker `verifyCommand` inside the isolated worktree with strict
  * timeout, sanitized env, AbortSignal cancellation, and full process-tree kill.
@@ -427,6 +627,7 @@ export async function runWorkerVerifyCommand(params: {
   command: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
+  extraEnv?: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal;
   onChild?: (child: ChildProcess | null) => void;
@@ -434,10 +635,13 @@ export async function runWorkerVerifyCommand(params: {
   const started = Date.now();
   const timeoutMs = Math.max(5_000, params.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
 
-  const normalizedVerifyEnv = applyNonInteractiveGitEnv({...params.env}, {preserveExisting: true});
+  const normalizedVerifyEnv = {...params.env};
+  assignWorkerEnv(normalizedVerifyEnv, safeWorkerExtraEnv(params.extraEnv));
+  applyNonInteractiveGitEnv(normalizedVerifyEnv, {preserveExisting: true});
   if (params.wslDistro) {
     return runWslVerify({
       workerId: params.workerId ?? '', wslDistro: params.wslDistro, command: params.command, cwd: params.cwd,
+      extraEnv: params.extraEnv,
       timeoutMs, signal: params.signal ?? new AbortController().signal, onChild: params.onChild ?? (() => {}),
       gitEnv: {
         GIT_TERMINAL_PROMPT: normalizedVerifyEnv.GIT_TERMINAL_PROMPT,
@@ -464,6 +668,12 @@ export async function runWorkerVerifyCommand(params: {
     process.platform === 'win32'
       ? ['-NoProfile', '-NonInteractive', '-Command', params.command]
       : ['-c', params.command];
+
+  const cache = prepareVerifyPycache(params.cwd, normalizedVerifyEnv);
+  assignWorkerEnv(normalizedVerifyEnv, {
+    PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONPYCACHEPREFIX: cache.dir,
+  });
 
   return await new Promise<WorkerVerifyResult>((resolve, reject) => {
     let stdout = '';
@@ -549,5 +759,7 @@ export async function runWorkerVerifyCommand(params: {
     child.on('close', (code, sig) => {
       finish(code, sig);
     });
+  }).finally(() => {
+    if (cache.temporary) fs.rmSync(cache.dir, {recursive: true, force: true});
   });
 }

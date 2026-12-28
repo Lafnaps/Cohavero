@@ -61,6 +61,8 @@ export interface NormalizedWorkerPoolSettings {
   toolIdleTimeoutSeconds: number;
   spawnJitterMinMs: number;
   spawnJitterMaxMs: number;
+  defaults?: WorkerPoolConfig['defaults'];
+  projectDefaults?: WorkerPoolConfig['projectDefaults'];
   profiles: Record<string, WorkerPoolProfileConfig>;
   disallowedProfiles: string[];
 }
@@ -180,6 +182,8 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
     toolIdleTimeoutSeconds: raw?.toolIdleTimeoutSeconds ?? Math.max(idleTimeoutSeconds, DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS),
     spawnJitterMinMs: raw?.spawnJitterMinMs ?? DEFAULT_SPAWN_JITTER_MIN_MS,
     spawnJitterMaxMs: raw?.spawnJitterMaxMs ?? DEFAULT_SPAWN_JITTER_MAX_MS,
+    ...(raw?.defaults !== undefined && { defaults: structuredClone(raw.defaults) }),
+    ...(raw?.projectDefaults !== undefined && { projectDefaults: structuredClone(raw.projectDefaults) }),
     profiles,
     disallowedProfiles,
   };
@@ -499,6 +503,10 @@ export async function applyWorkerPoolSettingsUpdate(
     normalizedWorkerPool.allowedWorktreeLinkDirs = source.allowedWorktreeLinkDirs;
     if (requested.allowedWslDistros === undefined) normalizedWorkerPool.allowedWslDistros = source.allowedWslDistros;
     if (requested.wslCodexPath === undefined) normalizedWorkerPool.wslCodexPath = source.wslCodexPath;
+    if (requested.defaults === undefined && source.defaults !== undefined) normalizedWorkerPool.defaults = source.defaults;
+    if (requested.projectDefaults === undefined && source.projectDefaults !== undefined) {
+      normalizedWorkerPool.projectDefaults = source.projectDefaults;
+    }
   }
 
   const configFile = getLoadedConfigFile(deps.cfg);
@@ -604,7 +612,9 @@ export async function applyWorkerPoolSettingsUpdate(
               );
             }
 
-            preserveHostSettings(liveObj.workerPool);
+            // Use the startup parser's field order and normalized values for the
+            // live digest, including defaults edited directly in config.json.
+            preserveHostSettings(liveObj.workerPool === undefined ? undefined : validateWorkerPoolConfig(liveObj.workerPool));
             liveObj.auditMaxConcurrentGlobal = validatedAuditMax;
             liveObj.workerPool = normalizedWorkerPool;
 

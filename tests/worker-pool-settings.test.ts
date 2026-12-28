@@ -1987,6 +1987,96 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
   }
 });
 
+test('Tools saves preserve independently edited disk defaults after a CAS reload and restart', async (t) => {
+  const root = makeTempDir('pool-defaults-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { cfg, configPath } = createDiskBackedConfig(root, {
+    workerPool: {
+      enabled: true, defaults: { model: 'old' }, projectDefaults: { old: { effort: 'low' } },
+    },
+  });
+  const deps = { cfg, allProfiles: () => [] };
+  const get = () => readWorkerPoolSettingsSnapshot(deps);
+  const previous = get();
+  const defaults = {
+    checkWhitespace: true, env: { CI: '1' },
+    roleDefaults: { arch: { idleTimeoutSeconds: 700, effort: 'xhigh' } },
+  };
+  const projectDefaults = {
+    alpha: { model: 'new', roleDefaults: { code: { linkIgnoredDirs: ['deps'], env: { MODE: 'build' } } } },
+  };
+  const disk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  disk.workerPool = { enabled: true, defaults, projectDefaults };
+  fs.writeFileSync(configPath, JSON.stringify(disk));
+  const submit = (expectedConfigSha256: string, patch = {}) => applyWorkerPoolSettingsUpdate(deps, {
+    expectedConfigSha256, auditMaxConcurrentGlobal: 3,
+    workerPool: { enabled: true, defaultTimeoutSeconds: 1200, profiles: {}, ...patch },
+  });
+  await assert.rejects(submit(previous.configSha256), { status: 409, code: 'CONFIG_CAS_CONFLICT' });
+  const changed = get();
+  assert.equal(changed.diskDiffersFromLive, true);
+  assert.deepEqual(changed.diskSettings?.workerPool.defaults, defaults);
+  assert.deepEqual(changed.diskSettings?.workerPool.projectDefaults, projectDefaults);
+  await assert.rejects(submit(changed.configSha256, { defaults: { roleDefaults: { arch: { unknown: true } } } }),
+    { status: 400, code: 'WORKER_POOL_SETTINGS_INVALID' });
+  assert.equal(get().configSha256, changed.configSha256);
+  const saved = await submit(changed.configSha256);
+  assert.equal(saved.persisted, true);
+  assert.equal(saved.settings.diskDiffersFromLive, false);
+  for (const pool of [saved.settings.workerPool, cfg.workerPool, JSON.parse(fs.readFileSync(configPath, 'utf8')).workerPool,
+    loadConfigFromPath(configPath).workerPool]) {
+    assert.deepEqual(pool.defaults, defaults);
+    assert.deepEqual(pool.projectDefaults, projectDefaults);
+    assert.equal(pool.defaultTimeoutSeconds, 1200);
+  }
+  saved.settings.workerPool.defaults!.env!.CI = 'changed';
+  saved.settings.workerPool.projectDefaults!.alpha.roleDefaults!.code!.linkIgnoredDirs!.push('other');
+  assert.deepEqual(cfg.workerPool?.defaults, defaults);
+  assert.deepEqual(cfg.workerPool?.projectDefaults, projectDefaults);
+
+  const replaced = await submit(get().configSha256, { defaults: {} });
+  assert.deepEqual(replaced.settings.workerPool.defaults, {});
+  assert.deepEqual(replaced.settings.workerPool.projectDefaults, projectDefaults);
+  await submit(get().configSha256, { projectDefaults: {} });
+  assert.deepEqual(loadConfigFromPath(configPath).workerPool?.projectDefaults, {});
+});
+
+test('in-memory Tools saves preserve defaults and legacy settings keep their exact digest and shape', async () => {
+  const cfg = { testMode: true, workerPool: { enabled: true } } as Config;
+  const deps = { cfg, allProfiles: () => [] };
+  const get = () => readWorkerPoolSettingsSnapshot(deps);
+  const legacy = {
+    enabled: true, useEphemeralScratch: true, allowedWorktreeLinkDirs: [], allowedWslDistros: [],
+    wslCodexPath: '/usr/local/bin/codex', maxConcurrentGlobal: 12, defaultTimeoutSeconds: 900,
+    idleTimeoutSeconds: 240, toolIdleTimeoutSeconds: 480, spawnJitterMinMs: 1000, spawnJitterMaxMs: 3000,
+    profiles: {}, disallowedProfiles: [],
+  };
+  const digest = createHash('sha256').update(JSON.stringify({ workerPool: legacy, auditMaxConcurrentGlobal: 4 })).digest('hex');
+  assert.deepEqual(get().workerPool, legacy);
+  assert.equal(get().configSha256, 'inmem:' + digest);
+  const submit = (expectedConfigSha256: string) => applyWorkerPoolSettingsUpdate(deps, {
+    expectedConfigSha256, workerPool: { enabled: false }, auditMaxConcurrentGlobal: 4,
+  });
+  await submit(get().configSha256);
+  assert.equal(Object.hasOwn(cfg.workerPool!, 'defaults'), false);
+  assert.equal(Object.hasOwn(cfg.workerPool!, 'projectDefaults'), false);
+  const original = get();
+  const defaults = { roleDefaults: { audit: { effort: 'high' } } };
+  const projectDefaults = { beta: { env: { MODE: 'test' } } };
+  cfg.workerPool!.defaults = defaults;
+  const platform = get();
+  assert.notEqual(platform.configSha256, original.configSha256);
+  cfg.workerPool!.projectDefaults = projectDefaults;
+  assert.notEqual(get().configSha256, platform.configSha256);
+  await assert.rejects(submit(platform.configSha256), { status: 409, code: 'CONFIG_CAS_CONFLICT' });
+  const saved = await submit(get().configSha256);
+  assert.equal(saved.persisted, false);
+  assert.deepEqual(saved.settings.workerPool.defaults, defaults);
+  assert.deepEqual(saved.settings.workerPool.projectDefaults, projectDefaults);
+  assert.notEqual(saved.settings.workerPool.defaults?.roleDefaults?.audit, cfg.workerPool?.defaults?.roleDefaults?.audit);
+  assert.notEqual(saved.settings.workerPool.projectDefaults?.beta.env, cfg.workerPool?.projectDefaults?.beta.env);
+});
+
 test('WSL host settings survive Tools saves, including a CAS reload and an explicit allowlist reset', async () => {
   const root = makeTempDir('pool-host-');
   try {
@@ -2035,7 +2125,10 @@ test('Tools respects deletion of the entire on-disk worker pool after a CAS relo
   const root = makeTempDir('pool-reset-');
   try {
     const {cfg, configPath} = createDiskBackedConfig(root, {
-      workerPool: {enabled: false, allowedWorktreeLinkDirs: ['deps'], allowedWslDistros: ['dev'], wslCodexPath: '/opt/tools/codex'},
+      workerPool: {
+        enabled: false, allowedWorktreeLinkDirs: ['deps'], allowedWslDistros: ['dev'], wslCodexPath: '/opt/tools/codex',
+        defaults: { effort: 'high' }, projectDefaults: { alpha: { checkWhitespace: true } },
+      },
     });
     const deps = {cfg, allProfiles: () => []};
     const disk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
@@ -2055,6 +2148,8 @@ test('Tools respects deletion of the entire on-disk worker pool after a CAS relo
       assert.deepEqual(current.workerPool.allowedWslDistros, []);
       assert.equal(current.workerPool.wslCodexPath, '/usr/local/bin/codex');
       assert.equal(current.workerPool.maxConcurrentGlobal, 2);
+      assert.equal(Object.hasOwn(current.workerPool, 'defaults'), false);
+      assert.equal(Object.hasOwn(current.workerPool, 'projectDefaults'), false);
     }
     assert.equal(readWorkerPoolSettingsSnapshot(deps).diskDiffersFromLive, false);
   } finally { fs.rmSync(root, {recursive: true, force: true}); }

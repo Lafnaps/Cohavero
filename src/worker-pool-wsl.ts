@@ -8,6 +8,41 @@ import type {WorkerEngineExecInput, WorkerEngineExecOutput} from './worker-pool-
 import {DEFAULT_WSL_CODEX_PATH, isWslDistro, redactWorkerSecrets, type WorkerLiveTelemetry, type WorkerVerifyResult} from './worker-pool-schema.ts';
 import {sanitizeTelemetryLabel} from './worker-stream-telemetry.ts';
 
+// Keep the host, WSL job header and independent Linux validation on one policy.
+const envKeyPattern = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const forbiddenEnvKeys = new Set([
+  '__PROTO__', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'PATH', 'WSLENV',
+  'USER', 'LOGNAME', 'SHELL', 'LANG', 'PYTHONUTF8', 'PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX',
+  'PYTHONIOENCODING', 'AW_TASK_PROXY_TOKEN', 'CODEX_HOME', 'CODEX_SQLITE_HOME', 'CLAUDE_CONFIG_DIR',
+  'GEMINI_CLI_HOME', 'ANTIGRAVITY_CLI_HOME', 'GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'NODE_OPTIONS',
+  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'OPENSSL_CONF', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY',
+  'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH', 'GIT_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE',
+  'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_EXEC_PATH',
+  'PYTHONHOME', 'PYTHONPATH', 'NODE_PATH', 'LD_AUDIT', 'BASH_ENV', 'ENV', 'COMSPEC', 'SYSTEMROOT',
+  'WINDIR', 'PATHEXT', 'PSMODULEPATH', 'NPM_CONFIG_OFFLINE', 'NPM_CONFIG_AUDIT',
+]);
+const forbiddenEnvPrefixes = ['COHAVERO_', 'CLAUDE_CODE_', 'DYLD_', 'SSL_CERT_', 'GIT_CONFIG_'];
+
+export function safeWorkerExtraEnv(extraEnv?: Record<string, string>): Record<string, string> {
+  if (!extraEnv || typeof extraEnv !== 'object' || Array.isArray(extraEnv)) return {};
+  return Object.fromEntries(Object.entries(extraEnv).filter(([key, value]) => {
+    const upper = key.toUpperCase();
+    return envKeyPattern.test(key) && typeof value === 'string' && !value.includes('\0') &&
+      !forbiddenEnvKeys.has(upper) && !forbiddenEnvPrefixes.some(prefix => upper.startsWith(prefix));
+  }));
+}
+
+export function assignWorkerEnv(env: NodeJS.ProcessEnv, values: Record<string, string>) {
+  for (const [key, value] of Object.entries(values)) {
+    // On Windows spawn keeps only the first case variant in lexicographic order.
+    if (process.platform === 'win32') {
+      const upper = key.toUpperCase();
+      for (const old of Object.keys(env)) if (old.toUpperCase() === upper) delete env[old];
+    }
+    env[key] = value;
+  }
+}
+
 export function winPathToWslPath(value: string): string {
   if (typeof value !== 'string' || !/^[A-Za-z]:[\\/]/.test(value) || /[\x00-\x1f\x7f:]/.test(value.slice(2))) {
     throw new Error('WSL requires a local absolute Windows path');
@@ -227,6 +262,37 @@ class CodexStream:
         self.flush()
 `;
 
+export const wslWorkerEnvScript = String.raw`
+import re
+
+def worker_env(job, home, tmp, sqlite, user):
+    pycache = tmp + '/pycache'
+    os.mkdir(pycache, 0o700)
+    env = {}
+    extra = job.get('extra_env')
+    if isinstance(extra, dict):
+        forbidden = set(${JSON.stringify([...forbiddenEnvKeys])})
+        prefixes = tuple(${JSON.stringify(forbiddenEnvPrefixes)})
+        for k, v in extra.items():
+            if (isinstance(k, str) and re.fullmatch(r'${envKeyPattern.source}', k)
+                    and isinstance(v, str) and '\x00' not in v
+                    and k.upper() not in forbidden and not k.upper().startswith(prefixes)):
+                env[k] = v
+    env.update(HOME=home, USER=user, LOGNAME=user, SHELL='/bin/bash', TMPDIR=tmp, TEMP=tmp, TMP=tmp,
+               PATH='/usr/local/bin:/usr/bin:/bin', LANG='C.UTF-8', PYTHONUTF8='1',
+               PYTHONDONTWRITEBYTECODE='1', PYTHONPYCACHEPREFIX=pycache,
+               GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never')
+    if 'command' not in job:
+        env.update(CODEX_HOME=home, CODEX_SQLITE_HOME=sqlite)
+    git_env = job.get('git_env')
+    if isinstance(git_env, dict):
+        for k in ('GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE'):
+            v = git_env.get(k)
+            if isinstance(v, str) and v.strip():
+                env[k] = v
+    return env
+`;
+
 // A fixed Linux supervisor owns the private directory and the process group.
 // No job data in shell arguments. EOF on the control pipe also covers manager exit.
 const supervisor = String.raw`
@@ -278,6 +344,7 @@ def stop(p):
 
 ${wslCleanupScript}
 ${wslCodexStreamScript}
+${wslWorkerEnvScript}
 
 def read_output(out):
     try:
@@ -293,19 +360,11 @@ def read_output(out):
 def run():
     for d in (home,tmp,sqlite): os.mkdir(d,0o700)
     user = pwd.getpwuid(os.getuid()).pw_name
-    env = dict(os.environ, HOME=home, USER=user, LOGNAME=user, SHELL='/bin/bash', TMPDIR=tmp, TEMP=tmp, TMP=tmp,
-               GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never')
-    git_env = job.get('git_env')
-    if isinstance(git_env, dict):
-        for k in ('GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE'):
-            v = git_env.get(k)
-            if isinstance(v, str) and v.strip():
-                env[k] = v
+    env = worker_env(job, home, tmp, sqlite, user)
     out = base + '/result'
     if verify:
         args = ['/bin/bash','-lc',job['command']]
     else:
-        env.update(CODEX_HOME=home, CODEX_SQLITE_HOME=sqlite)
         with os.fdopen(os.open(home+'/auth.json', os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o400),'wb') as f:
             if f.write(pipe.read(job['size'])) != job['size']: raise EOFError()
         args = [job['bin'],'exec','--json','--ephemeral','--ignore-user-config','--ignore-rules',
@@ -355,7 +414,7 @@ finally:
 emit('receipt', result)
 `;
 
-type Launch = Pick<WorkerEngineExecInput, 'workerId' | 'cwd' | 'timeoutMs' | 'signal' | 'onChild' | 'onTelemetry'>;
+type Launch = Pick<WorkerEngineExecInput, 'workerId' | 'cwd' | 'timeoutMs' | 'signal' | 'onChild' | 'onTelemetry' | 'extraEnv'>;
 type Launcher = (file: string, args: string[], options: {env: NodeJS.ProcessEnv; windowsHide: boolean}) => ChildProcess;
 const bootstrap = "import base64;exec(base64.b64decode('" + Buffer.from(supervisor).toString('base64') + "'))";
 
@@ -403,7 +462,8 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
   const args = ['-d', distro, '--', '/usr/bin/env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin',
     'LANG=C.UTF-8', 'PYTHONUTF8=1', '/usr/bin/python3', '-I', '-X', 'utf8', '-c', bootstrap];
   const header = JSON.stringify({id: input.workerId, cwd: winPathToWslPath(input.cwd),
-    ms: input.timeoutMs, size: auth?.length, ...job}) + '\n';
+    ms: input.timeoutMs, size: auth?.length, ...job,
+    extra_env: input.extraEnv && safeWorkerExtraEnv(input.extraEnv)}) + '\n';
   const env: NodeJS.ProcessEnv = {WSLENV: ''};
   for (const key of ['SystemRoot', 'USERPROFILE', 'LOCALAPPDATA', 'PATH']) env[key] = process.env[key];
   const result: WorkerEngineExecOutput = {

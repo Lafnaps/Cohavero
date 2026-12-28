@@ -17,6 +17,11 @@ import {
   DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
   DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
 } from './worker-pool-schema.ts';
+import {
+  validateProjectDefaultsMap,
+  validateWorkerScopedDefaults,
+  type WorkerScopedDefaultsConfig,
+} from './worker-pool-defaults.ts';
 export interface BackupNativeSource {
   hostId: string;
   installationId: string;
@@ -50,6 +55,8 @@ export interface WorkerPoolConfig {
   toolIdleTimeoutSeconds?: number;
   spawnJitterMinMs?: number;
   spawnJitterMaxMs?: number;
+  defaults?: WorkerScopedDefaultsConfig;
+  projectDefaults?: Record<string, WorkerScopedDefaultsConfig>;
   profiles?: Record<string, WorkerPoolProfileConfig>;
   disallowedProfiles?: string[];
 }
@@ -193,6 +200,8 @@ const WORKER_POOL_ALLOWED_KEYS = new Set([
   'toolIdleTimeoutSeconds',
   'spawnJitterMinMs',
   'spawnJitterMaxMs',
+  'defaults',
+  'projectDefaults',
   'profiles',
   'disallowedProfiles',
 ]);
@@ -391,6 +400,12 @@ export function validateWorkerPoolConfig(
     ...(wp.toolIdleTimeoutSeconds !== undefined && { toolIdleTimeoutSeconds: wp.toolIdleTimeoutSeconds }),
     ...(wp.spawnJitterMinMs !== undefined ? { spawnJitterMinMs: wp.spawnJitterMinMs } : {}),
     ...(wp.spawnJitterMaxMs !== undefined ? { spawnJitterMaxMs: wp.spawnJitterMaxMs } : {}),
+    ...(wp.defaults !== undefined && {
+      defaults: validateWorkerScopedDefaults(wp.defaults, 'workerPool.defaults', { strictUnknownKeys }),
+    }),
+    ...(wp.projectDefaults !== undefined && {
+      projectDefaults: validateProjectDefaultsMap(wp.projectDefaults, { strictUnknownKeys }),
+    }),
     ...(normalizedProfiles !== undefined ? { profiles: normalizedProfiles } : {}),
     ...(normalizedDisallowed !== undefined ? { disallowedProfiles: normalizedDisallowed } : {}),
   };
