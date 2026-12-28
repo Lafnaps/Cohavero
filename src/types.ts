@@ -385,6 +385,9 @@ export interface Agent {
   send(message: Message, attachments: Attachment[]): Promise<string>;
   interrupt(expectedTurnId?: string): Promise<void>;
   close(): Promise<void>;
-  read?(options?: { uncertainMessages?: Message[] }): Promise<any>;
+  read?(options?: {
+    uncertainMessages?: Message[];
+    attachmentsByMessageId?: ReadonlyMap<string, readonly Attachment[]>;
+  }): Promise<any>;
   quiescent?(): Promise<any>;
 }

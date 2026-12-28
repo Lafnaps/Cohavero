@@ -3,15 +3,23 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import React from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {
   extractGeminiUserRequestText,
+  matchesGeminiUserRequestText,
   readGeminiTranscriptTurns,
   resolveSafeGeminiTranscriptFile,
 } from '../src/gemini-transcript.ts';
+import {
+  expectedGeminiAttachmentPath,
+  formatGeminiAttachmentNote,
+  GEMINI_IMAGE_BYTES,
+  geminiPromptContent,
+} from '../src/gemini-content.ts';
+import {materializeAttachment, materializedAttachmentPath} from '../src/attachment-storage.ts';
 import {GeminiAgent} from '../src/gemini.ts';
 import {findMessageTurn, hasUnfinishedTools} from '../src/native-history.ts';
 import {taskInstructions} from '../src/task.ts';
@@ -938,4 +946,725 @@ test('G167-12: Start-WorkspaceMaintenance.ps1 wraps pwsh in conhost.exe --headle
     captured.Argument,
     /^--headless "[^"]*pwsh\.exe" -NoProfile -NonInteractive -WindowStyle Hidden -File "[^"]*Invoke-WorkspaceMaintenance\.ps1" -LaunchFile "/i,
   );
+});
+
+test('G167-13: matchesGeminiUserRequestText and readGeminiTranscriptTurns match non-image attachments (direct, storage-materialized, mixed, file-only) and fail closed on mismatch', async (t) => {
+  const {root} = makeFixtureRoot(t);
+  const profilePath = path.join(root, '.gemini');
+  const attDir = path.join(root, 'attachments', 'att-1');
+  fs.mkdirSync(attDir, {recursive: true});
+
+  const bodyA = Buffer.from('audit report alpha\n', 'utf8');
+  const shaA = createHash('sha256').update(bodyA).digest('hex');
+  const fileA = path.join(attDir, 'worker-audit-r2.txt');
+  fs.writeFileSync(fileA, bodyA);
+  const attA: any = {
+    id: 'att-a',
+    name: 'worker-audit-r2.txt',
+    path: fileA,
+    mime: 'text/plain; charset=utf-8',
+    size: bodyA.length,
+    sha256: shaA,
+    createdAt: '2026-12-28T13:11:24.000Z',
+  };
+
+  const bodyB = Buffer.from('audit report beta\n', 'utf8');
+  const shaB = createHash('sha256').update(bodyB).digest('hex');
+  const fileB = path.join(attDir, 'worker-audit-beta.txt');
+  fs.writeFileSync(fileB, bodyB);
+  const attB: any = {
+    id: 'att-b',
+    name: 'worker-audit-beta.txt',
+    path: fileB,
+    mime: 'text/plain; charset=utf-8',
+    size: bodyB.length,
+    sha256: shaB,
+    createdAt: '2026-12-28T13:11:24.000Z',
+  };
+
+  // Minimal valid 1x1 PNG for mixed image + non-image test
+  const pngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+    'hex',
+  );
+  const shaImg = createHash('sha256').update(pngBytes).digest('hex');
+  const fileImg = path.join(attDir, 'shot.png');
+  fs.writeFileSync(fileImg, pngBytes);
+  const attImg: any = {
+    id: 'att-img',
+    name: 'shot.png',
+    path: fileImg,
+    mime: 'image/png',
+    size: pngBytes.length,
+    sha256: shaImg,
+    createdAt: '2026-12-28T13:11:24.000Z',
+  };
+
+  // (a) Parity with actual geminiPromptContent output for text + non-image + image
+  const msgMixed: any = {
+    ...makeMessage(randomUUID(), 'Worker batch finished.\n', '2026-12-28T13:11:24.541Z'),
+    attachments: [attImg.id, attA.id],
+  };
+  const promptBlocks = await geminiPromptContent(msgMixed, [attImg, attA], true);
+  const sentText = (promptBlocks[0] as {type: 'text'; text: string}).text;
+  const unwrapped = extractGeminiUserRequestText(
+    `<USER_REQUEST>\n${sentText}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-28T17:11:24+04:00.\n</ADDITIONAL_METADATA>`,
+  )!;
+  assert.equal(matchesGeminiUserRequestText(unwrapped, msgMixed, [attImg, attA]), true);
+  // Bare message text without attachment footer MUST fail closed
+  assert.equal(matchesGeminiUserRequestText('Worker batch finished.', msgMixed, [attImg, attA]), false);
+  // Missing or mismatched attachment metadata MUST fail closed
+  assert.equal(matchesGeminiUserRequestText(unwrapped, msgMixed, undefined), false);
+  assert.equal(matchesGeminiUserRequestText(unwrapped, msgMixed, [attImg, attB]), false);
+  assert.equal(matchesGeminiUserRequestText(unwrapped, msgMixed, [attA, attImg]), false);
+
+  // (b) File-only message (empty message.text + non-image attachment)
+  const msgFileOnly: any = {
+    ...makeMessage(randomUUID(), '', '2026-12-28T13:12:00.000Z'),
+    attachments: [attA.id, attB.id],
+  };
+  const fileOnlyBlocks = await geminiPromptContent(msgFileOnly, [attA, attB], false);
+  const fileOnlyUnwrapped = extractGeminiUserRequestText(
+    `<USER_REQUEST>\n${(fileOnlyBlocks[0] as {type: 'text'; text: string}).text}\n</USER_REQUEST>`,
+  )!;
+  assert.equal(matchesGeminiUserRequestText(fileOnlyUnwrapped, msgFileOnly, [attA, attB]), true);
+  assert.equal(matchesGeminiUserRequestText(fileOnlyUnwrapped, msgFileOnly, [attB, attA]), false);
+
+  // (c) Storage-backed attachment matches ONLY materialized .native-materialized/<sha256>.bin path
+  //     and validates SQLite storage descriptor identity (R1-03)
+  const storageAtt: any = {
+    ...attA,
+    storage: {
+      version: 4,
+      format: 'cohavero-sqlite',
+      database: path.join(root, 'content.sqlite'),
+      storeId: randomUUID(),
+      objectId: shaA,
+      logicalBytes: bodyA.length,
+      logicalSha256: shaA,
+    },
+  };
+  const expectedMatPath = expectedGeminiAttachmentPath(storageAtt);
+  assert.ok(expectedMatPath);
+  assert.equal(expectedMatPath, materializedAttachmentPath(storageAtt));
+  assert.match(expectedMatPath, new RegExp(`\\.native-materialized[\\\\/]${shaA}\\.bin$`));
+  const storageNote = formatGeminiAttachmentNote(storageAtt, expectedMatPath);
+  const provenanceNote = formatGeminiAttachmentNote(storageAtt, path.resolve(storageAtt.path));
+
+  // Provenance path for a storage-backed attachment MUST fail closed (R1-03)
+  const msgStorageCheck: any = {
+    ...makeMessage(randomUUID(), 'Worker batch demo-01 finished.', '2026-12-28T13:11:24.500Z'),
+    attachments: [storageAtt.id],
+  };
+  assert.equal(
+    matchesGeminiUserRequestText(`${msgStorageCheck.text}\n\n${storageNote}`, msgStorageCheck, [storageAtt]),
+    true,
+  );
+  assert.equal(
+    matchesGeminiUserRequestText(`${msgStorageCheck.text}\n\n${provenanceNote}`, msgStorageCheck, [storageAtt]),
+    false,
+  );
+  // Mismatched storage.objectId MUST fail closed even when logicalSha256 matches (R1-03)
+  const badObjectIdAtt = {
+    ...storageAtt,
+    storage: {...storageAtt.storage, objectId: shaB},
+  };
+  assert.equal(expectedGeminiAttachmentPath(badObjectIdAtt), null);
+  assert.equal(
+    matchesGeminiUserRequestText(`${msgStorageCheck.text}\n\n${storageNote}`, msgStorageCheck, [badObjectIdAtt]),
+    false,
+  );
+
+  // Two segments with identical base text but different attachment SHA-256: matches ONLY exact SHA-256!
+  const sid = randomUUID();
+  const msgId = randomUUID();
+  const baseText = 'Worker batch demo-01 finished.';
+  const noteB = formatGeminiAttachmentNote(attB, path.resolve(attB.path));
+  writeTranscript(profilePath, sid, [
+    userRecord(`${baseText}\n\n${noteB}`, '2026-12-28T13:11:24Z'),
+    {source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-28T13:11:25Z', content: 'Wrong turn B'},
+    userRecord(`${baseText}\n\n${storageNote}`, '2026-12-28T13:11:26Z'),
+    {source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-28T13:11:27Z', content: 'Exact turn A'},
+  ]);
+
+  const msgWithStorage: any = {
+    ...makeMessage(msgId, baseText, '2026-12-28T13:11:24.500Z'),
+    attachments: [storageAtt.id],
+  };
+  const res = readGeminiTranscriptTurns({path: profilePath}, sid, [msgWithStorage], {
+    attachmentsByMessageId: new Map([[msgId, [storageAtt]]]),
+  });
+  assert.equal(res.turns.length, 1);
+  assert.equal(res.turns[0].status, 'completed');
+  assert.equal(res.turns[0].items.find((i) => i.type === 'agentMessage')?.text, 'Exact turn A');
+
+  // Corrupt storage digest in attachment metadata fails closed
+  const corruptStorageAtt = {...storageAtt, storage: {...storageAtt.storage, logicalSha256: '0'.repeat(64)}};
+  const resCorrupt = readGeminiTranscriptTurns({path: profilePath}, sid, [msgWithStorage], {
+    attachmentsByMessageId: new Map([[msgId, [corruptStorageAtt]]]),
+  });
+  assert.equal(resCorrupt.turns.length, 0);
+  assert.equal(resCorrupt.reason, 'no_unambiguous_match');
+
+  // (d) Malformed attachment bindings and invalid image metadata fail closed (R1-04)
+  for (const badList of [null, undefined, 'att-a', {id: 'att-a'}, ['']]) {
+    assert.equal(
+      matchesGeminiUserRequestText('Plain request', {...makeMessage(randomUUID(), 'Plain request', '2026-12-28T13:11:24Z'), attachments: badList as any}),
+      false,
+    );
+  }
+  assert.equal(
+    matchesGeminiUserRequestText('Plain request', makeMessage(randomUUID(), 'Plain request', '2026-12-28T13:11:24Z'), [attA]),
+    false,
+  );
+  const msgImage: any = {
+    ...makeMessage(randomUUID(), 'Inspect image', '2026-12-28T13:11:24Z'),
+    attachments: [attImg.id],
+  };
+  assert.equal(matchesGeminiUserRequestText('Inspect image', msgImage, [attImg]), true);
+  // Unsupported image MIME, relative image path, and over-budget image (>20 MiB) fail closed
+  assert.equal(matchesGeminiUserRequestText('Inspect image', msgImage, [{...attImg, mime: 'image/gif'}]), false);
+  assert.equal(matchesGeminiUserRequestText('Inspect image', msgImage, [{...attImg, path: 'relative/shot.png'}]), false);
+  assert.equal(
+    matchesGeminiUserRequestText('Inspect image', msgImage, [{...attImg, size: GEMINI_IMAGE_BYTES + 1}]),
+    false,
+  );
+  // Empty text with image-only attachment stays rejected
+  assert.equal(
+    matchesGeminiUserRequestText('', {...msgImage, text: ''}, [attImg]),
+    false,
+  );
+
+  // Verify materializeAttachment direct fallback check
+  assert.equal(materializeAttachment(attA).path, attA.path);
+});
+
+test('G167-14: report-ID shortcut validates attachment bindings, truncated RUNNING records stay unfinished, and byte-limited tails fail closed on uniqueness (R1-05, R1-06, R1-07)', (t) => {
+  const {root} = makeFixtureRoot(t);
+  const profilePath = path.join(root, '.gemini');
+  const attDir = path.join(root, 'attachments', 'att-r1');
+  fs.mkdirSync(attDir, {recursive: true});
+
+  const bodyA = Buffer.from('report evidence alpha\n', 'utf8');
+  const shaA = createHash('sha256').update(bodyA).digest('hex');
+  const fileA = path.join(attDir, 'report-a.txt');
+  fs.writeFileSync(fileA, bodyA);
+  const attA: any = {
+    id: 'att-r1-a',
+    name: 'report-a.txt',
+    path: fileA,
+    mime: 'text/plain',
+    size: bodyA.length,
+    sha256: shaA,
+    createdAt: '2026-12-28T13:20:00.000Z',
+  };
+  const noteA = formatGeminiAttachmentNote(attA, path.resolve(fileA));
+
+  // (a) R1-05: Report-ID shortcut MUST validate attachment bindings and reject truncated/conflicting attachment USER_INPUT
+  const sidReport = randomUUID();
+  const msgReportId = randomUUID();
+  const reportTurnId = 'gemini-' + msgReportId;
+  const reportGeneric = {
+    source: 'MODEL',
+    type: 'GENERIC',
+    status: 'DONE',
+    created_at: '2026-12-28T13:20:05Z',
+    content:
+      'Created At: 2026-12-28T17:20:05+04:00\nCompleted At: 2026-12-28T17:20:05+04:00\n' +
+      JSON.stringify({recorded: true, finalAfterTurn: true, effectiveReport: {status: 'completed', summary: 'Done', turnId: reportTurnId}}),
+  };
+  const reportCall = {
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: '2026-12-28T13:20:04Z',
+    tool_calls: [{name: 'call_mcp_tool', args: {ServerName: '"agent_workspace"', ToolName: '"report_task"', Arguments: '{}'}}],
+    content: '',
+  };
+  const finalReply = {
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: '2026-12-28T13:20:06Z',
+    content: 'All done.',
+  };
+
+  // Truncated USER_INPUT with matching report_task turnId fails closed for attachment-bearing message
+  writeTranscript(profilePath, sidReport, [
+    {
+      source: 'USER',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-28T13:20:01Z',
+      truncated_fields: ['content'],
+      content: '<USER_REQUEST>\nCheck report...<truncated>',
+    },
+    reportCall,
+    reportGeneric,
+    finalReply,
+  ]);
+  const msgAttReport: any = {
+    ...makeMessage(msgReportId, 'Check report', '2026-12-28T13:20:00Z'),
+    attachments: [attA.id],
+  };
+  assert.equal(
+    readGeminiTranscriptTurns({path: profilePath}, sidReport, [msgAttReport]).turns.length,
+    0,
+  );
+  assert.equal(
+    readGeminiTranscriptTurns({path: profilePath}, sidReport, [msgAttReport], {
+      attachmentsByMessageId: new Map([[msgReportId, [attA]]]),
+    }).turns.length,
+    0,
+  );
+
+  // Full non-truncated USER_INPUT with matching report_task turnId:
+  // - fails closed when attachmentsByMessageId is omitted
+  // - fails closed when USER_INPUT has conflicting attachment text
+  // - succeeds when attachment bindings and USER_INPUT match
+  const sidReportFull = randomUUID();
+  writeTranscript(profilePath, sidReportFull, [
+    userRecord(`Check report\n\n${noteA}`, '2026-12-28T13:20:01Z'),
+    reportCall,
+    reportGeneric,
+    finalReply,
+  ]);
+  assert.equal(
+    readGeminiTranscriptTurns({path: profilePath}, sidReportFull, [msgAttReport]).turns.length,
+    0,
+  );
+  assert.equal(
+    readGeminiTranscriptTurns({path: profilePath}, sidReportFull, [{...msgAttReport, text: 'Different text'}], {
+      attachmentsByMessageId: new Map([[msgReportId, [attA]]]),
+    }).turns.length,
+    0,
+  );
+  const okReport = readGeminiTranscriptTurns({path: profilePath}, sidReportFull, [msgAttReport], {
+    attachmentsByMessageId: new Map([[msgReportId, [attA]]]),
+  });
+  assert.equal(okReport.turns.length, 1);
+  assert.equal(okReport.turns[0].status, 'completed');
+
+  // (b) R1-06: Truncated RUNNING generic record without parsable task ID stays interrupted/unfinished
+  const sidTruncRun = randomUUID();
+  const msgTruncRunId = randomUUID();
+  const msgTruncRun: any = {
+    ...makeMessage(msgTruncRunId, 'Run gate', '2026-12-28T13:25:00Z'),
+    attachments: [attA.id],
+  };
+  writeTranscript(profilePath, sidTruncRun, [
+    userRecord(`Run gate\n\n${noteA}`, '2026-12-28T13:25:00Z'),
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T13:25:01Z',
+      tool_calls: [{name: 'run_command', args: {CommandLine: '"git push"'}}],
+      content: '',
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: '2026-12-28T13:25:02Z',
+      truncated_fields: ['content'],
+      content: 'Created At: 2026-12-28T17:25:02+04:00\nTool is running as a background task...<truncated>',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T13:25:03Z',
+      content: 'Waiting for completion.',
+    },
+  ]);
+  const resTruncRun = readGeminiTranscriptTurns({path: profilePath}, sidTruncRun, [msgTruncRun], {
+    attachmentsByMessageId: new Map([[msgTruncRunId, [attA]]]),
+  });
+  assert.equal(resTruncRun.turns.length, 1);
+  assert.equal(resTruncRun.turns[0].status, 'interrupted');
+  assert.ok(
+    resTruncRun.turns[0].items.some((i) => i.type === 'toolCall' && i.status === 'inProgress'),
+    'Truncated RUNNING record must retain an inProgress toolCall so reconcile cannot mark it completed',
+  );
+
+  // Affirmative manage_task(list) showing 0 active tasks clears the unparsed RUNNING op
+  const sidCleared = randomUUID();
+  writeTranscript(profilePath, sidCleared, [
+    userRecord(`Run gate\n\n${noteA}`, '2026-12-28T13:25:00Z'),
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T13:25:01Z',
+      tool_calls: [{name: 'run_command', args: {CommandLine: '"git push"'}}],
+      content: '',
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: '2026-12-28T13:25:02Z',
+      truncated_fields: ['content'],
+      content: 'Created At: 2026-12-28T17:25:02+04:00\nTool is running...<truncated>',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T13:25:10Z',
+      tool_calls: [{name: 'manage_task', args: {Action: '"list"'}}],
+      content: '',
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-28T13:25:11Z',
+      content: 'No background tasks are currently running.',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T13:25:12Z',
+      content: 'Confirmed finished.',
+    },
+  ]);
+  const resCleared = readGeminiTranscriptTurns({path: profilePath}, sidCleared, [msgTruncRun], {
+    attachmentsByMessageId: new Map([[msgTruncRunId, [attA]]]),
+  });
+  assert.equal(resCleared.turns.length, 1);
+  assert.equal(resCleared.turns[0].status, 'completed');
+
+  // (c) R1-07: Byte-limited tail that does not cover the lookback window MUST refuse text-based recovery
+  const sidTail = randomUUID();
+  const msgTailId = randomUUID();
+  const msgTail: any = {
+    ...makeMessage(msgTailId, 'Duplicate attachment request', '2026-12-28T13:30:00Z'),
+    attachments: [attA.id],
+  };
+  const padding = 'x'.repeat(2048);
+  writeTranscript(profilePath, sidTail, [
+    userRecord(`Duplicate attachment request\n\n${noteA}`, '2026-12-28T13:30:01Z'),
+    {source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-28T13:30:02Z', content: padding},
+    userRecord(`Duplicate attachment request\n\n${noteA}`, '2026-12-28T13:30:10Z'),
+    {source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-28T13:30:11Z', content: 'Second reply'},
+  ]);
+  // Full read detects ambiguity and refuses
+  const fullTail = readGeminiTranscriptTurns({path: profilePath}, sidTail, [msgTail], {
+    attachmentsByMessageId: new Map([[msgTailId, [attA]]]),
+  });
+  assert.equal(fullTail.turns.length, 0);
+  assert.equal(fullTail.reason, 'no_unambiguous_match');
+  // Small maxTailBytes that hides the first duplicate MUST ALSO refuse (tail_window_incomplete)
+  const clippedTail = readGeminiTranscriptTurns({path: profilePath}, sidTail, [msgTail], {
+    attachmentsByMessageId: new Map([[msgTailId, [attA]]]),
+    maxTailBytes: 1200,
+    chunkBytes: 600,
+  });
+  assert.equal(clippedTail.turns.length, 0);
+  assert.equal(clippedTail.reason, 'tail_window_incomplete');
+});
+
+test('G167-15: mixed-tool empty phrases, truncated task ID suffixes, valid empty-list formats, and v5/falsy storage refs (R2-01, R2-02, R2-03, R2-05)', (t) => {
+  const {root} = makeFixtureRoot(t);
+  const profilePath = path.join(root, '.gemini');
+  const attDir = path.join(root, 'attachments', 'att-r2');
+  fs.mkdirSync(attDir, {recursive: true});
+
+  const body = Buffer.from('round 2 evidence\n', 'utf8');
+  const sha = createHash('sha256').update(body).digest('hex');
+  const filePath = path.join(attDir, 'r2.txt');
+  fs.writeFileSync(filePath, body);
+  const att: any = {
+    id: 'att-r2-1',
+    name: 'r2.txt',
+    path: filePath,
+    mime: 'text/plain',
+    size: body.length,
+    sha256: sha,
+    createdAt: '2026-12-28T16:00:00.000Z',
+  };
+  const note = formatGeminiAttachmentNote(att, path.resolve(filePath));
+
+  // (a) R2-01: Mixed planner wave (manage_task(list) + read_file) must NEVER clear unparsedRunningOps
+  const sidMixed = randomUUID();
+  const msgMixedId = randomUUID();
+  const msgMixed: any = {
+    ...makeMessage(msgMixedId, 'Check status', '2026-12-28T16:00:00Z'),
+    attachments: [att.id],
+  };
+  writeTranscript(profilePath, sidMixed, [
+    userRecord(`Check status\n\n${note}`, '2026-12-28T16:00:00Z'),
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:01Z',
+      tool_calls: [{name: 'run_command', args: {CommandLine: '"long.sh"'}}],
+      content: '',
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: '2026-12-28T16:00:02Z',
+      truncated_fields: ['content'],
+      content: 'Tool is running...<truncated>',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:05Z',
+      tool_calls: [
+        {name: 'manage_task', args: {Action: '"list"'}},
+        {name: 'read_file', args: {Path: '"notes.txt"'}},
+      ],
+      content: '',
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:06Z',
+      content: `Task: ${sidMixed}/task-300\nStatus: RUNNING`,
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:06Z',
+      content: 'No running background tasks.',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:07Z',
+      content: 'Looks done.',
+    },
+  ]);
+  const resMixed = readGeminiTranscriptTurns({path: profilePath}, sidMixed, [msgMixed], {
+    attachmentsByMessageId: new Map([[msgMixedId, [att]]]),
+  });
+  assert.equal(resMixed.turns.length, 1);
+  assert.equal(resMixed.turns[0].status, 'interrupted');
+
+  // Truncated sole manage_task(list) output also must NOT clear unparsedRunningOps
+  const sidTruncList = randomUUID();
+  writeTranscript(profilePath, sidTruncList, [
+    userRecord(`Check status\n\n${note}`, '2026-12-28T16:00:00Z'),
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:01Z',
+      tool_calls: [{name: 'run_command', args: {CommandLine: '"long.sh"'}}],
+      content: '',
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: '2026-12-28T16:00:02Z',
+      truncated_fields: ['content'],
+      content: 'Tool is running...<truncated>',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:05Z',
+      tool_calls: [{name: 'manage_task', args: {Action: '"list"'}}],
+      content: '',
+    },
+    {
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:06Z',
+      truncated_fields: ['content'],
+      content: 'No running background tasks.',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-28T16:00:07Z',
+      content: 'Done.',
+    },
+  ]);
+  const resTruncList = readGeminiTranscriptTurns({path: profilePath}, sidTruncList, [msgMixed], {
+    attachmentsByMessageId: new Map([[msgMixedId, [att]]]),
+  });
+  assert.equal(resTruncList.turns.length, 1);
+  assert.equal(resTruncList.turns[0].status, 'interrupted');
+
+  // (b) R2-02: Truncated task ID ending in '...' or '<truncated' before newline stays unparsed even with final report
+  for (const badIdSuffix of ['task-12...', 'task-12<truncated 40 bytes>']) {
+    const sidSuffix = randomUUID();
+    const msgSuffixId = randomUUID();
+    const suffixTurnId = 'gemini-' + msgSuffixId;
+    const msgSuffix: any = {
+      ...makeMessage(msgSuffixId, 'Run check', '2026-12-28T16:05:00Z'),
+      attachments: [att.id],
+    };
+    writeTranscript(profilePath, sidSuffix, [
+      userRecord(`Run check\n\n${note}`, '2026-12-28T16:05:00Z'),
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T16:05:01Z',
+        tool_calls: [{name: 'run_command', args: {CommandLine: '"run.sh"'}}],
+        content: '',
+      },
+      {
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-28T16:05:02Z',
+        truncated_fields: ['content'],
+        content: `Created At: 2026-12-28T20:05:02+04:00\nTool is running as a background task with task id: ${sidSuffix}/${badIdSuffix}\n`,
+      },
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T16:05:03Z',
+        tool_calls: [{name: 'call_mcp_tool', args: {ServerName: '"agent_workspace"', ToolName: '"report_task"', Arguments: '{}'}}],
+        content: '',
+      },
+      {
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-28T16:05:04Z',
+        content:
+          'Created At: 2026-12-28T20:05:04+04:00\nCompleted At: 2026-12-28T20:05:04+04:00\n' +
+          JSON.stringify({recorded: true, finalAfterTurn: true, effectiveReport: {status: 'completed', summary: 'Done', turnId: suffixTurnId}}),
+      },
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T16:05:05Z',
+        content: 'Final answer.',
+      },
+    ]);
+    const resSuffix = readGeminiTranscriptTurns({path: profilePath}, sidSuffix, [msgSuffix], {
+      attachmentsByMessageId: new Map([[msgSuffixId, [att]]]),
+    });
+    assert.equal(resSuffix.turns.length, 1);
+    assert.equal(resSuffix.turns[0].status, 'interrupted', `Expected interrupted for ${badIdSuffix}`);
+  }
+
+  // (c) R2-03: Valid sole manage_task(list) empty outputs ('You have 0 background tasks.' and '[]') clear unresolved ops
+  for (const emptyOutput of ['You have 0 background tasks.', '[]', 'Created At: 2026-12-28T20:10:05+04:00\nCompleted At: 2026-12-28T20:10:05+04:00\n[]']) {
+    const sidEmpty = randomUUID();
+    const msgEmptyId = randomUUID();
+    const msgEmpty: any = {
+      ...makeMessage(msgEmptyId, 'Check empty list', '2026-12-28T16:10:00Z'),
+      attachments: [att.id],
+    };
+    writeTranscript(profilePath, sidEmpty, [
+      userRecord(`Check empty list\n\n${note}`, '2026-12-28T16:10:00Z'),
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T16:10:01Z',
+        tool_calls: [{name: 'run_command', args: {CommandLine: '"run.sh"'}}],
+        content: '',
+      },
+      {
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-28T16:10:02Z',
+        truncated_fields: ['content'],
+        content: 'Tool is running...<truncated>',
+      },
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T16:10:05Z',
+        tool_calls: [{name: 'manage_task', args: {Action: '"list"'}}],
+        content: '',
+      },
+      {
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-28T16:10:06Z',
+        content: emptyOutput,
+      },
+      {
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-28T16:10:07Z',
+        content: 'All tasks confirmed clear.',
+      },
+    ]);
+    const resEmpty = readGeminiTranscriptTurns({path: profilePath}, sidEmpty, [msgEmpty], {
+      attachmentsByMessageId: new Map([[msgEmptyId, [att]]]),
+    });
+    assert.equal(resEmpty.turns.length, 1);
+    assert.equal(resEmpty.turns[0].status, 'completed', `Expected completed for empty output: ${emptyOutput}`);
+  }
+
+  // (d) R2-05: Native archive v5 invalid refs and falsy malformed storage values fail closed
+  const archiveFile = path.join(root, 'archive', 'native', 'seg.dat');
+  const validV5: any = {
+    ...att,
+    storage: {
+      version: 5,
+      format: 'cohavero-native-archive',
+      file: archiveFile,
+      archiveId: 'arch-01',
+      archiveOffset: 0,
+      archiveBytes: body.length,
+      archiveSha256: sha,
+      sealed: true,
+      logicalBytes: body.length,
+      logicalSha256: sha,
+    },
+  };
+  const v5MatPath = expectedGeminiAttachmentPath(validV5);
+  assert.ok(v5MatPath);
+  const v5Note = formatGeminiAttachmentNote(validV5, v5MatPath);
+  const msgV5: any = {
+    ...makeMessage(randomUUID(), 'Archive test', '2026-12-28T16:15:00Z'),
+    attachments: [validV5.id],
+  };
+  assert.equal(matchesGeminiUserRequestText(`Archive test\n\n${v5Note}`, msgV5, [validV5]), true);
+
+  const badStorageCases: Array<{label: string; storage: any}> = [
+    {label: 'relative v5 file', storage: {...validV5.storage, file: 'relative/seg.dat'}},
+    {label: 'invalid v5 archiveId', storage: {...validV5.storage, archiveId: '../escape'}},
+    {label: 'v5 range past archiveBytes', storage: {...validV5.storage, archiveOffset: 10, archiveBytes: body.length}},
+    {label: 'v5 sealed without archiveSha256', storage: {...validV5.storage, archiveSha256: undefined}},
+    {label: 'falsy false', storage: false},
+    {label: 'falsy 0', storage: 0},
+    {label: 'falsy empty string', storage: ''},
+    {label: 'falsy null', storage: null},
+  ];
+  for (const tc of badStorageCases) {
+    const badAtt = {...att, storage: tc.storage};
+    assert.equal(expectedGeminiAttachmentPath(badAtt), null, `expectedGeminiAttachmentPath must reject ${tc.label}`);
+    assert.equal(
+      matchesGeminiUserRequestText(`Archive test\n\n${v5Note}`, msgV5, [badAtt]),
+      false,
+      `matchesGeminiUserRequestText must reject ${tc.label}`,
+    );
+    assert.equal(
+      matchesGeminiUserRequestText(`Archive test\n\n${note}`, msgV5, [badAtt]),
+      false,
+      `matchesGeminiUserRequestText direct note must reject ${tc.label}`,
+    );
+  }
 });

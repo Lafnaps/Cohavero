@@ -13,7 +13,7 @@ import {geminiState,geminiNativePath,requireGeminiHistory,geminiIdentity,geminiU
 import {geminiProfileLaunchOptions} from './gemini-profiles.ts';
 import {geminiPromptContent,geminiImageIdentity,geminiContentEvent,type GeminiContent,type ImageIdentity} from './gemini-content.ts';
 import {findMessageTurn} from './native-history.ts';
-import {readGeminiTranscriptTurns} from './gemini-transcript.ts';
+import {parseGeminiBackgroundTaskListResult,readGeminiTranscriptTurns} from './gemini-transcript.ts';
 import {trackChildLifecycle,waitProcessGone,type TrackedChildLifecycle} from './process-lifecycle.ts';
 
 type RuntimeConfig=Config;
@@ -35,7 +35,6 @@ const BG_LAUNCH_START_RE=/^\s*Tool is running as a background task with task id:
 const COMMAND_EXITED_START_RE=/^\s*Command exited with code\b/i;
 const TASK_STATUS_RE=/^Task:\s*([^\s"'<>]+)[\s\S]{0,160}?^Status:\s*(RUNNING|COMPLETED|FAILED|CANCELLED|CANCELED|KILLED|EXITED)\b/gim;
 const TASK_KILL_RE=/^(?:Killed|Terminated|Cancelled|Canceled)\s+task[:\s]+([^\s"'<>]+)|^Task\s+([^\s"'<>]+)\s+(?:killed|terminated|cancelled|canceled)\b/gim;
-const EMPTY_BG_LIST_RE=/^(?:You have 0 background task|No (?:running )?background task)/im;
 
 function normalizeTaskId(raw:string|undefined):string {
   return raw?raw.replace(/[.,;:)\]]+$/,''):'';
@@ -161,23 +160,14 @@ export function observeGeminiToolLifecycle(
   }
   if(!text)return;
   if(action==='list'){
-    if(EMPTY_BG_LIST_RE.test(text)){
+    const parsedList=parseGeminiBackgroundTaskListResult(text);
+    if(parsedList.kind==='empty'){
       backgroundTasks.clear();
       return;
     }
-    const jsonIdx=text.indexOf('[');
-    if(jsonIdx>=0){
-      try{
-        const arr=JSON.parse(text.slice(jsonIdx));
-        if(Array.isArray(arr)){
-          backgroundTasks.clear();
-          for(const entry of arr){
-            const tid=normalizeTaskId(typeof entry?.taskId==='string'?entry.taskId:undefined);
-            const entryStatus=typeof entry?.status==='string'?entry.status.toUpperCase():'RUNNING';
-            if(tid&&entryStatus==='RUNNING')backgroundTasks.add(tid);
-          }
-        }
-      }catch{}
+    if(parsedList.kind==='tasks'){
+      backgroundTasks.clear();
+      for(const tid of parsedList.runningIds)backgroundTasks.add(tid);
     }
     return;
   }
@@ -879,7 +869,10 @@ export class GeminiAgent implements Agent {
     await Promise.race([active.done,new Promise<void>((_,reject)=>{const timer=setTimeout(()=>reject(Error('Gemini cancellation unconfirmed; no replay')),10000);active.done.finally(()=>clearTimeout(timer));})]);
     if(this.unknown)throw Error('Gemini cancellation outcome unknown');
   }
-  async read(options?:{uncertainMessages?:Message[]}){
+  async read(options?:{
+    uncertainMessages?:Message[];
+    attachmentsByMessageId?:ReadonlyMap<string,readonly Attachment[]>;
+  }){
     let turns=this.turns;
     let transcriptFallback:ReturnType<typeof readGeminiTranscriptTurns>|undefined;
     const requested=options?.uncertainMessages;
@@ -889,6 +882,7 @@ export class GeminiAgent implements Agent {
         transcriptFallback=readGeminiTranscriptTurns(this.profile,this.conversation.nativeId,missing,{
           currentExecution:this.conversation.currentExecution,
           profileBinding:this.conversation.profileBinding,
+          attachmentsByMessageId:options?.attachmentsByMessageId,
         });
         if(transcriptFallback.turns.length){
           turns=[...turns,...transcriptFallback.turns];

@@ -55,9 +55,30 @@ function noLinks(file:string,missing=false) {
     catch(e:any){if(missing&&e.code==='ENOENT')return;throw e;}
   }
 }
+export function isValidSqliteContentRef(
+  ref: unknown,
+  platform: NodeJS.Platform = process.platform,
+): ref is SqliteContentRef {
+  if (!ref || typeof ref !== 'object') return false;
+  const r = ref as Record<string, unknown>;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  return (
+    r.version === 4 &&
+    r.format === 'cohavero-sqlite' &&
+    typeof r.database === 'string' &&
+    r.database.length > 0 &&
+    !/[\x00-\x1f]/.test(r.database) &&
+    pathApi.isAbsolute(r.database) &&
+    uuid(r.storeId) &&
+    hex(r.objectId) &&
+    hex(r.logicalSha256) &&
+    r.objectId === r.logicalSha256 &&
+    integer(r.logicalBytes) &&
+    (r.logicalBytes as number) <= MAX_CONTENT_BYTES
+  );
+}
 function validateRef(ref:SqliteContentRef) {
-  if(!ref||ref.version!==4||ref.format!=='cohavero-sqlite'||typeof ref.database!=='string'||!path.isAbsolute(ref.database)||
-    !uuid(ref.storeId)||!hex(ref.objectId)||ref.objectId!==ref.logicalSha256||!integer(ref.logicalBytes)||ref.logicalBytes>MAX_CONTENT_BYTES)fail('invalid typed reference');
+  if(!isValidSqliteContentRef(ref))fail('invalid typed reference');
 }
 interface Part {ordinal:number;offset:number;bytes:number;sha256:string;}
 interface ObjectRow {id:string;bytes:number;sha256:string;recipe_sha256:string;parts:number;}

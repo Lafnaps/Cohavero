@@ -318,15 +318,27 @@ function verifyMaterialized(file:string,item:Attachment,options:StorageOperation
   const after=fs.statSync(file,{bigint:true});if(['dev','ino','size','mtimeNs','ctimeNs'].some(k=>(before as any)[k]!==(after as any)[k])||digest.digest('hex')!==item.sha256)throw new AttachmentIntegrityError('Attachment materialization identity differs');
  }finally{fs.closeSync(fd);}
 }
+/** Pure canonical path used by materializeAttachment for storage-backed attachments (no FS I/O). */
+export function materializedAttachmentPath(
+  item: Pick<Attachment, 'path' | 'sha256'>,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const root = pathApi.join(
+    pathApi.dirname(pathApi.dirname(pathApi.resolve(item.path))),
+    '.native-materialized',
+  );
+  return pathApi.join(root, item.sha256 + '.bin');
+}
 /** A native consumer explicitly needs a local file. Publish one verified raw
  * representation per content hash, independent of IDs/names. Work and buffers
  * are bounded by this attachment; no aggregate quota rejects a supported file,
  * and no automatic eviction deletes a path still usable by a native turn. */
 export function materializeAttachment(item:Attachment,options:StorageOperationOptions={}):Attachment {
  if(!item.storage)return item;assertAttachmentStorage(item);checkMaterialize(options);
- const root=path.join(path.dirname(path.dirname(path.resolve(item.path))),'.native-materialized');
+ const target=materializedAttachmentPath(item);
+ const root=path.dirname(target);
  safeDirectory(path.dirname(root),true);fs.mkdirSync(root,{recursive:true});safeDirectory(root);
- const target=path.join(root,item.sha256+'.bin');
  if(fs.existsSync(target)){verifyMaterialized(target,item,options);return {...item,path:target};}
  const temp=target+'.'+randomUUID()+'.partial',fd=fs.openSync(temp,'wx');let own:fs.BigIntStats|undefined;
  try{

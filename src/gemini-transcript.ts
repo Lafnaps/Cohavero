@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type {CurrentExecution, GeminiProfileBinding, Message, Profile} from './types.ts';
+import type {Attachment, CurrentExecution, GeminiProfileBinding, Message, Profile} from './types.ts';
+import {
+  formatGeminiAttachmentNote,
+  validateGeminiAttachmentBindings,
+} from './gemini-content.ts';
 
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const DEFAULT_CHUNK_BYTES = 256 * 1024;
@@ -10,7 +14,7 @@ const DISPATCH_WINDOW_AFTER_MS = 180_000;
 const TAIL_LOOKBACK_MARGIN_MS = 10 * 60_000;
 
 const BG_LAUNCH_RE =
-  /(?:^|\n)Tool is running as a background task with task id:\s*([^\s"'`<>()[\]{};,]+)/i;
+  /(?:^|\n)Tool is running as a background task with task id:\s*(\S+)([^\r\n]*)/i;
 const SYSTEM_BG_FINISH_RE =
   /Task id "([^"]+)" finished with result:/i;
 const SYSTEM_SENDER_RE =
@@ -21,8 +25,67 @@ const TASK_KILL_ERR_RE =
   /cannot kill task "([^"]+)":\s*task is not running/i;
 const TASK_KILLED_RE =
   /(?:Killed|Stopped|Cancelled|Terminated)\s+task\s+"?([^\s"'`.,;()[\]{}]+)"?/gi;
-const EMPTY_BG_LIST_RE =
-  /\b(?:no (?:active |running )?background tasks|0 (?:active |running )?tasks)\b/i;
+const STRICT_EMPTY_BG_LIST_RE =
+  /^(?:You have 0 (?:active |running )?background tasks?\.?|No (?:active |running )?background tasks?(?: are(?: currently)? running)?\.?|0 (?:active |running )?(?:background )?tasks?\.?)$/i;
+
+export type GeminiBackgroundTaskListResult =
+  | {kind: 'empty'}
+  | {kind: 'tasks'; runningIds: string[]}
+  | {kind: 'unknown'};
+
+/**
+ * Strict parser for affirmative `manage_task(Action='list')` results shared between the
+ * live Gemini adapter and offline transcript reconciliation. Rejects truncated output,
+ * file previews, shell command outputs, and prose containing incidental phrases.
+ */
+export function parseGeminiBackgroundTaskListResult(rawContent: string): GeminiBackgroundTaskListResult {
+  if (typeof rawContent !== 'string') return {kind: 'unknown'};
+  const normalized = rawContent.replace(/\r\n/g, '\n');
+  if (
+    normalized.includes('<truncated') ||
+    /(?:^|\n)Command exited with code\b/i.test(normalized) ||
+    /(?:^|\n)Showing lines \d+/i.test(normalized)
+  ) {
+    return {kind: 'unknown'};
+  }
+  const lines = normalized.split('\n');
+  let bodyStart = 0;
+  while (bodyStart < lines.length) {
+    const trimmed = lines[bodyStart].trim();
+    if (!trimmed || trimmed.startsWith('Created At:') || trimmed.startsWith('Completed At:')) {
+      bodyStart++;
+      continue;
+    }
+    break;
+  }
+  const body = lines.slice(bodyStart).join('\n').trim();
+  if (!body) return {kind: 'unknown'};
+  if (STRICT_EMPTY_BG_LIST_RE.test(body)) {
+    return {kind: 'empty'};
+  }
+  if (body.startsWith('[') && body.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(body);
+      if (!Array.isArray(parsed)) return {kind: 'unknown'};
+      if (parsed.length === 0) return {kind: 'empty'};
+      const runningIds: string[] = [];
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return {kind: 'unknown'};
+        const rec = entry as Record<string, unknown>;
+        const st = typeof rec.status === 'string' ? rec.status.trim().toUpperCase() : 'RUNNING';
+        if (st === 'RUNNING') {
+          const tid = normalizeTaskId(rec.taskId);
+          if (!tid) return {kind: 'unknown'};
+          if (!runningIds.includes(tid)) runningIds.push(tid);
+        }
+      }
+      return {kind: 'tasks', runningIds};
+    } catch {
+      return {kind: 'unknown'};
+    }
+  }
+  return {kind: 'unknown'};
+}
 
 export interface GeminiTranscriptTurnItem {
   type: 'userMessage' | 'agentMessage' | 'toolCall';
@@ -47,6 +110,7 @@ export interface GeminiTranscriptTurn {
 export interface GeminiTranscriptReadOptions {
   currentExecution?: CurrentExecution | null;
   profileBinding?: GeminiProfileBinding | null;
+  attachmentsByMessageId?: ReadonlyMap<string, readonly Attachment[]> | Readonly<Record<string, readonly Attachment[]>>;
   maxTailBytes?: number;
   chunkBytes?: number;
 }
@@ -77,6 +141,7 @@ interface ParsedSegment {
   finalReportTurnIds: Set<string>;
   activeBackgroundTasks: Set<string>;
   bgTasksStartedAfterFinalReport: Set<string>;
+  unparsedRunningOps: number;
   pendingToolCalls: number;
   hasPlannerError: boolean;
   lastModelRecord: RawTranscriptRecord | null;
@@ -207,14 +272,14 @@ function readTailRecords(
   earliestNeededMs: number | null,
   maxTailBytes: number,
   chunkBytes: number,
-): {records: RawTranscriptRecord[]; corrupt: boolean; reason?: string} {
+): {records: RawTranscriptRecord[]; corrupt: boolean; windowCovered: boolean; reason?: string} {
   let fd: number | null = null;
   try {
     fd = fs.openSync(file, 'r');
     const st = fs.fstatSync(fd);
-    if (!st.isFile()) return {records: [], corrupt: false, reason: 'not_a_file'};
+    if (!st.isFile()) return {records: [], corrupt: false, windowCovered: false, reason: 'not_a_file'};
     const fileSize = st.size;
-    if (fileSize === 0) return {records: [], corrupt: false, reason: 'empty_file'};
+    if (fileSize === 0) return {records: [], corrupt: false, windowCovered: false, reason: 'empty_file'};
 
     const chunks: Buffer[] = [];
     let offset = fileSize;
@@ -284,7 +349,7 @@ function readTailRecords(
       }
     }
     if (firstUserIndex === -1) {
-      return {records: [], corrupt: false, reason: 'no_user_input_in_tail'};
+      return {records: [], corrupt: false, windowCovered: offset === 0, reason: 'no_user_input_in_tail'};
     }
 
     const records: RawTranscriptRecord[] = [];
@@ -295,16 +360,21 @@ function readTailRecords(
       try {
         parsed = JSON.parse(trimmed);
       } catch {
-        return {records: [], corrupt: true, reason: 'corrupt_jsonl_line'};
+        return {records: [], corrupt: true, windowCovered: false, reason: 'corrupt_jsonl_line'};
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return {records: [], corrupt: true, reason: 'non_object_jsonl_line'};
+        return {records: [], corrupt: true, windowCovered: false, reason: 'non_object_jsonl_line'};
       }
       records.push(parsed as RawTranscriptRecord);
     }
-    return {records, corrupt: false};
+    const firstUserMs =
+      typeof records[0]?.created_at === 'string' ? Date.parse(records[0].created_at) : Number.NaN;
+    const windowCovered =
+      offset === 0 ||
+      (lookbackCutoffMs !== null && Number.isFinite(firstUserMs) && firstUserMs <= lookbackCutoffMs);
+    return {records, corrupt: false, windowCovered};
   } catch {
-    return {records: [], corrupt: false, reason: 'read_error'};
+    return {records: [], corrupt: false, windowCovered: false, reason: 'read_error'};
   } finally {
     if (fd !== null) {
       try {
@@ -374,6 +444,7 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
     const finalReportTurnIds = new Set<string>();
     const activeBackgroundTasks = new Set<string>();
     const bgTasksStartedAfterFinalReport = new Set<string>();
+    let unparsedRunningOps = 0;
     let pendingToolCalls = 0;
     let hasPlannerError = false;
     let lastModelRecord: RawTranscriptRecord | null = null;
@@ -385,7 +456,7 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
     let waveHasAgentWorkspaceReportCall = false;
     let waveHasManageTaskCall = false;
     let waveManageTaskKillIds = new Set<string>();
-    let waveHasManageTaskList = false;
+    let waveIsExclusiveManageTaskList = false;
 
     for (let i = 1; i < segRecords.length; i++) {
       const r = segRecords[i];
@@ -421,7 +492,7 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
           waveHasAgentWorkspaceReportCall = false;
           waveHasManageTaskCall = false;
           waveManageTaskKillIds = new Set<string>();
-          waveHasManageTaskList = false;
+          waveIsExclusiveManageTaskList = false;
           for (const tc of tcs) {
             const name = typeof tc?.name === 'string' ? tc.name : '';
             const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
@@ -440,8 +511,8 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
               if (action === 'kill') {
                 const tid = normalizeTaskId(parseTranscriptArg(args.TaskId));
                 if (tid) waveManageTaskKillIds.add(tid);
-              } else if (action === 'list') {
-                waveHasManageTaskList = true;
+              } else if (action === 'list' && tcs.length === 1) {
+                waveIsExclusiveManageTaskList = true;
               }
             }
           }
@@ -460,15 +531,36 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
       if (r.type === 'GENERIC') {
         if (pendingToolCalls > 0) pendingToolCalls--;
         const statusUpper = typeof r.status === 'string' ? r.status.toUpperCase() : '';
+        const contentTruncated =
+          Array.isArray(r.truncated_fields) && r.truncated_fields.includes('content');
 
         if (statusUpper === 'RUNNING') {
           const bgMatch = BG_LAUNCH_RE.exec(content);
-          const tid = normalizeTaskId(bgMatch?.[1]);
+          let tid: string | null = null;
+          if (bgMatch) {
+            const rawToken = bgMatch[1];
+            const restOfLine = bgMatch[2] || '';
+            const matchEnd = bgMatch.index + bgMatch[0].length;
+            const afterMatch = content.slice(matchEnd);
+            const hasRawTruncationMarker =
+              rawToken.includes('...') ||
+              rawToken.includes('\u2026') ||
+              rawToken.includes('<') ||
+              rawToken.includes('>') ||
+              restOfLine.trim().length > 0 ||
+              (contentTruncated && (!/^\r?\n/.test(afterMatch) || /\.$/.test(rawToken)));
+            if (!hasRawTruncationMarker) {
+              tid = normalizeTaskId(rawToken);
+            }
+          }
           if (tid) {
             activeBackgroundTasks.add(tid);
             if (finalReportTurnIds.size > 0) {
               bgTasksStartedAfterFinalReport.add(tid);
             }
+          } else {
+            // Retain an unresolved running operation whenever a RUNNING record lacks a reliably parsed task ID.
+            unparsedRunningOps++;
           }
           continue;
         }
@@ -516,9 +608,25 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
                 bgTasksStartedAfterFinalReport.delete(tid);
               }
             }
-            if (waveHasManageTaskList && EMPTY_BG_LIST_RE.test(content)) {
-              activeBackgroundTasks.clear();
-              bgTasksStartedAfterFinalReport.clear();
+            if (waveIsExclusiveManageTaskList && !contentTruncated) {
+              const listResult = parseGeminiBackgroundTaskListResult(content);
+              if (listResult.kind === 'empty') {
+                activeBackgroundTasks.clear();
+                bgTasksStartedAfterFinalReport.clear();
+                unparsedRunningOps = 0;
+              } else if (listResult.kind === 'tasks') {
+                activeBackgroundTasks.clear();
+                bgTasksStartedAfterFinalReport.clear();
+                for (const tid of listResult.runningIds) {
+                  activeBackgroundTasks.add(tid);
+                  if (finalReportTurnIds.size > 0) {
+                    bgTasksStartedAfterFinalReport.add(tid);
+                  }
+                }
+                if (listResult.runningIds.length === 0) {
+                  unparsedRunningOps = 0;
+                }
+              }
             }
           }
         }
@@ -534,6 +642,7 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
       finalReportTurnIds,
       activeBackgroundTasks,
       bgTasksStartedAfterFinalReport,
+      unparsedRunningOps,
       pendingToolCalls,
       hasPlannerError,
       lastModelRecord,
@@ -544,23 +653,79 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
   });
 }
 
+function resolveMessageAttachments(
+  message: Message,
+  attachmentsByMessageId?: GeminiTranscriptReadOptions['attachmentsByMessageId'],
+): readonly Attachment[] | undefined {
+  if (!attachmentsByMessageId) return undefined;
+  if (attachmentsByMessageId instanceof Map) return attachmentsByMessageId.get(message.id);
+  const record = attachmentsByMessageId as Readonly<Record<string, readonly Attachment[]>>;
+  return Object.prototype.hasOwnProperty.call(record, message.id) ? record[message.id] : undefined;
+}
+
+/**
+ * Exact fail-closed verification that an unwrapped `<USER_REQUEST>` transcript body
+ * matches the canonical text produced by `materializeAttachment` + `geminiPromptContent`
+ * for `message` and its bound attachments (including SHA-256 verified non-image `Attachment ...` notes).
+ */
+export function matchesGeminiUserRequestText(
+  userRequestText: string,
+  message: Message,
+  attachments?: readonly Attachment[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const validated = validateGeminiAttachmentBindings(message, attachments, platform);
+  if (!validated) return false;
+
+  const rawMsg = (message.text || '').replace(/\r\n/g, '\n');
+  const trimmedMsg = rawMsg.trim();
+
+  if (!validated.nonImageFiles.length) {
+    return trimmedMsg.length > 0 && userRequestText === trimmedMsg;
+  }
+
+  const expectedNotes = validated.nonImageFiles.map(({attachment, file}) =>
+    formatGeminiAttachmentNote(attachment, file, platform).replace(/\r\n/g, '\n'),
+  );
+  const expectedBody =
+    trimmedMsg.length > 0
+      ? [rawMsg.replace(/^\s+/, ''), ...expectedNotes].join('\n\n')
+      : expectedNotes.join('\n\n');
+  return userRequestText === expectedBody;
+}
+
 function matchSegmentForMessage(
   segments: ParsedSegment[],
   message: Message,
+  windowCovered: boolean,
   currentExecution?: CurrentExecution | null,
+  attachments?: readonly Attachment[],
 ): ParsedSegment | null {
+  const validatedAttachments = validateGeminiAttachmentBindings(message, attachments);
+  if (!validatedAttachments) return null;
+  const hasAttachments = Array.isArray(message.attachments) && message.attachments.length > 0;
   const expectedTurnId = 'gemini-' + message.id;
 
   // 1. Exact cryptographic-grade turnId match via verified agent_workspace MCP report/update output.
   const byTurnId = segments.filter(
     (s) => s.finalReportTurnIds.has(expectedTurnId) || s.observedTurnIds.has(expectedTurnId),
   );
-  if (byTurnId.length === 1) return byTurnId[0];
+  if (byTurnId.length === 1) {
+    const seg = byTurnId[0];
+    if (hasAttachments) {
+      // Attachment-bearing messages must still prove non-truncated, non-conflicting attachment evidence.
+      if (seg.userTruncated || seg.userRequestText === null) return null;
+      if (!matchesGeminiUserRequestText(seg.userRequestText, message, attachments)) return null;
+    }
+    return seg;
+  }
   if (byTurnId.length > 1) return null;
 
-  // 2. Fallback: exact unambiguous <USER_REQUEST> text + time-window match (when no report_task was emitted).
-  const normalizedMsgText = normalizeText(message.text || '');
-  if (!normalizedMsgText) return null;
+  // 2. Fallback: exact unambiguous <USER_REQUEST> text (plus verified attachment notes) + time-window match.
+  // Never infer uniqueness from a byte-limited tail that did not cover the required lookback window.
+  if (!windowCovered) return null;
+  const hasMessageText = normalizeText(message.text || '').length > 0;
+  if (!hasMessageText && !validatedAttachments.nonImageFiles.length) return null;
   const msgCreatedMs = Date.parse(message.createdAt || '');
   if (!Number.isFinite(msgCreatedMs)) return null;
 
@@ -574,7 +739,7 @@ function matchSegmentForMessage(
 
   const candidates = segments.filter((s) => {
     if (s.userTruncated || s.userRequestText === null) return false;
-    if (s.userRequestText !== normalizedMsgText) return false;
+    if (!matchesGeminiUserRequestText(s.userRequestText, message, attachments)) return false;
     if (!Number.isFinite(s.userCreatedAtMs)) return false;
     // Never match a segment that is already proven to belong to a different turnId.
     if (s.observedTurnIds.size > 0 && !s.observedTurnIds.has(expectedTurnId)) return false;
@@ -623,7 +788,7 @@ function buildTurnFromSegment(
     hasConfirmedFinalReport && seg.bgTasksStartedAfterFinalReport.size === 0;
   const hasBlockingBgTasks =
     seg.activeBackgroundTasks.size > 0 && !onlyPreReportBgTasks;
-  const hasUnfinishedSync = seg.pendingToolCalls > 0;
+  const hasUnfinishedSync = seg.pendingToolCalls > 0 || seg.unparsedRunningOps > 0;
 
   if (lastIsFinalDone && !hasUnfinishedSync && !hasBlockingBgTasks) {
     const suffix =
@@ -695,9 +860,15 @@ export function readGeminiTranscriptTurns(
   const resolved = resolveSafeGeminiTranscriptFile(profile, sessionId, options.profileBinding);
   if (!resolved) return {turns: [], file: null, reason: 'transcript_unavailable'};
 
-  const createdTimes = uncertainMessages
-    .map((m) => Date.parse(m.createdAt || ''))
-    .filter((ms) => Number.isFinite(ms));
+  const createdTimes: number[] = [];
+  for (const m of uncertainMessages) {
+    const ms = Date.parse(m.createdAt || '');
+    if (Number.isFinite(ms)) createdTimes.push(ms);
+    if (options.currentExecution && options.currentExecution.inputId === m.id) {
+      const dms = Date.parse(options.currentExecution.dispatchedAt || options.currentExecution.startedAt || '');
+      if (Number.isFinite(dms)) createdTimes.push(dms);
+    }
+  }
   const earliestNeededMs = createdTimes.length ? Math.min(...createdTimes) : null;
 
   const tail = readTailRecords(
@@ -717,7 +888,13 @@ export function readGeminiTranscriptTurns(
   const matchedPairs: Array<{message: Message; segment: ParsedSegment}> = [];
   const segmentClaimCount = new Map<number, number>();
   for (const message of uncertainMessages) {
-    const seg = matchSegmentForMessage(segments, message, options.currentExecution);
+    const seg = matchSegmentForMessage(
+      segments,
+      message,
+      tail.windowCovered,
+      options.currentExecution,
+      resolveMessageAttachments(message, options.attachmentsByMessageId),
+    );
     if (!seg) continue;
     matchedPairs.push({message, segment: seg});
     segmentClaimCount.set(seg.index, (segmentClaimCount.get(seg.index) || 0) + 1);
@@ -732,6 +909,8 @@ export function readGeminiTranscriptTurns(
   return {
     turns,
     file: resolved.file,
-    ...(turns.length ? {} : {reason: 'no_unambiguous_match'}),
+    ...(turns.length
+      ? {}
+      : {reason: !tail.windowCovered ? 'tail_window_incomplete' : 'no_unambiguous_match'}),
   };
 }

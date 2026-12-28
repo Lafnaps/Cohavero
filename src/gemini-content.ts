@@ -2,10 +2,16 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import type {Attachment,Message} from './types.ts';
+import {materializedAttachmentPath} from './attachment-storage.ts';
+import {isValidSqliteContentRef} from './content-storage.ts';
+import {isValidNativeArchiveRef} from './native-archive-storage.ts';
+import {isValidEncodedBlockStorage} from './storage-codec.ts';
 
 // Local buffering budget, NOT an ACP/agy/model limit. Base64 stays below the
 // 32 MiB ACP line reader even if the peer echoes an entire image block.
 export const GEMINI_IMAGE_BYTES = 20 * 1024 * 1024;
+export const GEMINI_SUPPORTED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const HEX_64_RE = /^[a-f0-9]{64}$/;
 export type GeminiImage = {type:'image';data:string;mimeType:string};
 export type GeminiContent = {type:'text';text:string} | GeminiImage;
 export type ImageIdentity = {mimeType:string;bytes:number;sha256:string};
@@ -21,7 +27,150 @@ export class GeminiContentRejectedError extends Error {
 const digest=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 const invalid=(reason:string):never=>{throw new GeminiContentRejectedError('GEMINI_IMAGE_REJECTED','Gemini image not submitted: '+reason);};
 const invalidAttachment=(reason:string):never=>{throw new GeminiContentRejectedError('GEMINI_ATTACHMENT_REJECTED','Gemini attachment not submitted: '+reason);};
-const isImageMime=(mime:unknown):boolean=>typeof mime==='string'&&/^image\//i.test(mime.trim());
+export function isGeminiImageMime(mime:unknown):boolean {
+  return typeof mime==='string'&&/^image\//i.test(mime.trim());
+}
+const isImageMime=isGeminiImageMime;
+
+export function formatGeminiAttachmentNote(
+  a: Pick<Attachment, 'name' | 'mime' | 'size' | 'sha256'>,
+  file: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const label = typeof a.name === 'string' && a.name.trim() ? a.name : pathApi.basename(file);
+  const mime = (typeof a.mime === 'string' && a.mime.trim()) || 'application/octet-stream';
+  return `Attachment ${JSON.stringify(label)}: ${file} (MIME ${mime}, ${a.size} bytes, SHA256 ${a.sha256}). File is already saved locally; read it if needed for the task.`;
+}
+
+/** Pure read-only validation of an attachment's canonical storage descriptor (no FS I/O). */
+export function isValidAttachmentStorageRef(
+  a: Pick<Attachment, 'size' | 'sha256' | 'storage'>,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const s: unknown = a.storage;
+  if (!s || typeof s !== 'object') return false;
+  if (isValidSqliteContentRef(s, platform)) {
+    if (s.logicalBytes !== a.size || s.logicalSha256 !== a.sha256) return false;
+    try {
+      assertLocalMaterializedPath(s.database, invalidAttachment, platform);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (isValidEncodedBlockStorage(s)) {
+    return s.logicalBytes === a.size && s.logicalSha256 === a.sha256;
+  }
+  if (isValidNativeArchiveRef(s, platform)) {
+    if (s.logicalBytes !== a.size || s.logicalSha256 !== a.sha256) return false;
+    try {
+      assertLocalMaterializedPath(s.file, invalidAttachment, platform);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** Pure read-only calculation of the single canonical local path dispatched by materializeAttachment + geminiPromptContent. */
+export function expectedGeminiAttachmentPath(
+  a: Pick<Attachment, 'path' | 'mime' | 'size' | 'sha256' | 'storage'>,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (
+    typeof a.path !== 'string' ||
+    typeof a.mime !== 'string' ||
+    !Number.isSafeInteger(a.size) ||
+    a.size < 0 ||
+    typeof a.sha256 !== 'string' ||
+    !HEX_64_RE.test(a.sha256)
+  ) {
+    return null;
+  }
+  let direct: string;
+  try {
+    direct = assertLocalMaterializedPath(a.path, invalidAttachment, platform);
+  } catch {
+    return null;
+  }
+  if (a.storage === undefined) return direct;
+  if (!isValidAttachmentStorageRef(a, platform)) return null;
+  const matRaw = materializedAttachmentPath({path: direct, sha256: a.sha256}, platform);
+  try {
+    return assertLocalMaterializedPath(matRaw, invalidAttachment, platform);
+  } catch {
+    return null;
+  }
+}
+
+export interface ValidatedGeminiAttachments {
+  imageFiles: Attachment[];
+  nonImageFiles: Array<{attachment: Attachment; file: string}>;
+  totalImageBytes: number;
+}
+
+/**
+ * Pure fail-closed validation of `message.attachments` and bound `Attachment` metadata,
+ * mirroring the submission checks enforced by `materializeAttachment` + `geminiPromptContent`
+ * (without filesystem reads or writes).
+ */
+export function validateGeminiAttachmentBindings(
+  message: Pick<Message, 'attachments'>,
+  attachments: readonly Attachment[] | undefined,
+  platform: NodeJS.Platform = process.platform,
+): ValidatedGeminiAttachments | null {
+  if (!Array.isArray(message.attachments)) return null;
+  const expectedIds = message.attachments;
+  if (expectedIds.some((id) => typeof id !== 'string' || !id)) return null;
+  if (new Set(expectedIds).size !== expectedIds.length) return null;
+
+  if (!expectedIds.length) {
+    if (attachments !== undefined && (!Array.isArray(attachments) || attachments.length !== 0)) {
+      return null;
+    }
+    return {imageFiles: [], nonImageFiles: [], totalImageBytes: 0};
+  }
+
+  if (
+    !Array.isArray(attachments) ||
+    attachments.length !== expectedIds.length ||
+    attachments.some((a, i) => !a || a.id !== expectedIds[i])
+  ) {
+    return null;
+  }
+
+  let totalImageBytes = 0;
+  const imageFiles: Attachment[] = [];
+  const nonImageFiles: Array<{attachment: Attachment; file: string}> = [];
+
+  for (const a of attachments) {
+    const img = isGeminiImageMime(a.mime);
+    if (
+      typeof a.path !== 'string' ||
+      typeof a.mime !== 'string' ||
+      !Number.isSafeInteger(a.size) ||
+      (img ? a.size <= 0 : a.size < 0) ||
+      typeof a.sha256 !== 'string' ||
+      !HEX_64_RE.test(a.sha256)
+    ) {
+      return null;
+    }
+    const canonicalPath = expectedGeminiAttachmentPath(a, platform);
+    if (!canonicalPath) return null;
+    if (img) {
+      if (!GEMINI_SUPPORTED_IMAGE_MIMES.has(a.mime)) return null;
+      totalImageBytes += a.size;
+      if (totalImageBytes > GEMINI_IMAGE_BYTES) return null;
+      imageFiles.push(a);
+    } else {
+      nonImageFiles.push({attachment: a, file: canonicalPath});
+    }
+  }
+
+  return {imageFiles, nonImageFiles, totalImageBytes};
+}
 
 /** Strict local-root validation before AND after OS normalization (no UNC, device prefix, URL, ADS or drive-relative paths). */
 export function assertLocalMaterializedPath(
@@ -196,9 +345,9 @@ export async function geminiPromptContent(message:Message,attachments:Attachment
     const img=isImageMime(a.mime);
     const reject=img?invalid:invalidAttachment;
     if(typeof a.path!=='string'||typeof a.mime!=='string'||!Number.isSafeInteger(a.size)||(img?a.size<=0:a.size<0)||typeof a.sha256!=='string'||!/^[a-f0-9]{64}$/.test(a.sha256))reject('content identity missing');
-    if(a.storage&&(a.storage.logicalBytes!==a.size||a.storage.logicalSha256!==a.sha256))reject('canonical storage identity differs');
+    if(a.storage!==undefined&&(!a.storage||typeof a.storage!=='object'||a.storage.logicalBytes!==a.size||a.storage.logicalSha256!==a.sha256))reject('canonical storage identity differs');
     if(img) {
-      if(!['image/png','image/jpeg','image/webp'].includes(a.mime))invalid('unsupported MIME; use PNG, JPEG or WebP');
+      if(!GEMINI_SUPPORTED_IMAGE_MIMES.has(a.mime))invalid('unsupported MIME; use PNG, JPEG or WebP');
       totalImageBytes+=a.size;if(totalImageBytes>GEMINI_IMAGE_BYTES)invalid('local image budget exceeded (20 MiB total per prompt)');
       imageFiles.push({...a});
     } else {
@@ -209,9 +358,7 @@ export async function geminiPromptContent(message:Message,attachments:Attachment
   const fileNotes:string[]=[];
   for(const a of nonImageFiles) {
     const file=await verifiedLocalFile(a);
-    const label=typeof a.name==='string'&&a.name.trim()?a.name:path.basename(file);
-    const mime=a.mime.trim()||'application/octet-stream';
-    fileNotes.push(`Attachment ${JSON.stringify(label)}: ${file} (MIME ${mime}, ${a.size} bytes, SHA256 ${a.sha256}). File is already saved locally; read it if needed for the task.`);
+    fileNotes.push(formatGeminiAttachmentNote(a,file));
   }
   const combinedText=[message.text,...fileNotes].filter(Boolean).join('\n\n');
   const content:GeminiContent[]=combinedText?[{type:'text',text:combinedText}]:[];

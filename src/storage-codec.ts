@@ -82,10 +82,24 @@ function descriptor(index:Index,file:string,indexSha256:string,storedBytes:numbe
   return {version:1,format:'cohavero-blocks',file,codec:index.codec,logicalBytes:index.logicalBytes,
     logicalSha256:index.logicalSha256,indexSha256,storedBytes};
 }
+export function isValidEncodedBlockStorage(value: unknown): value is EncodedBlockStorage {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return (
+    v.version === 1 &&
+    v.format === 'cohavero-blocks' &&
+    (v.codec === 'gzip' || v.codec === 'zstd') &&
+    typeof v.file === 'string' &&
+    v.file.length > 0 &&
+    !/[\x00-\x1f]/.test(v.file) &&
+    integer(v.logicalBytes) &&
+    hex(v.logicalSha256) &&
+    hex(v.indexSha256) &&
+    integer(v.storedBytes, MAGIC.length + FOOTER_BYTES)
+  );
+}
 function validateDescriptor(value:EncodedBlockStorage) {
-  if(!value||value.version!==1||value.format!=='cohavero-blocks'||!['gzip','zstd'].includes(value.codec)||
-      typeof value.file!=='string'||!value.file||!integer(value.logicalBytes)||!hex(value.logicalSha256)||
-      !hex(value.indexSha256)||!integer(value.storedBytes,MAGIC.length+FOOTER_BYTES))fail('invalid storage descriptor');
+  if(!isValidEncodedBlockStorage(value))fail('invalid storage descriptor');
 }
 function loadIndex(open:{file:string;fd:number;stat:{size:number}},expected?:EncodedBlockStorage) {
   if(expected)validateDescriptor(expected);

@@ -10,11 +10,12 @@ import {nextQueued} from './delivery.ts';
 import {allActiveDispatches, hasUnknownTaskDispatch} from './task-disposition.ts';
 import {hasStreamingDraftsTable} from './harness-workflow/canonical-store.ts';
 import {
+  formatGeminiSilenceTimeoutMailReconcileReason,
   formatGeminiSilenceTimeoutReconcileReason,
   formatShortGeminiTaskId,
   type GeminiSilenceTimeoutPayload,
 } from './gemini-api-error.ts';
-import type {Conversation, Message} from './types.ts';
+import type {Attachment, Conversation, Message} from './types.ts';
 import type {ManagerContext} from './manager-context.ts';
 
 const COLLEAGUE_WAKE_ID_RE = /^(?:children|child-update|child-blocked|native-children)-[0-9a-f]{40}$/i;
@@ -171,6 +172,186 @@ export function createReconciler(ctx: ManagerContext) {
     return out;
   }
 
+  function isVerifiedServiceResume(c: Conversation, m: Message): boolean {
+    if (m.role !== 'system' || m.workId || m.purpose) return false;
+    const sc = m.selfContinue;
+    if (sc !== undefined && sc !== null) {
+      // When a selfContinue receipt is present, reject contradictory identities and require the backing DB record.
+      if (
+        typeof sc !== 'object' ||
+        sc.version !== 1 ||
+        !sc.taskId ||
+        sc.resumeId !== m.id ||
+        (m.taskId && m.taskId !== sc.taskId)
+      ) {
+        return false;
+      }
+      const originCode = resolveMessageOriginCode(m, store.db);
+      try {
+        if (sc.kind === 'audit_resume') {
+          if (originCode && originCode !== 'audit_continuation') return false;
+          if (!sc.auditId) return false;
+          return !!store.db
+            .prepare(
+              `SELECT 1 FROM audit_runs
+               WHERE id = ? AND conversation_id = ? AND task_id = ? AND initiator = 'agent'
+               LIMIT 1`,
+            )
+            .get(sc.auditId, c.id, sc.taskId);
+        }
+        if (sc.kind === 'worker_resume') {
+          if (originCode && originCode !== 'worker_continuation') return false;
+          if (!sc.batchId) return false;
+          return !!store.db
+            .prepare(
+              `SELECT 1 FROM worker_batches
+               WHERE id = ? AND conversation_id = ? AND task_id = ?
+               LIMIT 1`,
+            )
+            .get(sc.batchId, c.id, sc.taskId);
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+    // Receipt-free legacy rows with canonical worker/audit origin code.
+    const originCode = resolveMessageOriginCode(m, store.db);
+    return originCode === 'worker_continuation' || originCode === 'audit_continuation';
+  }
+
+  function bindUnacknowledgedCompletedTurn(
+    initialConv: Conversation,
+    message: Message,
+    threadId: string | undefined,
+    turnId: string | undefined,
+  ): void {
+    const bindingError = () =>
+      new Error(
+        'Recovered turn completion could not be bound to the pending message. Verification is required before continuing.',
+      );
+    store.transaction(() => {
+      const liveConv = store.get(initialConv.id);
+      const liveMsg = store.message(message.id);
+      if (
+        !liveMsg ||
+        liveConv.status === 'paused_by_owner' ||
+        liveConv.status !== initialConv.status ||
+        liveConv.nativeId !== initialConv.nativeId ||
+        liveConv.engine !== initialConv.engine ||
+        liveConv.profile !== initialConv.profile ||
+        (liveConv.executionHostId || null) !== (initialConv.executionHostId || null)
+      ) {
+        throw bindingError();
+      }
+      if (
+        liveMsg.status !== message.status ||
+        liveMsg.taskId !== message.taskId ||
+        liveMsg.workId !== message.workId
+      ) {
+        throw bindingError();
+      }
+      if (!turnId || !liveConv.nativeId || threadId !== liveConv.nativeId) {
+        throw bindingError();
+      }
+      if (liveConv.engine === 'gemini' && turnId !== 'gemini-' + liveMsg.id) {
+        throw bindingError();
+      }
+      const eb = liveConv.executionBinding;
+      if (eb) {
+        if (
+          eb.nativeSessionId !== liveConv.nativeId ||
+          eb.engine !== liveConv.engine ||
+          eb.profile !== liveConv.profile ||
+          (eb.executionHostId || null) !== (liveConv.executionHostId || null) ||
+          (eb.pendingInputId && eb.pendingInputId !== liveMsg.id)
+        ) {
+          throw bindingError();
+        }
+        if (
+          eb.previousTurnId === turnId &&
+          (!liveMsg.nativeTurnId || liveMsg.status !== 'completed')
+        ) {
+          throw bindingError();
+        }
+      }
+      const ce = liveConv.currentExecution;
+      if (ce) {
+        const sameInput = ce.inputId === liveMsg.id;
+        const sameTurn = !ce.turnId || ce.turnId === turnId;
+        if (ce.phase === 'running' && (!sameInput || !sameTurn)) {
+          throw bindingError();
+        }
+        if (ce.turnId === turnId && !sameInput) {
+          throw bindingError();
+        }
+      }
+      const ti = liveMsg.turnIdentity;
+      if (ti) {
+        if (
+          (ti.inputId && ti.inputId !== liveMsg.id) ||
+          (ti.adapterTurnId && ti.adapterTurnId !== turnId) ||
+          (ti.nativeTurnId && ti.nativeTurnId !== turnId)
+        ) {
+          throw bindingError();
+        }
+      }
+      // If a concurrent ACK arrived during async agent.read(), require exact turnId agreement.
+      if (liveMsg.nativeTurnId) {
+        if (liveMsg.nativeTurnId !== turnId) throw bindingError();
+        message.nativeTurnId = liveMsg.nativeTurnId;
+        message.turnIdentity = liveMsg.turnIdentity;
+        return;
+      }
+      if (message.nativeTurnId) throw bindingError();
+      const existingOwner = store.db
+        .prepare(
+          `SELECT id FROM message_journal
+           WHERE conversation_id=?
+             AND json_extract(data,'$.nativeTurnId')=?
+             AND json_extract(data,'$.role') IN ('user','system')
+           LIMIT 1`,
+        )
+        .get(liveConv.id, turnId) as {id: string} | undefined;
+      if (existingOwner && existingOwner.id !== liveMsg.id) {
+        throw bindingError();
+      }
+      const boundTurnIdentity =
+        liveConv.engine === 'gemini'
+          ? liveMsg.turnIdentity || {
+              quality: 'adapter_input_id' as const,
+              nativeTurnId: null,
+              adapterTurnId: turnId,
+              inputId: liveMsg.id,
+            }
+          : liveMsg.turnIdentity;
+      store.patchMessage(liveMsg.id, {
+        nativeTurnId: turnId,
+        ...(liveConv.engine === 'gemini' && !liveMsg.turnIdentity ? {turnIdentity: boundTurnIdentity} : {}),
+      });
+      message.nativeTurnId = turnId;
+      if (liveConv.engine === 'gemini' && !liveMsg.turnIdentity) {
+        message.turnIdentity = boundTurnIdentity;
+      }
+    });
+  }
+
+  function resolveUncertainAttachments(messages: readonly Message[]): Map<string, readonly Attachment[]> {
+    const byMessageId = new Map<string, readonly Attachment[]>();
+    for (const m of messages) {
+      if (!Array.isArray(m.attachments) || !m.attachments.length) continue;
+      try {
+        byMessageId.set(
+          m.id,
+          m.attachments.map((aid) => store.attachment(aid)),
+        );
+      } catch {
+        // Leave missing/corrupt attachment sets unresolved so transcript fallback fails closed.
+      }
+    }
+    return byMessageId;
+  }
+
   async function reconcile(id: string, explicitOwner = false, autoReadOnly = false) {
     if ((!explicitOwner && !autoReadOnly) || lanes.isRecovering(id)) return;
     lanes.setRecovering(id, true);
@@ -213,7 +394,11 @@ export function createReconciler(ctx: ManagerContext) {
       if (!agent.read) {
         throw new Error('History for this engine is not yet available for automatic reconciliation');
       }
-      const data = await agent.read(c.engine === 'gemini' ? {uncertainMessages: uncertain} : undefined);
+      const data = await agent.read(
+        c.engine === 'gemini'
+          ? {uncertainMessages: uncertain, attachmentsByMessageId: resolveUncertainAttachments(uncertain)}
+          : undefined,
+      );
       if (ownerRecovery && !ownerRecoveryCurrent()) return;
 
       const interrupted: Array<{
@@ -278,6 +463,9 @@ export function createReconciler(ctx: ManagerContext) {
             }
           }
         }
+        if (turn.status === 'completed') {
+          bindUnacknowledgedCompletedTurn(c, message, data.thread?.id, turn.id);
+        }
         if (data.thread?.id === c.nativeId) {
           store.executionTiming.recovered(id, store.executionTiming.identity(c), message.id, turn);
           store.executionSettings.finished(id, turn, store.executionTiming.identity(c));
@@ -336,13 +524,25 @@ export function createReconciler(ctx: ManagerContext) {
             {...store.executionTiming.identity(c), nativeSessionId: data.thread?.id || ''},
             {fromReconcile: true},
           );
+          if (store.get(id).status === 'paused_by_owner') return;
+          const settled = store.message(message.id);
+          if (!settled || settled.status !== 'completed' || settled.completionPending === true) {
+            throw new Error(
+              'Recovered turn completion did not settle the pending message. Verification is required before continuing.',
+            );
+          }
           completed = true;
         } else if (remoteRunning) {
           store.patchMessage(message.id, {status: 'accepted', nativeTurnId: turn.id});
           patch(id, {status: 'running', error: null});
           return;
         } else {
-          if (message.sender && !ownerContinuation) {
+          const isServiceResume = isVerifiedServiceResume(c, message);
+          const isGenuineMail = !!message.sender && !ownerContinuation && !isServiceResume;
+          if (isGenuineMail) {
+            if (silenceEvt) {
+              throw new Error(formatGeminiSilenceTimeoutMailReconcileReason(silenceEvt, unfinishedBgIds));
+            }
             throw Error(
               'Mail turn was interrupted. Verify its receipt and actual outcome; automatic retry is disabled.',
             );
@@ -351,7 +551,21 @@ export function createReconciler(ctx: ManagerContext) {
             if (silenceEvt) {
               throw new Error(formatGeminiSilenceTimeoutReconcileReason(silenceEvt, unfinishedBgIds, false));
             }
+            if (isServiceResume) {
+              const detail = unfinishedBgIds.length ? ` (${unfinishedBgIds.join(', ')})` : '';
+              throw new Error(
+                `Service continuation turn was interrupted with an unfinished operation${detail}. Automatic retry stopped to avoid duplicating completed steps.`,
+              );
+            }
             throw new Error('An operation with an unknown outcome remained after disconnect. Verification is required before continuing.');
+          }
+          if (isServiceResume) {
+            if (silenceEvt) {
+              throw new Error(formatGeminiSilenceTimeoutReconcileReason(silenceEvt, unfinishedBgIds, false));
+            }
+            throw new Error(
+              'Service continuation turn was interrupted before completion. Verify its outcome; automatic retry is disabled.',
+            );
           }
           interrupted.push({
             message,

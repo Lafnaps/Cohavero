@@ -47,12 +47,35 @@ export function sameFileIdentity(
   return sameFileDev(actual.dev,expected.dev,platform)&&String(actual.ino)===expected.ino;
 }
 function noLinks(file:string,missing=false){let p=path.parse(path.resolve(file)).root;for(const part of path.resolve(file).slice(p.length).split(path.sep).filter(Boolean)){p=path.join(p,part);try{if(fs.lstatSync(p).isSymbolicLink())fail('linked path');}catch(e:any){if(missing&&e.code==='ENOENT')return;throw e;}}}
+export function isValidNativeArchiveRef(
+  ref: unknown,
+  platform: NodeJS.Platform = process.platform,
+): ref is NativeArchiveRef {
+  if (!ref || typeof ref !== 'object') return false;
+  const r = ref as Record<string, unknown>;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  return (
+    r.version === 5 &&
+    r.format === 'cohavero-native-archive' &&
+    typeof r.file === 'string' &&
+    r.file.length > 0 &&
+    !/[\x00-\x1f]/.test(r.file) &&
+    pathApi.isAbsolute(r.file) &&
+    typeof r.archiveId === 'string' &&
+    /^[a-zA-Z0-9_-]{1,128}$/.test(r.archiveId) &&
+    typeof r.sealed === 'boolean' &&
+    integer(r.archiveOffset) &&
+    integer(r.archiveBytes) &&
+    integer(r.logicalBytes) &&
+    hex(r.logicalSha256) &&
+    Number.isSafeInteger((r.archiveOffset as number) + (r.logicalBytes as number)) &&
+    (r.archiveOffset as number) + (r.logicalBytes as number) <= (r.archiveBytes as number) &&
+    (!r.sealed || hex(r.archiveSha256)) &&
+    (r.archiveSha256 === undefined || hex(r.archiveSha256))
+  );
+}
 function validate(ref:NativeArchiveRef) {
-  if(!ref||ref.version!==5||ref.format!=='cohavero-native-archive'||typeof ref.file!=='string'||!path.isAbsolute(ref.file)||
-    typeof ref.archiveId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(ref.archiveId)||typeof ref.sealed!=='boolean'||
-    !integer(ref.archiveOffset)||!integer(ref.archiveBytes)||!integer(ref.logicalBytes)||!hex(ref.logicalSha256)||
-    !Number.isSafeInteger(ref.archiveOffset+ref.logicalBytes)||ref.archiveOffset+ref.logicalBytes>ref.archiveBytes||
-    ref.sealed&&!hex(ref.archiveSha256)||ref.archiveSha256!==undefined&&!hex(ref.archiveSha256))fail('invalid typed reference');
+  if(!isValidNativeArchiveRef(ref))fail('invalid typed reference');
 }
 function open(ref:NativeArchiveRef) {
   validate(ref);noLinks(ref.file);const fd=fs.openSync(ref.file,'r');

@@ -292,3 +292,12 @@ export function formatGeminiSilenceTimeoutReconcileReason(
   const subject = colleagueWake ? 'Turn after colleague wake' : 'Gemini turn';
   return `${subject} interrupted by silence timeout (${dur}${details ? `; ${details}` : ''}). Auto-retry stopped to avoid duplicating completed steps.`;
 }
+
+export function formatGeminiSilenceTimeoutMailReconcileReason(
+  payload: GeminiSilenceTimeoutPayload | null | undefined,
+  extraBgTaskIds: readonly string[] = [],
+): string {
+  const dur = formatTimeoutDuration(payload?.timeoutMs);
+  const details = formatSilenceContextDetails(payload, extraBgTaskIds);
+  return `Mail turn was interrupted by Gemini silence timeout (${dur}${details ? `; ${details}` : ''}). Verify its receipt and actual outcome; automatic retry is disabled.`;
+}
