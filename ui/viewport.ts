@@ -164,6 +164,27 @@ export function isGeckoEngine(userAgent: string): boolean {
   return /\bGecko\/\d|\bFirefox\/|\bFennec\//i.test(userAgent);
 }
 
+/**
+ * Identifies mobile GeckoView / Fennec environments that suffer from WebRender
+ * dynamic-toolbar retained display-list clipping. Desktop Firefox on Windows,
+ * macOS, and fine-pointer Linux does not have GeckoView's dynamic chrome bar
+ * and must not run the two-frame `0.05px` padding flush (which causes subtle
+ * 1-2px vertical layout jitter across nested flex containers on desktop).
+ */
+export function isMobileGeckoViewport(
+  userAgent: string,
+  win?: Pick<Window, 'matchMedia'>,
+): boolean {
+  if (!isGeckoEngine(userAgent)) return false;
+  if (/\b(?:Android|Mobile|Tablet|Fennec)\b/i.test(userAgent)) return true;
+  if (/\b(?:Windows NT|Macintosh|Mac OS X)\b/i.test(userAgent)) return false;
+  try {
+    return typeof win?.matchMedia === 'function' && win.matchMedia('(pointer: coarse)').matches;
+  } catch {
+    return false;
+  }
+}
+
 function isOwnedFlushValue(value: string | undefined): boolean {
   const trimmed = (value ?? '').trim();
   if (!trimmed) return false;
@@ -358,7 +379,7 @@ export function mountVisibleViewport(env: VisibleViewportEnv = {}): () => void {
   const rootEl = doc.documentElement;
   const style = rootEl.style;
   const userAgent = env.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '');
-  const gecko = isGeckoEngine(userAgent);
+  const gecko = isMobileGeckoViewport(userAgent, win);
 
   // Lightweight off-flow probe measuring the browser's actual `position: fixed; inset: 0`
   // height without forcing layout on `.workspace`.

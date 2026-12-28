@@ -9,6 +9,7 @@ import {
   createTwoFrameClipFlush,
   hasZeroBottomPadding,
   isGeckoEngine,
+  isMobileGeckoViewport,
   mountVisibleViewport,
   resolveViewportUpdate,
 } from '../ui/viewport.ts';
@@ -21,6 +22,7 @@ function createMockViewportEnv(options: {
   visualOffsetTop?: number;
   scale?: number;
   userAgent?: string;
+  coarsePointer?: boolean;
   targets?: Array<{id?: string; classes: string[]; paddingBottom?: string; computedPaddingBottom?: string}>;
 }) {
   const cssVars = new Map<string, string>();
@@ -134,6 +136,9 @@ function createMockViewportEnv(options: {
     innerHeight: currentFixedHeight,
     scrollX: 0,
     scrollY: 0,
+    matchMedia(query: string) {
+      return {matches: Boolean(options.coarsePointer && query.includes('coarse'))};
+    },
     scrollTo(x: number, y: number) {
       win.scrollX = x;
       win.scrollY = y;
@@ -181,6 +186,9 @@ function createMockViewportEnv(options: {
     },
     emitWindow(type: string) {
       emit(winListeners, type);
+    },
+    emitDocument(type: string) {
+      emit(docListeners, type);
     },
     flushNextRaf() {
       const first = rafQueue.entries().next().value as [number, FrameRequestCallback] | undefined;
@@ -617,4 +625,103 @@ test('isGeckoEngine accurately identifies Fennec / Firefox Gecko without matchin
     ),
     false,
   );
+});
+
+test('isMobileGeckoViewport targets mobile GeckoView/Fennec and excludes desktop Firefox', () => {
+  const coarseWin = {matchMedia: (q: string) => ({matches: q.includes('coarse')}) as MediaQueryList};
+  const fineWin = {matchMedia: () => ({matches: false}) as MediaQueryList};
+
+  // Mobile Android Firefox / Fennec / Tablet
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0', fineWin),
+    true,
+  );
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (Android 15; Tablet; rv:136.0) Gecko/136.0 Firefox/136.0', fineWin),
+    true,
+  );
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (Android 15; Mobile; rv:135.0) Gecko/20100101 Fennec/135.0', fineWin),
+    true,
+  );
+  // Android Fennec requesting "Desktop site" sends X11 Linux UA with coarse pointer
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0', coarseWin),
+    true,
+  );
+
+  // Desktop Firefox (Windows, macOS, fine-pointer Linux) must NOT run mobile clip flush
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0', fineWin),
+    false,
+  );
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0', coarseWin),
+    false,
+  );
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:148.0) Gecko/20100101 Firefox/148.0', fineWin),
+    false,
+  );
+  assert.equal(
+    isMobileGeckoViewport('Mozilla/5.0 (X11; Linux x86_64; rv:148.0) Gecko/20100101 Firefox/148.0', fineWin),
+    false,
+  );
+  // Non-Gecko browsers
+  assert.equal(
+    isMobileGeckoViewport(
+      'Mozilla/5.0 (Linux; Android 15; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36',
+      coarseWin,
+    ),
+    false,
+  );
+});
+
+test('mountVisibleViewport produces zero paddingBottom flush mutations on Desktop Windows Firefox', () => {
+  const env = createMockViewportEnv({
+    fixedHeight: 900,
+    visualHeight: 900,
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0',
+  });
+  const writes: string[] = [];
+  for (const el of env.targetEls) {
+    let val = el.style.paddingBottom;
+    Object.defineProperty(el.style, 'paddingBottom', {
+      get: () => val,
+      set: (next: string) => {
+        writes.push(next);
+        val = next;
+      },
+      configurable: true,
+    });
+  }
+
+  const unmount = env.mount();
+  env.flushAllRafs();
+  env.emitDocument('focusin');
+  env.emitDocument('focusout');
+  env.emitWindow('focus');
+  env.emitWindow(COMPOSER_RESIZED_EVENT);
+  env.emitViewport('resize');
+  env.flushAllRafs();
+  env.flushAllTimers();
+  env.flushAllRafs();
+
+  assert.deepEqual(writes, [], 'Desktop Firefox must never mutate paddingBottom via mobile GeckoView clip flush');
+  unmount();
+});
+
+test('mountVisibleViewport still runs two-frame clip flush on Android Fennec Desktop-site Linux coarse pointer', () => {
+  const env = createMockViewportEnv({
+    fixedHeight: 852,
+    visualHeight: 852,
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0',
+    coarsePointer: true,
+  });
+  const unmount = env.mount();
+  env.flushNextRaf();
+  assert.equal(env.targetEls[0].style.paddingBottom, '0.05px');
+  env.flushNextRaf();
+  assert.equal(env.targetEls[0].style.paddingBottom, '');
+  unmount();
 });

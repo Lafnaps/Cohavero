@@ -329,6 +329,7 @@ async function bundlePanelsHarness() {
     import {ActiveRequestBar} from ${ui('active-request-bar.tsx')};
     import {TaskLimitsDialog} from ${ui('task-limits-dialog.tsx')};
     import {ChatEventLogDialog} from ${ui('chat-event-log-dialog.tsx')};
+    import {COMPOSER_RESIZED_EVENT, mountVisibleViewport} from ${ui('viewport.ts')};
     import {I18nProvider} from ${ui('i18n/index.ts')};
     import {enCore} from ${ui('i18n/locales/en/core.ts')};
     import {ruCore} from ${ui('i18n/locales/ru/core.ts')};
@@ -338,8 +339,9 @@ async function bundlePanelsHarness() {
     const catalogs = {en: enCore, ru: ruCore, ar: arCore, 'zh-CN': zhCNCore};
     const root = createRoot(document.getElementById('root'));
     const calls = window.calls = [];
+    window.viewportTools = {mountVisibleViewport, COMPOSER_RESIZED_EVENT};
     window.mountScenario = (opts) => {
-      const {locale, mode, idle = false} = opts;
+      const {locale, mode, idle = false, queued = true} = opts;
       const initial = {choice: locale, locale, catalog: catalogs[locale], pseudo: false, loadWarning: null};
       const now = Date.parse('2026-07-03T10:12:00.000Z');
       const chat = {
@@ -349,7 +351,7 @@ async function bundlePanelsHarness() {
         engine: 'codex',
         updatedAt: new Date(now).toISOString(),
       };
-      const pendingSnapshot = idle
+      const pendingSnapshot = (idle || !queued)
         ? {conversationId: 'chat-demo', complete: true, items: []}
         : {
             conversationId: 'chat-demo',
@@ -448,6 +450,36 @@ async function bundlePanelsHarness() {
             post: async (url, value) => { calls.push(['post', url, value]); return {}; },
           }),
         );
+      } else if (mode === 'desktopShell') {
+        node = h('div', {className: 'workspace', style: {position: 'fixed', inset: 0, display: 'flex'}},
+          h('main', {style: {flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0}},
+            h('div', {className: 'workspace-stage', style: {flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0}},
+              h('div', {className: 'conversation-column', style: {flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0}},
+                h('div', {className: 'messages', style: {flex: 1, minHeight: 0, overflowY: 'auto'}},
+                  h('div', {className: 'message-inner'}, h('p', null, 'Stable message body')),
+                ),
+                h('div', {className: 'composer-aux-stack'},
+                  h(ActiveRequestBar, {
+                    chat,
+                    phase: 'ready',
+                    serverNow: now,
+                    execution: {phase: 'running', startedAt: now - 95_000},
+                    activeOwnerRequest: {
+                      messageId: 'msg-owner-active',
+                      text: 'Check desktop Firefox chat stability and chevron alignment.',
+                      startedAt: '2026-07-03T10:00:00.000Z',
+                    },
+                    onJumpToMessage: (mid) => calls.push(['jump', mid]),
+                    pendingSnapshot,
+                  }),
+                ),
+                h('footer', {style: {flex: '0 0 auto', padding: '10px 12px'}},
+                  h('textarea', {className: 'composer-probe-input', rows: 1, defaultValue: ''}),
+                ),
+              ),
+            ),
+          ),
+        );
       } else if (mode === 'limits') {
         const revalApi = opts.revalidateInactive
           ? async () => ({
@@ -493,7 +525,7 @@ async function bundlePanelsHarness() {
           onClose: () => calls.push(['close']),
         });
       }
-      root.render(h(I18nProvider, {key: locale + ':' + mode + ':' + idle + ':' + Boolean(opts.fail409), initial}, node));
+      root.render(h(I18nProvider, {key: locale + ':' + mode + ':' + idle + ':' + queued + ':' + Boolean(opts.fail409), initial}, node));
     };
   `;
   const result = await build({
@@ -566,13 +598,69 @@ test('P2 EventLog, Q1 ActiveRequestBar, and TaskLimitsDialog pass Playwright Chr
         await page.locator(`html[lang="${locale}"]`).waitFor();
         assert.equal(await page.locator('.active-request-bar').count(), 0);
 
-        // 2. Q1 ActiveRequestBar: running + queued owner & system items
-        await page.evaluate((loc) => (window as any).mountScenario({locale: loc, mode: 'requestBar', idle: false}), locale);
+        // 2a. Q1 ActiveRequestBar (clock-only, no queue): SVG chevron centered in both collapsed & expanded states
+        await page.evaluate((loc) => (window as any).mountScenario({locale: loc, mode: 'requestBar', idle: false, queued: false}), locale);
         await page.locator('.active-request-bar').waitFor();
         assert.equal(await page.locator('html').getAttribute('dir'), rtl ? 'rtl' : 'ltr');
+        const measureChevron = async (btnSelector: string) =>
+          page.evaluate((sel) => {
+            const bar = document.querySelector<HTMLElement>('.active-request-bar');
+            const row = document.querySelector<HTMLElement>('.request-bar-row');
+            const btn = document.querySelector<HTMLElement>(sel);
+            const svg = btn?.querySelector<SVGSVGElement>('svg.request-bar-chevron');
+            if (!bar || !row || !btn || !svg) return null;
+            const br = btn.getBoundingClientRect();
+            const sr = svg.getBoundingClientRect();
+            const barRect = bar.getBoundingClientRect();
+            const rowRect = row.getBoundingClientRect();
+            return {
+              text: bar.textContent || '',
+              expanded: btn.getAttribute('aria-expanded'),
+              barHeight: barRect.height,
+              rowHeight: rowRect.height,
+              svgW: sr.width,
+              svgH: sr.height,
+              centerOffset: (sr.top + sr.height / 2) - (br.top + br.height / 2),
+              transform: getComputedStyle(svg).transform,
+            };
+          }, btnSelector);
+
+        const clockCollapsed = await measureChevron('.request-bar-clock');
+        assert.ok(clockCollapsed, `${viewport.tag} ${locale} clock chevron missing`);
+        assert.doesNotMatch(clockCollapsed.text, /[\u2303\u2304]/);
+        assert.equal(clockCollapsed.expanded, 'false');
+        assert.ok(Math.abs(clockCollapsed.centerOffset) <= 1.0, `${viewport.tag} ${locale} clock chevron off-center collapsed: ${clockCollapsed.centerOffset}`);
+        assert.ok(Math.abs(clockCollapsed.barHeight - Math.round(clockCollapsed.barHeight)) < 0.01, `${viewport.tag} ${locale} non-integer collapsed bar height: ${clockCollapsed.barHeight}`);
+        assert.ok(Math.abs(clockCollapsed.rowHeight - Math.round(clockCollapsed.rowHeight)) < 0.01, `${viewport.tag} ${locale} non-integer row height: ${clockCollapsed.rowHeight}`);
+
+        await page.locator('.request-bar-clock').click();
+        await page.locator('.request-bar-tray:not([hidden])').waitFor();
+        await page.waitForTimeout(220);
+        const clockExpanded = await measureChevron('.request-bar-clock');
+        assert.ok(clockExpanded);
+        assert.equal(clockExpanded.expanded, 'true');
+        assert.notEqual(clockExpanded.transform, 'none', 'expanded chevron must rotate 180deg');
+        assert.ok(Math.abs(clockExpanded.centerOffset) <= 1.0, `${viewport.tag} ${locale} clock chevron off-center expanded: ${clockExpanded.centerOffset}`);
+        assert.ok(
+          Math.abs(clockExpanded.centerOffset - clockCollapsed.centerOffset) <= 0.5,
+          `${viewport.tag} ${locale} clock chevron vertical shift on toggle: ${clockCollapsed.centerOffset} -> ${clockExpanded.centerOffset}`,
+        );
+        assert.ok(Math.abs(clockExpanded.barHeight - Math.round(clockExpanded.barHeight)) < 0.01, `${viewport.tag} ${locale} non-integer expanded bar height: ${clockExpanded.barHeight}`);
+
+        // 2b. Q1 ActiveRequestBar: running + queued owner & system items (chevron inside queue toggle)
+        await page.evaluate((loc) => (window as any).mountScenario({locale: loc, mode: 'requestBar', idle: false, queued: true}), locale);
+        await page.locator('.active-request-bar').waitFor();
+        const toggleCollapsed = await measureChevron('.request-bar-toggle');
+        assert.ok(toggleCollapsed, `${viewport.tag} ${locale} queue toggle chevron missing`);
+        assert.doesNotMatch(toggleCollapsed.text, /[\u2303\u2304]/);
+        assert.ok(Math.abs(toggleCollapsed.centerOffset) <= 1.0, `${viewport.tag} ${locale} toggle chevron off-center collapsed: ${toggleCollapsed.centerOffset}`);
         await page.locator('.request-bar-preview').click();
         await page.locator('.request-bar-toggle').click();
         await page.locator('.request-bar-tray:not([hidden])').waitFor();
+        await page.waitForTimeout(220);
+        const toggleExpanded = await measureChevron('.request-bar-toggle');
+        assert.ok(toggleExpanded);
+        assert.ok(Math.abs(toggleExpanded.centerOffset) <= 1.0, `${viewport.tag} ${locale} toggle chevron off-center expanded: ${toggleExpanded.centerOffset}`);
         assert.equal(await page.locator('.request-queue[data-queue="owner"] li').count(), 1);
         assert.equal(await page.locator('.request-queue[data-queue="system"] li').count(), 1);
         await assertNoOverflow(
@@ -663,4 +751,63 @@ test('P2 EventLog, Q1 ActiveRequestBar, and TaskLimitsDialog pass Playwright Chr
       });
     }
   }
+
+  await ctx.test('Desktop Windows Firefox UA at 125% DPI produces zero chat paddingBottom jitter across focus and tray events', async () => {
+    const context = await browser.newContext({
+      viewport: {width: 1600, height: 900},
+      deviceScaleFactor: 1.25,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0',
+      timezoneId: 'UTC',
+    });
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(5000);
+      await page.setContent('<!doctype html><html><body><div id="root"></div></body></html>');
+      await page.addStyleTag({content: css});
+      await page.addScriptTag({content: js});
+      await page.evaluate(() => (window as any).mountScenario({locale: 'en', mode: 'desktopShell', idle: false, queued: false}));
+      await page.locator('.active-request-bar').waitFor();
+
+      const stats = await page.evaluate(async () => {
+        const {mountVisibleViewport, COMPOSER_RESIZED_EVENT} = (window as any).viewportTools;
+        const unmount = mountVisibleViewport({userAgent: navigator.userAgent});
+        const targets = Array.from(
+          document.querySelectorAll<HTMLElement>('.workspace, .workspace > main, main > .workspace-stage, .conversation-column'),
+        );
+        let styleMutations = 0;
+        const mo = new MutationObserver(() => {
+          styleMutations += 1;
+        });
+        for (const el of targets) {
+          mo.observe(el, {attributes: true, attributeFilter: ['style']});
+        }
+        const msg = document.querySelector<HTMLElement>('.messages')!;
+        const initialBottom = msg.getBoundingClientRect().bottom;
+        let maxShift = 0;
+
+        const textarea = document.querySelector<HTMLTextAreaElement>('.composer-probe-input')!;
+        textarea.focus();
+        window.dispatchEvent(new Event('focus'));
+        window.dispatchEvent(new Event(COMPOSER_RESIZED_EVENT));
+        textarea.blur();
+        textarea.focus();
+        const deadline = performance.now() + 900;
+        while (performance.now() < deadline) {
+          await new Promise((r) => requestAnimationFrame(r));
+          const shift = Math.abs(msg.getBoundingClientRect().bottom - initialBottom);
+          if (shift > maxShift) maxShift = shift;
+        }
+
+        mo.disconnect();
+        unmount();
+        return {styleMutations, maxShift, targetCount: targets.length};
+      });
+
+      assert.equal(stats.targetCount, 4);
+      assert.equal(stats.styleMutations, 0, 'Desktop Firefox must incur 0 inline style mutations on shell wrappers');
+      assert.equal(stats.maxShift, 0, 'Messages bottom edge must not shift on Desktop Firefox focus/resize');
+    } finally {
+      await context.close();
+    }
+  });
 });

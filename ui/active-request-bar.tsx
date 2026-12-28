@@ -100,6 +100,23 @@ function resized() {
   window.dispatchEvent(new Event(COMPOSER_RESIZED_EVENT));
 }
 
+function RequestBarChevron() {
+  return <svg
+    className="request-bar-chevron"
+    aria-hidden="true"
+    width="12"
+    height="12"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2.2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="m6 9 6 6 6-6" />
+  </svg>;
+}
+
 // Key all local state, including in-flight cancellation and expansion, to this conversation.
 export function ActiveRequestBar(props: BarProps) {
   return props.chat?.id ? <RequestBar key={props.chat.id} {...props}/> : null;
@@ -180,14 +197,15 @@ function RequestBar(props: BarProps) {
         </span>}
         <span>{running ? t('requestBar.workingLabel') : state.label}</span>
         {total && <time dir="ltr">{total}</time>}
-        {!items.length && <span aria-hidden="true">{expanded ? '⌃' : '⌄'}</span>}
+        {!items.length && <RequestBarChevron />}
       </button>}
       {running && request && <button type="button" className="request-bar-preview" dir="auto"
         title={jump ? t('requestBar.jumpToActiveTitle') : t('requestBar.activeDetailsHeading')}
         onClick={jump || toggle}>{preview}</button>}
       {items.length > 0 && <button type="button" className="request-bar-toggle"
         aria-label={queueLabel + ' · ' + t('requestBar.queueExpandAria')} aria-expanded={expanded} aria-controls={trayId} onClick={toggle}>
-        {queueLabel} <span aria-hidden="true">{expanded ? '⌃' : '⌄'}</span>
+        <span>{queueLabel}</span>
+        <RequestBarChevron />
       </button>}
     </div>}
     {refreshError && <p role="status">{t('pendingDeliv.noResendNote', {error: refreshError})}</p>}

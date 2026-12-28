@@ -132,6 +132,21 @@ test('bar falls back to the proven turn clock, guards cancellation and handles a
   assert.doesNotMatch(render(h(ActiveRequestBar, {...active, phase: 'paused'})), /2:05:10|01:10/);
 });
 
+test('ActiveRequestBar uses centered inline SVG chevrons without raw Unicode arrow glyphs', () => {
+  const noQueueHtml = render(h(ActiveRequestBar, {
+    ...active,
+    pendingSnapshot: {conversationId: 'chat', complete: true, items: []},
+  }));
+  assert.doesNotMatch(noQueueHtml, /[\u2303\u2304]/);
+  assert.equal(noQueueHtml.match(/class="request-bar-chevron"/g)?.length, 1);
+  assert.match(noQueueHtml, /<button[^>]*class="request-bar-clock"[^>]*>[\s\S]*?<svg class="request-bar-chevron"[^>]*viewBox="0 0 24 24"[^>]*><path d="m6 9 6 6 6-6"><\/path><\/svg><\/button>/);
+
+  const withQueueHtml = render(h(ActiveRequestBar, {...active, pendingSnapshot}));
+  assert.doesNotMatch(withQueueHtml, /[\u2303\u2304]/);
+  assert.equal(withQueueHtml.match(/class="request-bar-chevron"/g)?.length, 1);
+  assert.match(withQueueHtml, /<button[^>]*class="request-bar-toggle"[^>]*><span>Queue: 4<\/span><svg class="request-bar-chevron"[^>]*viewBox="0 0 24 24"[^>]*><path d="m6 9 6 6 6-6"><\/path><\/svg><\/button>/);
+});
+
 const task = {
   id: 'task', title: 'Release checklist', status: 'running',
   limits: taskLimits({maxDispatches: 0, maxFailures: 10}),
