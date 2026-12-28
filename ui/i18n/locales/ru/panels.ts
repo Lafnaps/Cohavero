@@ -163,6 +163,7 @@ export const ruPanels = {
   'taskCard.filterTaskMessages': 'Только сообщения задачи',
   'taskCard.showingTaskOnly': 'Показаны сообщения задачи',
   'taskCard.checksHeading': 'Проверки · {passed} / {total}',
+  'checksV1.truncatedNotice': 'Показаны последние {shown} из {total} отчётов проверок.',
   'checksV1.status.pass': 'Пройдена',
   'checksV1.status.info': 'Информация',
   'checksV1.status.warn': 'Предупреждение',

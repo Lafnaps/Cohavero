@@ -164,6 +164,7 @@ export const enPanels = {
   'taskCard.filterTaskMessages': 'Only task messages',
   'taskCard.showingTaskOnly': 'Showing task messages',
   'taskCard.checksHeading': 'Checks · {passed} / {total}',
+  'checksV1.truncatedNotice': 'Showing latest {shown} of {total} check reports.',
   'checksV1.status.pass': 'Passed',
   'checksV1.status.info': 'Information',
   'checksV1.status.warn': 'Warning',

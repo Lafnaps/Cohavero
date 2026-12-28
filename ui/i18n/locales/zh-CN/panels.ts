@@ -163,6 +163,7 @@ export const zhCNPanels = {
   'taskCard.filterTaskMessages': '仅显示任务消息',
   'taskCard.showingTaskOnly': '正在显示任务消息',
   'taskCard.checksHeading': '检查 · {passed} / {total}',
+  'checksV1.truncatedNotice': '显示最近 {shown} 条检查报告，共 {total} 条。',
   'checksV1.status.pass': '通过',
   'checksV1.status.info': '信息',
   'checksV1.status.warn': '警告',

@@ -402,10 +402,17 @@
   color: var(--danger, #ffadb5);
 }
 .task-checks,
+.task-check-truncated,
 .task-check-reports,
 .task-check-report {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.task-checks > .task-check-truncated {
+  margin-block: 6px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
 }
 .task-check-reports {
   display: grid;

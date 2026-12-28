@@ -178,6 +178,35 @@ test('audit and arch reject explicit short role, batch and task timeouts and inc
   }
 });
 
+test('config rejects contradictory timeout limits within each defaults layer', () => {
+  for (const [limits, message] of [
+    [{ timeoutSeconds: 600, idleTimeoutSeconds: 900 }, 'idleTimeoutSeconds must be <= timeoutSeconds'],
+    [{ timeoutSeconds: 600, toolIdleTimeoutSeconds: 900 }, 'toolIdleTimeoutSeconds must be <= timeoutSeconds'],
+  ] as const) {
+    const error = { ...invalidRequest, message };
+    assert.throws(() => validateWorkerDefaultsLayer(limits, 'test'), error);
+    for (const scope of [limits, ...WORKER_ROLES.map(role => ({ roleDefaults: { [role]: limits } }))]) {
+      assert.throws(() => validateWorkerPoolConfig({ enabled: true, defaults: scope }), error);
+      assert.throws(() => validateWorkerPoolConfig({ enabled: true, projectDefaults: { alpha: scope } }), error);
+    }
+  }
+  for (const role of ['audit', 'arch'] as const) {
+    const limits = { timeoutSeconds: 1200, idleTimeoutSeconds: 900, toolIdleTimeoutSeconds: 600 };
+    const defaults = { roleDefaults: { [role]: limits } };
+    const error = { ...invalidRequest, message: 'audit and arch roles require toolIdleTimeoutSeconds >= idleTimeoutSeconds' };
+    assert.throws(() => validateWorkerPoolConfig({ enabled: true, defaults }), error);
+    assert.throws(() => validateWorkerPoolConfig({ enabled: true, projectDefaults: { alpha: defaults } }), error);
+    const poolCfg = validateWorkerPoolConfig({
+      enabled: true,
+      defaults: { timeoutSeconds: 600, roleDefaults: { [role]: { idleTimeoutSeconds: 900 } } },
+      projectDefaults: { alpha: { timeoutSeconds: 1200, roleDefaults: { [role]: { toolIdleTimeoutSeconds: 900 } } } },
+    });
+    const resolved = resolveInheritedWorkerConfig({ poolCfg, projectId: 'alpha', task: { ...readOnly, role } });
+    assert.equal(resolved.idleTimeoutSeconds, 900);
+    assert.equal(resolved.toolIdleTimeoutSeconds, 900);
+  }
+});
+
 test('code and unscoped workers keep the original idle timeout bounds', () => {
   const code = resolveInheritedWorkerConfig({ batch: { role: 'arch' }, task: { ...worktree, role: 'code' } });
   assert.equal(code.idleTimeoutSeconds, 240);

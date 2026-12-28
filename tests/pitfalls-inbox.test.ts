@@ -343,9 +343,127 @@ test('audit chunks and marker commit together, with a 40 finding cap and no repl
   assert.ok(rows.every(row => row.occurrencesCount === 1 && row.sourceLabel.endsWith('(P1)')));
 });
 
+test('1369894 upgrade merges moderation and recovers only missing or dropped audit findings once', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE pitfalls_inbox (
+      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, project_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+      task_id TEXT, source_kind TEXT NOT NULL, source_id TEXT NOT NULL, source_label TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL, occurrences_count INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
+      kb_target_ref TEXT, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, reviewed_at TEXT, reviewed_by TEXT
+    );
+    CREATE UNIQUE INDEX idx_pitfalls_inbox_proj_fp ON pitfalls_inbox(project_id, fingerprint);
+    CREATE INDEX idx_pitfalls_inbox_status_seen ON pitfalls_inbox(status, project_id, last_seen_at DESC);
+    CREATE TABLE pitfalls_inbox_worker_runs (
+      project_id TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (project_id, source_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE audit_runs (id TEXT PRIMARY KEY, project_id TEXT, conversation_id TEXT, task_id TEXT,
+      status TEXT, verdict_json TEXT, finished_at TEXT);
+  `);
+  const findings = Array.from({length: 12}, (_, i) => ({
+    severity: i % 3 === 2 ? 'P0' : 'P1', title: i === 9 ? 'x'.repeat(240) : 'Review finding ' + i,
+  }));
+  const audit = db.prepare("INSERT INTO audit_runs VALUES (?, 'p1', 'c1', 't1', 'completed', ?, ?)");
+  audit.run('superseded', JSON.stringify({findings: [findings[0]]}), first);
+  audit.run('prior', JSON.stringify({findings: [
+    {...findings[1], severity: 'P0'}, {severity: 'P1', title: 'X'},
+  ]}), first);
+  audit.run('long', JSON.stringify({findings: [{severity: 'P2', title: 'Ignore suggestion'}, ...findings]}), second);
+  audit.run('new', JSON.stringify({findings: [findings[4]]}), third);
+
+  const insert = db.prepare("INSERT INTO pitfalls_inbox VALUES (?, ?, 'p1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  function legacy(id: string, text: string, sourceId: string, created: string, seen: string,
+    status: PitfallStatus = 'pending', reviewed: string | null = null, count = 1) {
+    const worker = sourceId === 'worker';
+    const normalized = text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[.!;]+$/, '').trimEnd();
+    const fingerprint = createHash('sha256').update('p1\0').update(normalized).digest('hex');
+    insert.run(id, fingerprint, worker ? 'c2' : 'c1', worker ? 't2' : 't1', worker ? 'worker' : 'audit',
+      sourceId, 'Source ' + sourceId, text, count, status, status === 'promoted' ? 'KB/' + id + '.md' : null,
+      created, seen, reviewed, reviewed && 'Reviewer ' + id);
+  }
+  legacy('worker-0', findings[0].title, 'worker', third, third, 'dismissed', third);
+  legacy('worker-11', findings[11].title, 'worker', first, first);
+  db.exec("INSERT INTO pitfalls_inbox_worker_runs VALUES ('p1', 'worker')");
+  legacy('prior', '[P0] ' + findings[1].title, 'prior', first, first, 'dismissed', third);
+  for (const [i, finding] of findings.slice(0, 10).entries()) {
+    const text = ('[' + finding.severity + '] ' + finding.title).slice(0, 240);
+    const status = i === 0 || i === 3 ? 'promoted' : i === 1 || i === 2 ? 'dismissed' : 'pending';
+    legacy('audit-' + i, text, 'long', i === 0 ? first : second, second, status,
+      status === 'pending' ? null : second, i === 0 ? 2 : 1);
+  }
+
+  const before = listPitfallsInbox(db);
+  db.exec(`BEGIN; CREATE TRIGGER reject_merge BEFORE DELETE ON pitfalls_inbox
+    BEGIN SELECT RAISE(ABORT, 'retry migration'); END`);
+  assert.throws(() => installPitfallsInboxSchema(db), /retry migration/);
+  assert.deepEqual(listPitfallsInbox(db), before);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='pitfalls_inbox_audit_runs'").get(), undefined);
+  db.exec('DROP TRIGGER reject_merge');
+  installPitfallsInboxSchema(db);
+  db.exec('COMMIT');
+  const migrated = listPitfallsInbox(db);
+  assert.deepEqual(migrated.counts, {total: 11, promoted: 2, dismissed: 2, pending: 7});
+  assert.ok(migrated.items.every(r => !r.text.startsWith('[P') && r.fingerprint === computePitfallFingerprint('p1', r.text)));
+  assert.deepEqual(migrated.items.find(r => r.id === 'worker-0'), {
+    ...before.items.find(r => r.id === 'worker-0'), createdAt: first, occurrencesCount: 3, status: 'promoted',
+    kbTargetRef: 'KB/audit-0.md', reviewedAt: second, reviewedBy: 'Reviewer audit-0',
+  });
+  assert.deepEqual(migrated.items.find(r => r.text === findings[1].title), {
+    ...before.items.find(r => r.id === 'audit-1'), text: findings[1].title,
+    fingerprint: computePitfallFingerprint('p1', findings[1].title), occurrencesCount: 2, createdAt: first,
+    reviewedAt: third, reviewedBy: 'Reviewer prior',
+  });
+  for (const i of [2, 3]) {
+    const id = 'audit-' + i;
+    assert.deepEqual(migrated.items.find(r => r.id === id), {
+      ...before.items.find(r => r.id === id), text: findings[i].title,
+      fingerprint: computePitfallFingerprint('p1', findings[i].title),
+    });
+  }
+
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 2), {scanned: 2, inserted: 1, deduplicated: 0, hasMore: true});
+  installPitfallsInboxSchema(db);
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), {scanned: 2, inserted: 1, deduplicated: 2, hasMore: false});
+  const completed = listPitfallsInbox(db);
+  assert.deepEqual(completed.counts, {total: 13, promoted: 2, dismissed: 2, pending: 9});
+  assert.equal(completed.items.find(r => r.text === 'X')?.sourceId, 'prior');
+  for (const [i, finding] of findings.entries()) {
+    const row = completed.items.find(r => r.text === finding.title.slice(0, 235))!;
+    assert.equal(row.occurrencesCount, i === 0 ? 3 : [1, 4, 11].includes(i) ? 2 : 1);
+    assert.equal(row.sourceId, i === 0 ? 'worker' : i === 4 ? 'new' : 'long');
+    if (![4, 10, 11].includes(i)) assert.deepEqual(row, migrated.items.find(r => r.id === row.id));
+  }
+  assert.equal(db.prepare("SELECT count(*) AS n FROM pitfalls_inbox_audit_runs WHERE project_id='p1'").get()?.n, 4);
+  installPitfallsInboxSchema(db);
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), {...noBackfill, hasMore: false});
+  assert.deepEqual(listPitfallsInbox(db), completed);
+});
+
+test('superseded audits after the last creation do not hide unrelated missing occurrences', t => {
+  const db = inbox(t);
+  db.exec(`DROP TABLE pitfalls_inbox_audit_runs;
+    CREATE TABLE audit_runs (id TEXT PRIMARY KEY, project_id TEXT, conversation_id TEXT,
+      status TEXT, verdict_json TEXT, finished_at TEXT)`);
+  const audit = db.prepare("INSERT INTO audit_runs VALUES (?, 'p1', 'c1', 'completed', ?, ?)");
+  const verdict = (title: string) => JSON.stringify({findings: [{severity: 'P1', title}]});
+  for (const nowIso of [first, second, third]) {
+    ingestPitfalls(db, {...report, sourceKind: 'audit', sourceId: nowIso, nowIso});
+    audit.run(nowIso, verdict(note), nowIso);
+  }
+  const other = 'Different worker finding';
+  ingestPitfalls(db, {...report, pitfalls: [other]});
+  audit.run('unprocessed', verdict(other), second);
+  installPitfallsInboxSchema(db);
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), {scanned: 4, inserted: 0, deduplicated: 1, hasMore: false});
+  const {items} = listPitfallsInbox(db);
+  assert.deepEqual(items.map(row => [row.sourceId, row.occurrencesCount]), [[third, 3], ['unprocessed', 2]]);
+});
+
 test('audit backfill recovers only unprocessed completed verdicts and is idempotent', t => {
   const db = inbox(t);
-  assert.deepEqual(backfillPitfallsFromAuditRuns(db), noBackfill);
+  const empty = {...noBackfill, hasMore: false};
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), empty);
   db.exec(`CREATE TABLE audit_runs (id TEXT PRIMARY KEY, project_id TEXT, conversation_id TEXT, task_id TEXT,
     status TEXT, verdict_json TEXT, finished_at TEXT, round_number INTEGER, model_label TEXT)`);
   const add = db.prepare("INSERT INTO audit_runs VALUES (?, 'p1', 'c1', 't1', ?, ?, ?, 2, 'Review')");
@@ -358,10 +476,10 @@ test('audit backfill recovers only unprocessed completed verdicts and is idempot
   add.run('cancelled', 'cancelled', verdict, third);
   add.run('invalid', 'completed', '{', first);
   add.run('empty', 'completed', '{"findings":[]}', first);
-  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 0), noBackfill);
-  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 1), {scanned: 1, inserted: 2, deduplicated: 0});
-  assert.deepEqual(backfillPitfallsFromAuditRuns(db), {scanned: 1, inserted: 0, deduplicated: 2});
-  assert.deepEqual(backfillPitfallsFromAuditRuns(db), noBackfill);
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 0), {...noBackfill, hasMore: true});
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 1), {scanned: 1, inserted: 2, deduplicated: 0, hasMore: true});
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 1), {scanned: 1, inserted: 0, deduplicated: 2, hasMore: false});
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), empty);
   const rows = listPitfallsInbox(db).items;
   assert.equal(rows.length, 2);
   assert.ok(rows.every(row => row.occurrencesCount === 2 && row.sourceId === 'later' && row.lastSeenAt === second));

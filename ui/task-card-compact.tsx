@@ -142,9 +142,14 @@ export function TaskCard({
   const plan = task.plan || [];
   const checks = task.checks || [];
   const checkReports: StoredTaskCheckReport[] = Array.isArray(task.checkReports) ? task.checkReports : [];
-  const passed = checks.filter((c: any) => c.status === 'passed').length
-    + checkReports.filter(r => r.status === 'pass' && r.revisionVerified && r.verifyOk !== false).length;
-  const total = checks.length + checkReports.length;
+  const meta = task.checkReportsMeta;
+  const validMeta = typeof meta?.truncated === 'boolean'
+    && [meta.total, meta.passed, meta.shown].every(n => Number.isInteger(n) && n >= 0);
+  const reportPassed = validMeta ? meta.passed
+    : checkReports.filter(r => r.status === 'pass' && r.revisionVerified && r.verifyOk !== false).length;
+  const reportTotal = validMeta ? meta.total : checkReports.length;
+  const passed = checks.filter((c: any) => c.status === 'passed').length + reportPassed;
+  const total = checks.length + reportTotal;
   const stateLabel = task.status === "waiting_owner" && task.report?.status === "waiting_owner"
     ? task.report.waitFor === "external" ? t('taskState.waiting_external')
       : task.report.waitFor === "owner" ? t('taskCard.state.waiting_owner_owner') : getTaskStateLabel("waiting_owner", t)
@@ -387,6 +392,11 @@ export function TaskCard({
               </li>
             ))}
           </ul>}
+          {validMeta && meta.truncated && (
+            <p className="task-check-truncated" role="note">
+              {t('checksV1.truncatedNotice', {shown: fmt.number(meta.shown), total: fmt.number(meta.total)})}
+            </p>
+          )}
           {checkReports.length > 0 && (
             <div className="task-check-reports">
               {checkReports.map(r => <TaskCheckReport key={r.id} report={r} />)}

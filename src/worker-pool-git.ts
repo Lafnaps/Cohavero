@@ -27,7 +27,7 @@ async function runGit(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): 
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
     encoding: 'utf8',
-    env: applyNonInteractiveGitEnv({...process.env}),
+    env: applyNonInteractiveGitEnv({...process.env, LC_ALL: 'C', LANGUAGE: 'C'}),
   });
   return {stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '')};
 }
@@ -40,10 +40,11 @@ export async function resolveGitRepoRoot(dir: string, {exec = runGit}: {exec?: t
   } catch (error) {
     // Only a definitive negative permits implicit read-only jobs to use the original directory.
     const err = error as {code?: unknown; killed?: boolean; signal?: unknown; stderr?: string} | null;
-    if (typeof err?.code === 'number' && Number.isInteger(err.code) && err.code > 0 &&
-        !err.killed && err.signal == null && typeof err.stderr === 'string' &&
-        /^\s*(?:fatal:\s*)?not a git repository\b/i.test(err.stderr) &&
-        !/dubious ownership|permission denied|access (?:is )?denied/i.test(err.stderr)) {
+    const diagnostic = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+    if (err?.code === 128 && !err.killed && err.signal == null && (
+      diagnostic === 'fatal: not a git repository (or any of the parent directories): .git' ||
+      /^fatal: not a git repository \(or any parent up to mount point .+\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/.test(diagnostic)
+    )) {
       throw Object.assign(new Error('Directory is not a Git repository (required for workspace="worktree")'), {
         status: 400, code: 'WORKER_GIT_REPO_REQUIRED',
       });

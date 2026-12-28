@@ -78,6 +78,13 @@ const task = {
   checkReports: [report, {...report, id: 'second', checkId: 'other', revisionVerified: false,
     status: 'warn', summary: '', durationMs: 96, metrics: [], artifactRefs: []}],
 };
+const truncatedTask = {
+  ...task, id: 'truncated', checks: [],
+  checkReports: Array.from({length: 50}, (_, i) => ({
+    ...report, id: `report-${i}`, taskId: 'truncated', verifyOk: true, metrics: [], artifactRefs: [],
+  })),
+  checkReportsMeta: {total: 56, passed: 55, shown: 50, truncated: true},
+};
 const hostFailures = [
   {revisionVerified: false, verifyOk: true, key: 'checksV1.revisionMismatch', tone: 'warn'},
   {revisionVerified: true, verifyOk: false, key: 'checksV1.verifyCommandFailed', tone: 'fail'},
@@ -113,6 +120,7 @@ test('worker, check and pitfall catalogs have identical keys and placeholders in
     return [...names].sort();
   }
   const en = await defaultCatalogLoader.load('en');
+  assert.deepEqual(params(en['checksV1.truncatedNotice']), ['shown', 'total']);
   for (const locale of ['en', 'ru', 'ar', 'zh-CN'] as const) {
     const catalog = await defaultCatalogLoader.load(locale);
     assert.deepEqual(keys(catalog), keys(en), locale);
@@ -170,10 +178,35 @@ for (const locale of SUPPORTED_LOCALES) {
     }
   });
 
+  test(`task checks count all reports and disclose truncation (${locale})`, async () => {
+    const {t, fmt, render} = await localized(locale);
+    const html = render(h(TaskCard, {task: truncatedTask}));
+    const heading = t('taskCard.checksHeading', {passed: fmt.number(55), total: fmt.number(56)});
+    const notice = t('checksV1.truncatedNotice', {shown: fmt.number(50), total: fmt.number(56)});
+    assert.ok(html.includes(`<summary>${heading}</summary>`));
+    assert.ok(html.includes(`<p class="task-check-truncated" role="note">${notice}</p>`));
+    assert.equal(html.match(/class="task-check-report"/g)?.length, 50);
+
+    const meta = {total: 3, passed: 2, shown: 2, truncated: true};
+    const mixed = render(h(TaskCard, {task: {...task, checkReportsMeta: meta}}));
+    assert.ok(mixed.includes(`<summary>${t('taskCard.checksHeading', {passed: 3, total: 5})}</summary>`));
+    assert.ok(mixed.includes(t('checksV1.truncatedNotice', {shown: 2, total: 3})));
+
+    for (const checkReportsMeta of [
+      {total: 2, passed: 1, shown: 2, truncated: false},
+      {...meta, total: Infinity}, {...meta, passed: -1}, {...meta, shown: 1.5}, {...meta, truncated: 'true'},
+    ]) {
+      const card = render(h(TaskCard, {task: {...task, checkReportsMeta}}));
+      assert.ok(card.includes(`<summary>${t('taskCard.checksHeading', {passed: 2, total: 4})}</summary>`));
+      assert.doesNotMatch(card, /task-check-truncated/);
+    }
+  });
+
   test(`task checks combine legacy and structured results with inert artifacts (${locale})`, async () => {
     const {t, fmt, render} = await localized(locale);
     const html = render(h(TaskCard, {task}));
     assert.ok(html.includes(t('taskCard.checksHeading', {passed: 2, total: 4})));
+    assert.doesNotMatch(html, /task-check-truncated/);
     assert.match(html, /task-checks-list.*Prepared.*Signed.*task-check-reports/);
     assert.match(html, /class="task-check-id" dir="ltr">build.output/);
     assert.match(html, /class="task-check-sha" dir="ltr"[^>]*>abcd1234/);
@@ -407,7 +440,7 @@ test('worker badges, structured checks and manual pitfall moderation in Chromium
         await page.addStyleTag({content: css + '\n#root {overflow-y: auto}'});
         await page.addScriptTag({content: js});
         await page.evaluate(props => (window as any).mountUi(props), {
-          locale, catalog, card, batch, tasks: [task, ...rejectedTasks], projects,
+          locale, catalog, card, batch, tasks: [task, ...rejectedTasks, truncatedTask], projects,
         });
         await expect(page.locator('html')).toHaveAttribute('dir', locale === 'ar' ? 'rtl' : 'ltr');
         async function checkWorkerRows(selector: string) {
@@ -469,8 +502,17 @@ test('worker badges, structured checks and manual pitfall moderation in Chromium
           await expect(detail.getByRole('table')).toContainText(fmt.number(12.25) + ' MB');
           await expect(detail.locator('.task-check-artifacts code')).toHaveText(report.artifactRefs[0].path);
         }
+        const truncated = checks.last();
+        const heading = truncated.locator('summary');
+        await expect(heading).toHaveText(t('taskCard.checksHeading', {passed: fmt.number(55), total: fmt.number(56)}));
+        await heading.click();
+        const notice = truncated.getByRole('note');
+        await expect(notice).toBeVisible();
+        await expect(notice).toHaveText(t('checksV1.truncatedNotice', {shown: fmt.number(50), total: fmt.number(56)}));
+        await expect(truncated.locator('.task-check-pill.status-pass')).toHaveCount(50);
         await assertFits(page, '.worker-pool-card,.worker-pool-row,.worker-pool-row-title,.worker-pool-config-meta,' +
-          '.task-card,.task-checks,.task-check-reports,.task-check-report,.task-check-header,.task-check-pill,' +
+          '.task-card,.task-checks,.task-checks > summary,.task-check-truncated,.task-check-reports,' +
+          '.task-check-report,.task-check-header,.task-check-pill,' +
           '.task-check-artifacts,.task-check-metrics-scroll');
 
         async function openInbox() {

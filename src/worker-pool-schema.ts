@@ -6,9 +6,10 @@ import {redactAuditSecrets} from './sidecar-audit-schema.ts';
 import type {HostWhitespaceCheckResult} from './worker-pool-git.ts';
 import {summarizeChecksBundleForCard, type ValidatedChecksBundleV1} from './checks-v1.ts';
 import {
-  validateWorkerEnvMap,
+  validateWorkerDefaultsLayer,
   validateWorkerRole,
   type ResolvedWorkerConfigSnapshot,
+  type WorkerDefaultsLayer,
   type WorkerRole,
 } from './worker-pool-defaults.ts';
 
@@ -87,36 +88,23 @@ export interface WorkerLiveTelemetry {
   tokens: number | null;
 }
 
-interface WorkerRequestDefaults {
+interface WorkerRequestDefaults extends WorkerDefaultsLayer {
   role?: WorkerRole;
-  env?: Record<string, string>;
-  checkWhitespace?: boolean;
 }
 
 export interface StartWorkerItemRequest extends WorkerContextInput, WorkerRequestDefaults {
-  linkIgnoredDirs?: string[];
-  wslDistro?: string;
   verifyTimeoutSeconds?: number;
   label?: string;
   goal: string;
   prompt?: string;
-  engine?: Engine | 'auto';
-  profile?: string;
-  model?: string;
-  effort?: string;
   workspace?: WorkerWorkspaceMode;
   workdir?: string;
   baseRef?: string;
   allowedPaths?: string[];
   verifyCommand?: string;
-  timeoutSeconds?: number;
-  idleTimeoutSeconds?: number;
-  toolIdleTimeoutSeconds?: number;
 }
 
 export interface StartWorkersBatchRequest extends WorkerRequestDefaults {
-  linkIgnoredDirs?: string[];
-  wslDistro?: string;
   key?: string;
   wakeOn?: WorkerWakeMode;
   workdir?: string;
@@ -460,8 +448,6 @@ export interface NormalizedWorkerItemRequest extends WorkerContextInput, WorkerR
   modelExplicit: boolean;
   effortExplicit: boolean;
   idleTimeoutSecondsExplicit: boolean;
-  linkIgnoredDirs?: string[];
-  wslDistro?: string;
   verifyTimeoutSeconds?: number;
   label: string;
   goal: string;
@@ -477,15 +463,11 @@ export interface NormalizedWorkerItemRequest extends WorkerContextInput, WorkerR
   verifyCommand: string | null;
   timeoutSeconds: number;
   timeoutSecondsExplicit: boolean;
-  idleTimeoutSeconds?: number;
-  toolIdleTimeoutSeconds?: number;
 }
 
 export interface NormalizedWorkersBatchRequest extends WorkerRequestDefaults {
   baseRefExplicit: boolean;
   linkIgnoredDirsExplicit: boolean;
-  linkIgnoredDirs?: string[];
-  wslDistro?: string;
   intentKey: string;
   requestHash: string;
   wakeOn: WorkerWakeMode;
@@ -497,17 +479,31 @@ export interface NormalizedWorkersBatchRequest extends WorkerRequestDefaults {
 // Defaults also uses the schema constants. Only invoke its validators at request time.
 function normalizeRequestDefaults(raw: WorkerRequestDefaults, label: string): WorkerRequestDefaults {
   const role = validateWorkerRole(raw.role, label + '.role');
-  const env = validateWorkerEnvMap(raw.env, label + '.env');
-  const {checkWhitespace} = raw;
-  if (checkWhitespace !== undefined && typeof checkWhitespace !== 'boolean') {
-    throw Object.assign(new Error(label + '.checkWhitespace must be boolean'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
-  }
+  // Keep the worker's historical string normalization and omit unspecified fields from the hash.
+  const {env, checkWhitespace, ...scalars} = validateWorkerDefaultsLayer({
+    engine: raw.engine,
+    profile: typeof raw.profile === 'string' ? raw.profile.trim() || 'auto' : raw.profile,
+    model: typeof raw.model === 'string' ? raw.model.trim().slice(0, 128) : raw.model,
+    effort: typeof raw.effort === 'string' ? raw.effort.trim() : raw.effort,
+    timeoutSeconds: raw.timeoutSeconds,
+    idleTimeoutSeconds: raw.idleTimeoutSeconds,
+    toolIdleTimeoutSeconds: raw.toolIdleTimeoutSeconds,
+    env: raw.env,
+    checkWhitespace: raw.checkWhitespace,
+  }, label);
   return {
     ...(role !== undefined && {role}),
     // Key order in an environment map has no effect on a retry.
     ...(env !== undefined && {env: Object.fromEntries(Object.keys(env).sort().map(key => [key, env[key]]))}),
     ...(checkWhitespace !== undefined && {checkWhitespace}),
+    ...scalars,
   };
+}
+
+function validateWslEngine(distro: string | undefined, engine: WorkerRequestDefaults['engine']) {
+  if (distro && engine !== undefined && engine !== 'auto' && engine !== 'codex') {
+    throw Object.assign(new Error('WSL workers require Codex'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
 }
 
 function sanitizeLabel(raw: unknown, index: number): string {
@@ -571,6 +567,7 @@ export function normalizeStartWorkersRequest(
   const batchDefaults = normalizeRequestDefaults(raw, 'batch');
   const batchLinks = parseWorktreeLinkDirs(raw.linkIgnoredDirs);
   const batchDistro = parseDistro(raw.wslDistro);
+  validateWslEngine(batchDistro, batchDefaults.engine);
   const wakeOn: WorkerWakeMode = raw.wakeOn === undefined ? 'all' : raw.wakeOn;
   if (wakeOn !== 'all' && wakeOn !== 'each') {
     throw Object.assign(new Error('wakeOn must be "all" or "each"'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
@@ -596,32 +593,9 @@ export function normalizeStartWorkersRequest(
         {status: 400, code: 'WORKER_REQUEST_INVALID'},
       );
     }
-    const engine = item.engine === undefined ? 'auto' : item.engine;
-    if (!['auto', 'codex', 'gemini', 'claude'].includes(engine)) {
-      throw Object.assign(new Error(`workers[${idx}].engine must be auto, codex, gemini, or claude`), {
-        status: 400,
-        code: 'WORKER_REQUEST_INVALID',
-      });
-    }
+    const defaults = normalizeRequestDefaults(item, `workers[${idx}]`);
     const wslDistro = parseDistro(item.wslDistro) ?? batchDistro;
-    if (wslDistro && engine !== 'auto' && engine !== 'codex') {
-      throw Object.assign(new Error('WSL workers require Codex'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
-    }
-    const profile = typeof item.profile === 'string' && item.profile.trim() ? item.profile.trim() : 'auto';
-    if (profile.length > 64 || /[\x00-\x1f\x7f]/.test(profile)) {
-      throw Object.assign(new Error(`workers[${idx}].profile is invalid`), {
-        status: 400,
-        code: 'WORKER_REQUEST_INVALID',
-      });
-    }
-    const model = typeof item.model === 'string' ? item.model.trim().slice(0, 128) : '';
-    const effort = typeof item.effort === 'string' ? item.effort.trim().toLowerCase() : '';
-    if (effort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
-      throw Object.assign(new Error(`workers[${idx}].effort must be low, medium, high, xhigh, or max`), {
-        status: 400,
-        code: 'WORKER_REQUEST_INVALID',
-      });
-    }
+    validateWslEngine(wslDistro, defaults.engine ?? batchDefaults.engine);
     const workspace: WorkerWorkspaceMode = item.workspace === undefined ? 'worktree' : item.workspace;
     if (workspace !== 'worktree' && workspace !== 'read_only') {
       throw Object.assign(new Error(`workers[${idx}].workspace must be "worktree" or "read_only"`), {
@@ -687,47 +661,9 @@ export function normalizeStartWorkersRequest(
         {status: 400, code: 'WORKER_REQUEST_INVALID'});
     }
 
-    const idleTimeout = item.idleTimeoutSeconds;
-    if (idleTimeout !== undefined && (!Number.isSafeInteger(idleTimeout) ||
-        idleTimeout < MIN_WORKER_IDLE_TIMEOUT_SECONDS || idleTimeout > MAX_WORKER_IDLE_TIMEOUT_SECONDS)) {
-      const range = `${MIN_WORKER_IDLE_TIMEOUT_SECONDS} and ${MAX_WORKER_IDLE_TIMEOUT_SECONDS}`;
-      throw Object.assign(new Error(`workers[${idx}].idleTimeoutSeconds must be an integer between ${range}`), {
-        status: 400, code: 'WORKER_REQUEST_INVALID',
-      });
-    }
-
-    const toolIdleTimeout = item.toolIdleTimeoutSeconds;
-    if (toolIdleTimeout !== undefined && (!Number.isSafeInteger(toolIdleTimeout) ||
-        toolIdleTimeout < MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS || toolIdleTimeout > MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS)) {
-      const range = `${MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS} and ${MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS}`;
-      throw Object.assign(new Error(`workers[${idx}].toolIdleTimeoutSeconds must be an integer between ${range}`), {
-        status: 400, code: 'WORKER_REQUEST_INVALID',
-      });
-    }
-
-    let timeoutSeconds = defaultTimeoutSeconds;
-    let timeoutSecondsExplicit = false;
-    if (item.timeoutSeconds !== undefined) {
-      if (
-        typeof item.timeoutSeconds !== 'number' ||
-        !Number.isSafeInteger(item.timeoutSeconds) ||
-        item.timeoutSeconds < MIN_WORKER_TIMEOUT_SECONDS ||
-        item.timeoutSeconds > MAX_WORKER_TIMEOUT_SECONDS
-      ) {
-        throw Object.assign(
-          new Error(
-            `workers[${idx}].timeoutSeconds must be an integer between ${MIN_WORKER_TIMEOUT_SECONDS} and ${MAX_WORKER_TIMEOUT_SECONDS}`,
-          ),
-          {status: 400, code: 'WORKER_REQUEST_INVALID'},
-        );
-      }
-      timeoutSeconds = item.timeoutSeconds;
-      timeoutSecondsExplicit = true;
-    }
-
     return {
       ...normalizeWorkerContext(item),
-      ...normalizeRequestDefaults(item, `workers[${idx}]`),
+      ...defaults,
       baseRefExplicit: item.baseRef !== undefined || raw.baseRef !== undefined,
       linkIgnoredDirsExplicit: item.linkIgnoredDirs !== undefined,
       wslDistroExplicit: item.wslDistro !== undefined,
@@ -735,14 +671,14 @@ export function normalizeStartWorkersRequest(
       profileExplicit: item.profile !== undefined,
       modelExplicit: item.model !== undefined,
       effortExplicit: item.effort !== undefined,
-      idleTimeoutSecondsExplicit: idleTimeout !== undefined,
+      idleTimeoutSecondsExplicit: item.idleTimeoutSeconds !== undefined,
       label: sanitizeLabel(item.label, idx),
       goal,
       prompt,
-      engine,
-      profile,
-      model,
-      effort,
+      engine: defaults.engine ?? 'auto',
+      profile: defaults.profile ?? 'auto',
+      model: defaults.model ?? '',
+      effort: defaults.effort ?? '',
       workspace,
       workdir,
       baseRef,
@@ -751,10 +687,8 @@ export function normalizeStartWorkersRequest(
       ...((linkIgnoredDirs.length || item.linkIgnoredDirs !== undefined) && {linkIgnoredDirs}),
       ...(wslDistro && {wslDistro}),
       ...(verifyTimeout !== undefined && {verifyTimeoutSeconds: verifyTimeout}),
-      ...(idleTimeout !== undefined && {idleTimeoutSeconds: idleTimeout}),
-      ...(toolIdleTimeout !== undefined && {toolIdleTimeoutSeconds: toolIdleTimeout}),
-      timeoutSeconds,
-      timeoutSecondsExplicit,
+      timeoutSeconds: defaults.timeoutSeconds ?? defaultTimeoutSeconds,
+      timeoutSecondsExplicit: item.timeoutSeconds !== undefined,
     };
   });
 
@@ -830,6 +764,9 @@ export function computeLegacyWorkerBatchHash(
   normalized: NormalizedWorkersBatchRequest,
   storedTimeouts: readonly number[],
 ): string | null {
+  if (normalized.engine !== undefined || normalized.profile !== undefined || normalized.model !== undefined ||
+      normalized.effort !== undefined || normalized.timeoutSeconds !== undefined ||
+      normalized.idleTimeoutSeconds !== undefined || normalized.toolIdleTimeoutSeconds !== undefined) return null;
   const hasDefaults = (w: NormalizedWorkersBatchRequest | NormalizedWorkerItemRequest) =>
     w.role !== undefined || w.env !== undefined || w.checkWhitespace !== undefined ||
     (w.baseRefExplicit && w.baseRef === 'HEAD') || w.linkIgnoredDirsExplicit;

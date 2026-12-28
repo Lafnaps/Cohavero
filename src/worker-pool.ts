@@ -13,9 +13,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {Readable} from 'node:stream';
 import {createHash, randomUUID} from 'node:crypto';
-import {execFile, type ChildProcess} from 'node:child_process';
-import {promisify} from 'node:util';
-import {applyNonInteractiveGitEnv, type Config} from './config.ts';
+import type {ChildProcess} from 'node:child_process';
+import type {Config} from './config.ts';
 import type {Store} from './store.ts';
 import {dataLimits} from './data-limits.ts';
 import {receiveAttachment} from './attachment-storage.ts';
@@ -321,25 +320,6 @@ function rowToWorker(row: any): WorkerRunRecord {
 
 function cardFallbackText(card: WorkerBatchCardSummary): string {
   return `Worker batch (${card.completed}/${card.total} completed, status=${card.status})`;
-}
-
-// The original repo-root resolver also reports WORKER_GIT_REPO_REQUIRED for
-// execution failures and bare repos. Only an explicit Git negative is safe.
-async function confirmNonGitWorkdir(cwd: string) {
-  try {
-    await promisify(execFile)('git', ['rev-parse', '--git-dir'], {
-      cwd, windowsHide: true, timeout: 10_000, encoding: 'utf8',
-      env: applyNonInteractiveGitEnv({...process.env, LC_ALL: 'C'}),
-    });
-  } catch (error: any) {
-    const diagnostic = error?.stderr?.trim();
-    if (error?.code === 128 && !error.killed && (
-      diagnostic === 'fatal: not a git repository (or any of the parent directories): .git' ||
-      /^fatal: not a git repository \(or any parent up to mount point .+\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/.test(diagnostic)
-    )) return;
-  }
-  throw Object.assign(new Error('Could not confirm a non-Git working directory.'),
-    {status: 500, code: 'WORKER_GIT_DETECTION_FAILED'});
 }
 
 function readOnlyCheckoutCwd(worktreePath: string | null, subdir: string, resolvedSha: string): string {
@@ -977,9 +957,16 @@ export class WorkerPoolService {
         projectId,
         batch: {
           role: normalized.role,
+          engine: normalized.engine,
+          profile: normalized.profile,
+          model: normalized.model,
+          effort: normalized.effort,
           wslDistro: normalized.wslDistro,
           linkIgnoredDirs: normalized.linkIgnoredDirsExplicit ? normalized.linkIgnoredDirs : undefined,
           checkWhitespace: normalized.checkWhitespace,
+          timeoutSeconds: normalized.timeoutSeconds,
+          idleTimeoutSeconds: normalized.idleTimeoutSeconds,
+          toolIdleTimeoutSeconds: normalized.toolIdleTimeoutSeconds,
           env: normalized.env,
         },
         task: {
@@ -1056,7 +1043,6 @@ export class WorkerPoolService {
         if (!repoRoot) throw Object.assign(new Error('Missing Git repository root.'), {code: 'WORKER_GIT_DETECTION_FAILED'});
       } catch (error: any) {
         if (item.workspace !== 'read_only' || item.baseRefExplicit || error?.code !== 'WORKER_GIT_REPO_REQUIRED') throw error;
-        if (resolveRepo === resolveGitRepoRoot) await confirmNonGitWorkdir(effectiveWorkdir);
       }
       // Once Git is detected, even an implicit HEAD must resolve to a commit.
       const baseSha = repoRoot ? await resolveGitBaseCommit(repoRoot, item.baseRef) : null;

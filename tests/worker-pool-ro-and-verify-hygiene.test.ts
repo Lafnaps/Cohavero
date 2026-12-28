@@ -59,9 +59,19 @@ test('only an explicit non-repository Git exit permits direct read-only executio
     status: 503, code: 'WORKER_GIT_DETECTION_FAILED', message: 'Could not determine the Git repository root',
   };
   const negative = {code: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git'};
+  const boundary = 'fatal: not a git repository (or any parent up to mount point /mnt)\r\n' +
+    'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).';
+  await assert.rejects(resolveGitRepoRoot(dir, {
+    exec: async () => { throw {...negative, stderr: boundary + '\r\n'}; },
+  }), {status: 400, code: 'WORKER_GIT_REPO_REQUIRED'});
   for (const error of [
     {code: 'ENOENT'}, {code: 'EACCES'}, {...negative, code: 'ETIMEDOUT'}, {...negative, killed: true},
-    {...negative, signal: 'SIGTERM'}, {...negative, code: 0}, {...negative, code: '128'},
+    {...negative, signal: 'SIGTERM'}, {...negative, code: 0}, {...negative, code: 1}, {...negative, code: '128'},
+    {code: 128, stderr: "fatal: not a git repository: 'tests'"},
+    {code: 128, stderr: 'fatal: this operation must be run in a work tree'},
+    {code: 128, stderr: 'fatal: pas un depot git (ou aucun parent): .git'},
+    {...negative, stderr: negative.stderr + '\nextra diagnostic'},
+    {...negative, stderr: boundary + '\nextra diagnostic'},
     {code: 128, stderr: 'fatal: detected dubious ownership in repository'},
     {...negative, stderr: negative.stderr + '\ndubious ownership'},
     {code: 128, stderr: 'fatal: permission denied'}, {code: 128, stderr: ''},
@@ -73,6 +83,25 @@ test('only an explicit non-repository Git exit permits direct read-only executio
   for (const stdout of [' \n', path.join(dir, 'missing')]) {
     await assert.rejects(resolveGitRepoRoot(dir, {exec: async () => ({stdout, stderr: ''})}), failure);
   }
+});
+
+test('a broken .git pointer fails repository detection', async t => {
+  const dir = scratch(t);
+  fs.writeFileSync(path.join(dir, '.git'), 'gitdir: ./missing\n');
+  await assert.rejects(resolveGitRepoRoot(dir), {status: 503, code: 'WORKER_GIT_DETECTION_FAILED'});
+});
+
+test('a non-Git directory is recognized under a localized host environment', async t => {
+  const dir = scratch(t);
+  for (const [key, value] of Object.entries({LANG: 'ru_RU.UTF-8', LC_ALL: 'ru_RU.UTF-8', LANGUAGE: 'ru'})) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+  await assert.rejects(resolveGitRepoRoot(dir), {status: 400, code: 'WORKER_GIT_REPO_REQUIRED'});
 });
 
 test('a committed rename into scope still reports the out-of-scope deletion', async t => {

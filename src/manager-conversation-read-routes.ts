@@ -1,7 +1,10 @@
 import type http from 'node:http';
 import type {Store} from './store.ts';
 import {AttachmentMetadataError} from './store.ts';
-import {listTaskCheckReports, listTaskCheckReportsForTasks} from './checks-v1.ts';
+import {
+  listTaskCheckReports, listTaskCheckReportsForTasks, listTaskCheckReportsSummaryForTasks,
+  type StoredTaskCheckReport, type TaskCheckReportsSummary,
+} from './checks-v1.ts';
 import {findNewerInFamily} from './live-model-catalog.ts';
 import {CodexAgent} from './codex.ts';
 import {geminiSettingsView} from './gemini-integration.ts';
@@ -47,6 +50,18 @@ function hasChecks(store: Store) {
 
 function readChecks(store: Store, filter: Parameters<typeof listTaskCheckReports>[1]) {
   return hasChecks(store) ? listTaskCheckReports(store.db, filter) : [];
+}
+
+function readTaskChecks(store: Store, conversationId: string, taskIds: string[]) {
+  const result = new Map<string, {checkReports: StoredTaskCheckReport[]; checkReportsMeta: TaskCheckReportsSummary}>();
+  if (!taskIds.length || !hasChecks(store)) return result;
+  const shownByTask = listTaskCheckReportsForTasks(store.db, {conversationId, taskIds});
+  if (!shownByTask.size) return result;
+  const summaries = listTaskCheckReportsSummaryForTasks(store.db, {conversationId, taskIds, shownByTask});
+  for (const [taskId, checkReports] of shownByTask) {
+    result.set(taskId, {checkReports, checkReportsMeta: summaries.get(taskId)!});
+  }
+  return result;
 }
 
 function chatPage(store: Store, id: string, params: URLSearchParams, works: readonly Work[]) {
@@ -278,16 +293,11 @@ export async function handleConversationReadRoute(
     const usage = workspaceMail.usageBatch(visibleWorks);
     const origins = readTaskOrigins(store.db, id, visibleWorks);
     const hasRollingMinuteUsage = usage.some((u) => u.createdLastMinute > 0);
-    const reports = hasChecks(store)
-      ? listTaskCheckReportsForTasks(store.db, {conversationId: id, taskIds: visibleWorks.map(w => w.id)})
-      : null;
-    const tasks = visibleWorks.map((w, index) => {
-      const taskReports = reports?.get(w.id);
-      return {
-        ...projectPublicTaskWork(w, workspaceMail.limits(w), usage[index], origins[index]),
-        ...(taskReports?.length ? {checkReports: taskReports} : {}),
-      };
-    });
+    const reports = readTaskChecks(store, id, visibleWorks.map(w => w.id));
+    const tasks = visibleWorks.map((w, index) => ({
+      ...projectPublicTaskWork(w, workspaceMail.limits(w), usage[index], origins[index]),
+      ...reports.get(w.id),
+    }));
     const originByWorkId = new Map(visibleWorks.map((w, index) => [w.id, origins[index]?.originMessageId]));
     const visibleUserTasks = ownerTasks.userTasks(id, visibleWorks, originByWorkId);
     const allUserTasks = visibleWorks.length < allWorks.length
@@ -378,7 +388,6 @@ export async function handleConversationReadRoute(
     );
     const progressTasks = progressTaskStates(store, current, ownerWorks);
     const activeWork = current.activeTaskId ? ownerWorks.find((w) => w.id === current.activeTaskId) || null : null;
-    const taskReports = activeWork && readChecks(store, {conversationId: id, taskId: activeWork.id, limit: 50});
     const activeTask = activeWork
       ? {
           ...projectPublicTaskWork(
@@ -387,7 +396,7 @@ export async function handleConversationReadRoute(
             workspaceMail.usageBatch([activeWork])[0],
             readTaskOrigins(store.db, id, [activeWork])[0],
           ),
-          ...(taskReports?.length ? {checkReports: taskReports} : {}),
+          ...readTaskChecks(store, id, [activeWork.id]).get(activeWork.id),
         }
       : null;
     const taskOptions = ownerWorks.map((w) => ({id: w.id, title: w.title || 'Task'}));

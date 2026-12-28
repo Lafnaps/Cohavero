@@ -17,6 +17,7 @@ import {
   installChecksV1Schema,
   listTaskCheckReports,
   listTaskCheckReportsForTasks,
+  listTaskCheckReportsSummaryForTasks,
   parseChecksV1Payload,
   readChecksV1ReportFile,
   recordTaskCheckReports,
@@ -268,16 +269,32 @@ test('prototype pollution keys are rejected at every object boundary', () => {
 
 test('host paths and sensitive text fail closed in all producer text fields', () => {
   for (const value of ['C:/scratch', 'D:\\build', '\\\\host\\share', '/home/test', '/root/tmp', '/Users/test',
+    '/mnt/c/build/work', '/tmp/cohavero-verify/metrics.json', '/var/log/build.log', '//server/share/test',
+    '/etc/passwd', '/opt/bin', '/usr/bin', '/proc/self', '/sys/class', '/dev/null', '/run/app', '/srv/data',
+    '/bin/tool', '/sbin/tool', '/lib/tool', '/lib64/tool', '/private/file', '/Volumes/Data',
     '~/build', '%USERPROFILE%', 'sk-' + 'x'.repeat(20)]) {
     for (const fields of [
       {checkId: value}, {summary: 'Measured ' + value},
       {metrics: [{name: value, value: 1}]}, {metrics: [{name: 'metric', value: 1, unit: value}]},
       {artifactRefs: [{label: value, path: 'report'}]}, {artifactRefs: [{label: 'report', path: 'out/' + value}]},
+      {artifactRefs: [value]}, {artifactRefs: [{label: 'report', path: value}]},
     ]) {
       const error = assertInvalid(parse({...coverage, ...fields}));
       assert.equal(error.includes(value), false);
     }
   }
+});
+
+test('check IDs cannot start at a root and text screening respects URL and repository boundaries', () => {
+  assertInvalid(parse({...coverage, checkId: '/custom/coverage'}));
+  for (const summary of ['file=/TMP/metrics.json', 'See (/mnt/c/work)', 'source:/etc', '["/var/log"]', 'see //host-a/share_b']) {
+    assertInvalid(parse({...coverage, summary}));
+  }
+  const report = {...coverage, checkId: 'cpp/coverage',
+    metrics: [{name: 'quality/run/time', value: 1, unit: 'items/run'}],
+    artifactRefs: [{label: 'cpp/coverage', path: 'quality/reports/coverage.txt'}],
+    summary: 'See https://example.com/run/1 or http://example.com/tmp/build and quality/var/log'};
+  assert.deepEqual(parse(report).checks, [report]);
 });
 
 test('fixed diagnostics keep sensitive input out of returned bundles', () => {
@@ -427,19 +444,47 @@ test('SQLite schema is idempotent and supports the three lookup indexes', t => {
   }
 });
 
-test('SQLite migrates existing checks once and preserves verification separately from producer status', t => {
+test('SQLite migrates 1369894 checks once using confirmed successful worker verification only', t => {
   const db = database(t);
   const bundle = parse(coverage);
-  const [before] = recordTaskCheckReports(db, {...context, bundle, nowIso});
-  db.exec('ALTER TABLE task_check_reports DROP COLUMN verify_ok');
+  db.exec('CREATE TABLE worker_runs (id TEXT PRIMARY KEY, verify_result_json TEXT)');
+  const add = db.prepare('INSERT INTO worker_runs VALUES (?, ?)');
+  add.run('pass', '{"exitCode":0}');
+  add.run('fail', '{"exitCode":1,"status":"pass"}');
+  add.run('timeout', '{"exitCode":null,"timedOut":true}');
+  add.run('late', '{"exitCode":0,"timedOut":true}');
+  add.run('aborted', '{"exitCode":0,"aborted":true}');
+  add.run('corrupt', '{');
+  add.run('boolean', '{"exitCode":false}');
+  add.run('no-exit', '{}');
+  add.run('none', null);
+  const ids = ['pass', 'fail', 'timeout', 'late', 'aborted', 'missing', 'corrupt', 'boolean', 'no-exit', 'none', null];
+  const before = ids.map(workerId => recordTaskCheckReports(db, {...context, workerId, bundle, nowIso})[0]);
+  db.exec('ALTER TABLE task_check_reports DROP COLUMN verify_ok; BEGIN');
   installChecksV1Schema(db);
+  db.exec("COMMIT; UPDATE worker_runs SET verify_result_json = NULL");
   const [after] = recordTaskCheckReports(db, {...context, bundle, nowIso, verifyOk: false});
   installChecksV1Schema(db);
-  assert.equal(before.verifyOk, true);
   assert.equal(after.status, 'pass');
   assert.equal(after.verifyOk, false);
-  assert.deepEqual(listTaskCheckReports(db, context), [before, after]);
+  assert.deepEqual(listTaskCheckReports(db, {conversationId: context.conversationId}), [
+    ...before.map(row => ({...row, verifyOk: row.workerId === 'pass' || row.workerId === null})), after,
+  ]);
   assert.throws(() => db.exec('UPDATE task_check_reports SET verify_ok = 2'), /CHECK/);
+});
+
+test('without worker history the migration fails closed and rolls back column creation on error', t => {
+  const db = database(t);
+  const bundle = parse(coverage);
+  const [linked] = recordTaskCheckReports(db, {...context, bundle, nowIso});
+  const [direct] = recordTaskCheckReports(db, {...context, workerId: null, bundle, nowIso});
+  db.exec(`ALTER TABLE task_check_reports DROP COLUMN verify_ok;
+    CREATE TRIGGER reject_update BEFORE UPDATE ON task_check_reports BEGIN SELECT RAISE(ABORT, 'retry'); END`);
+  assert.throws(() => installChecksV1Schema(db), /retry/);
+  assert.equal(db.prepare("SELECT 1 FROM pragma_table_info('task_check_reports') WHERE name = 'verify_ok'").get(), undefined);
+  db.exec('DROP TRIGGER reject_update');
+  installChecksV1Schema(db);
+  assert.deepEqual(listTaskCheckReports(db, {conversationId: context.conversationId}), [{...linked, verifyOk: false}, direct]);
 });
 
 test('per-task reports bound each requested task independently and preserve insertion order on ties', t => {
@@ -455,6 +500,13 @@ test('per-task reports bound each requested task independently and preserve inse
     new Map([[taskId, first], ['next', second]]));
   assert.deepEqual(listTaskCheckReportsForTasks(db, {conversationId, taskIds, limitPerTask: 1}),
     new Map([[taskId, [first[0]]], ['next', [second[0]]]]));
+  recordTaskCheckReports(db, {...context, bundle: parse({...coverage, headSha: other}), nowIso});
+  const shownByTask = listTaskCheckReportsForTasks(db, {conversationId, taskIds, limitPerTask: 2});
+  assert.deepEqual(listTaskCheckReportsSummaryForTasks(db, {conversationId, taskIds, shownByTask}), new Map([
+    [taskId, {total: 3, passed: 0, shown: 2, truncated: true}],
+    ['next', {total: 2, passed: 1, shown: 2, truncated: false}],
+  ]));
+  assert.equal(listTaskCheckReportsSummaryForTasks(db, {conversationId, taskIds: [], shownByTask}).size, 0);
 });
 
 test('SQLite round trip preserves normalized checks, provenance, nulls and redacted summaries', t => {

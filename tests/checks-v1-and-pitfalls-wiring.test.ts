@@ -237,20 +237,11 @@ for (const scenario of ['single', 'multi']) {
   });
 }
 
-test('protected identifiers and host paths fail closed across worker storage and every read surface', async t => {
+async function assertRejectedWorkerChecks(t: TestContext, scenarios: Record<string, object>,
+  errors: Record<string, string>, host: string) {
   const h = fixture(t);
   const sha = h.initRepo();
   const protectedValue = 'ephemeral-build-value';
-  const host = 'Z:/scratch/report';
-  const scenarios: Record<string, object> = {
-    identifier: {checkId: protectedValue, headSha: 'f'.repeat(40)},
-    metric: {metrics: [{name: protectedValue, value: 1}]},
-    unit: {metrics: [{name: 'size', value: 1, unit: protectedValue}]},
-    label: {artifactRefs: [{label: protectedValue, path: 'report'}]},
-    path: {artifactRefs: [{label: 'Details', path: 'reports/' + protectedValue}]},
-    hostSummary: {summary: 'See ' + host},
-    hostMetric: {metrics: [{name: host, value: 1}]},
-  };
   const pool = h.workers({verifyRunner: async ({command}) => {
     const check = {schemaVersion: 1, checkId: 'valid', baseSha: sha, headSha: sha, status: 'pass',
       durationMs: 1, metrics: [], summary: 'Measured ' + protectedValue};
@@ -265,8 +256,7 @@ test('protected identifiers and host paths fail closed across worker storage and
   assert.equal(runs.length, Object.keys(scenarios).length);
   const transcripts = [];
   for (const worker of runs) {
-    const schemaError = worker.label === 'hostMetric' ? 'Invalid metric name'
-      : worker.label === 'hostSummary' ? 'Sensitive summary' : 'Report exposed protected environment value';
+    const schemaError = errors[worker.label] ?? 'Report exposed protected environment value';
     assert.equal(worker.status, 'verify_failed', worker.errorMessage ?? '');
     assert.deepEqual(worker.checksReport, {
       version: 1, checks: [], revisionVerified: false, revisionMismatches: [], schemaError, hasFailure: true,
@@ -282,12 +272,44 @@ test('protected identifiers and host paths fail closed across worker storage and
   assert.deepEqual(taskRows, []);
   const checks = await h.request(h.chat + '/checks');
   const tasks = await h.request(h.chat + '/tasks');
+  const chat = await h.request(h.chat + '?view=chat');
   assert.deepEqual(checks.data.checks, []);
   assert.equal(tasks.data.tasks[0].checkReports, undefined);
-  const surfaces = JSON.stringify([workerRows, taskRows, runs, card, wake, view, transcripts, checks.data, tasks.data]);
+  assert.equal(chat.data.activeTask.checkReports, undefined);
+  const surfaces = JSON.stringify([workerRows, taskRows, runs, card, wake, view, transcripts, checks.data, tasks.data, chat.data]);
   assert.equal(surfaces.includes(protectedValue), false);
   assert.equal(surfaces.includes(host), false);
+}
+
+test('protected identifiers and host paths fail closed across worker storage and every read surface', async t => {
+  const protectedValue = 'ephemeral-build-value';
+  const host = 'Z:/scratch/report';
+  await assertRejectedWorkerChecks(t, {
+    identifier: {checkId: protectedValue, headSha: 'f'.repeat(40)},
+    metric: {metrics: [{name: protectedValue, value: 1}]},
+    unit: {metrics: [{name: 'size', value: 1, unit: protectedValue}]},
+    label: {artifactRefs: [{label: protectedValue, path: 'report'}]},
+    path: {artifactRefs: [{label: 'Details', path: 'reports/' + protectedValue}]},
+    hostSummary: {summary: 'See ' + host},
+    hostMetric: {metrics: [{name: host, value: 1}]},
+  }, {hostMetric: 'Invalid metric name', hostSummary: 'Sensitive summary'}, host);
 });
+
+for (const [kind, host] of Object.entries({
+  WSL: '/mnt/c/build/work', temporary: '/tmp/cohavero-verify/metrics.json',
+  POSIX: '/var/log/build.log', UNC: '//server/share/test',
+})) {
+  test(kind + ' paths fail closed in every published check field', async t => {
+    await assertRejectedWorkerChecks(t, {
+      identifier: {checkId: host}, summary: {summary: 'See ' + host},
+      metric: {metrics: [{name: host, value: 1}]}, unit: {metrics: [{name: 'size', value: 1, unit: host}]},
+      label: {artifactRefs: [{label: host, path: 'report'}]}, path: {artifactRefs: [{label: 'Details', path: host}]},
+    }, {
+      identifier: 'Invalid checkId', summary: 'Sensitive summary', metric: 'Invalid metric name',
+      unit: 'Invalid metric unit', label: 'Invalid artifact label', path: 'Invalid artifact path',
+    }, host);
+  });
+}
 
 for (const [scenario, message, expectedCount] of [
   ['fail', 'Checks v1 report failed: quality', 1],
@@ -483,8 +505,9 @@ test('receipt checks bind to post-verify HEAD and raw payloads stay out of verif
     fs.writeFileSync(path.join(cwd, 'tracked.txt'), 'verified\n');
     git(cwd, 'commit', '-qam', 'verify');
     headSha = git(cwd, 'rev-parse', 'HEAD');
-    const report = {schemaVersion: 1, checkId: 'binding', baseSha, headSha, status: 'pass',
-      durationMs: 10, metrics: [], summary: 'Measured ' + 'sample'.repeat(4)};
+    const report = {schemaVersion: 1, checkId: 'cpp/coverage', baseSha, headSha, status: 'pass',
+      durationMs: 10, metrics: [], summary: 'See https://example.com/run/1 for ' + 'sample'.repeat(4),
+      artifactRefs: ['quality/reports/coverage.txt']};
     return {...result, checksReportRaw: JSON.stringify(report)};
   }});
   const item = {goal: 'Check the revision', wslDistro: 'dev', allowedPaths: ['tracked.txt'],
@@ -496,11 +519,13 @@ test('receipt checks bind to post-verify HEAD and raw payloads stay out of verif
   assert.equal(valid.status, 'completed', valid.errorMessage ?? '');
   assert.notEqual(headSha, baseSha);
   assert.equal(valid.checksReport?.revisionVerified, true);
-  assert.equal(valid.checksReport?.checks[0].summary, 'Measured [REDACTED]');
+  assert.equal(valid.checksReport?.checks[0].summary, 'See https://example.com/run/1 for [REDACTED]');
   assert.equal(unreadable.status, 'verify_failed');
   assert.equal(unreadable.checksReport?.schemaError, 'Cannot read report file');
   const rows = listTaskCheckReports(h.db, {conversationId: h.id});
   assert.deepEqual(rows.map(r => [r.expectedHeadSha, r.workerId]), [[headSha, valid.id]]);
+  assert.equal(rows[0].checkId, 'cpp/coverage');
+  assert.equal(rows[0].artifactRefs[0].path, 'quality/reports/coverage.txt');
   const stored = h.db.prepare('SELECT verify_result_json, checks_report_json FROM worker_runs').all();
   assert.doesNotMatch(JSON.stringify([stored, view, wake]), /checksReportRaw|checksReportReadError|samplesample/);
 });
@@ -675,6 +700,58 @@ test('a late Stop suppresses task checks and pitfalls even when verification alr
   assert.equal(listPitfallsInbox(h.db).counts.total, 0);
 });
 
+function historicalAudits(t: TestContext, count: number) {
+  const h = fixture(t);
+  const service = h.audits(async () => { throw new Error('Historical audits must never execute'); });
+  h.db.prepare(`
+    WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM history WHERE n < ?)
+    INSERT INTO audit_runs (id, conversation_id, project_id, origin_scope_id, intent_key, request_hash,
+      initiator, engine, profile, model, model_label, status, request_json, verdict_json, started_at, finished_at)
+    SELECT 'audit-' || n, ?, 'demo', 'scope', 'intent-' || n, 'hash', 'owner', 'codex', 'primary', 'base',
+      'Review', 'completed', '{}', CASE WHEN n = ? THEN ? ELSE ? END, '2026-01-01', '2026-01-02' FROM history
+  `).run(count, h.id, count,
+    JSON.stringify({findings: [{severity: 'P0', title: pitfall}]}),
+    JSON.stringify({findings: [{severity: 'P2', title: 'Minor suggestion'}]}));
+  const claimed = () => h.db.prepare('SELECT count(*) AS n FROM pitfalls_inbox_audit_runs').get()!.n;
+  return {db: h.db, service, claimed};
+}
+
+test('startup drains 1050 historical audits in bounded batches through a long P2-only prefix', async t => {
+  const {db, service, claimed} = historicalAudits(t, 1050);
+  assert.equal(service.reconcileStaleOnStartup(), 0);
+  assert.equal(claimed(), 250);
+  assert.equal(service['pitfallBackfillTimer']?.hasRef(), false);
+  service.reconcileStaleOnStartup();
+  assert.equal(claimed(), 250);
+  await waitFor(() => claimed() === 1050);
+  assert.equal(service['pitfallBackfillTimer'], undefined);
+  assert.deepEqual(listPitfallsInbox(db).items.map(r => [r.sourceId, r.text, r.occurrencesCount]),
+    [['audit-1050', pitfall, 1]]);
+});
+
+test('shutdown cancels pending historical audit backfill', async t => {
+  const {db, service, claimed} = historicalAudits(t, 251);
+  service.reconcileStaleOnStartup();
+  assert.ok(service['pitfallBackfillTimer']);
+  await service.shutdown();
+  assert.equal(service['pitfallBackfillTimer'], undefined);
+  await delay(40);
+  assert.equal(claimed(), 250);
+  assert.equal(listPitfallsInbox(db).counts.total, 0);
+});
+
+test('an unavailable inbox rolls back the background batch and permits a retry', async t => {
+  const {db, service, claimed} = historicalAudits(t, 252);
+  db.exec(`CREATE TRIGGER reject_late BEFORE INSERT ON pitfalls_inbox BEGIN SELECT RAISE(ABORT, 'busy'); END`);
+  service.reconcileStaleOnStartup();
+  await waitFor(() => !service['pitfallBackfillTimer']);
+  assert.equal(claimed(), 250);
+  db.exec('DROP TRIGGER reject_late');
+  service.reconcileStaleOnStartup();
+  assert.equal(claimed(), 252);
+  assert.equal(listPitfallsInbox(db).items[0].occurrencesCount, 1);
+});
+
 test('one worker and two audits share a single pitfall across severity changes and restarts', async t => {
   const h = fixture(t);
   h.initRepo();
@@ -785,9 +862,11 @@ test('GET routes tolerate old schemas without performing any SQLite writes', asy
     const tasks = await h.request(h.chat + '/tasks');
     assert.equal(tasks.status, 200);
     assert.equal('checkReports' in tasks.data.tasks[0], false);
+    assert.equal('checkReportsMeta' in tasks.data.tasks[0], false);
     const chat = await h.request(h.chat + '?view=chat');
     assert.equal(chat.status, 200);
     assert.equal('checkReports' in chat.data.activeTask, false);
+    assert.equal('checkReportsMeta' in chat.data.activeTask, false);
     assert.deepEqual(tables(), []);
   } finally {
     h.db.exec('PRAGMA query_only=OFF');
@@ -796,6 +875,27 @@ test('GET routes tolerate old schemas without performing any SQLite writes', asy
   assert.equal(missing.status, 404);
   assert.equal(missing.data.code, 'PITFALL_NOT_FOUND');
   assert.equal(tables().length, 3);
+});
+
+test('tasks and active chat show 50 recent passes but include an older failure in checkReportsMeta', async t => {
+  const h = fixture(t);
+  installChecksV1Schema(h.db);
+  const headSha = 'a'.repeat(40);
+  const check = {schemaVersion: 1, checkId: 'cpp/coverage', baseSha: null, headSha, durationMs: 1,
+    metrics: [], artifactRefs: ['quality/reports/coverage.txt'], summary: 'See https://example.com/run/1'};
+  const insert = (status: string, nowIso: string) => recordTaskCheckReports(h.db, {
+    conversationId: h.id, projectId: 'demo', taskId: h.taskId, nowIso, expectedHeadSha: headSha,
+    bundle: parseChecksV1Payload(JSON.stringify({...check, status}), {expectedHeadSha: headSha}),
+  });
+  insert('fail', '2026-01-01T00:00:00.000Z');
+  for (let i = 0; i < 55; i++) insert('pass', '2026-01-02T00:00:00.000Z');
+  const tasks = await h.request(h.chat + '/tasks');
+  const chat = await h.request(h.chat + '?view=chat');
+  for (const task of [tasks.data.tasks.find((w: {id: string}) => w.id === h.taskId), chat.data.activeTask]) {
+    assert.equal(task.checkReports.length, 50);
+    assert.ok(task.checkReports.every((r: {status: string}) => r.status === 'pass'));
+    assert.deepEqual(task.checkReportsMeta, {total: 56, passed: 55, shown: 50, truncated: true});
+  }
 });
 
 test('visible older tasks retain their checks when a newer task has 210 reports', async t => {
@@ -827,6 +927,8 @@ test('visible older tasks retain their checks when a newer task has 210 reports'
   for (const suffix of ['', '?include=' + old.id, '?completedLimit=1&include=' + old.id]) {
     const {data} = await h.request(path + suffix);
     assert.deepEqual(data.tasks.find((task: {id: string}) => task.id === old.id).checkReports, expected);
+    assert.deepEqual(data.tasks.find((task: {id: string}) => task.id === old.id).checkReportsMeta,
+      {total: 2, passed: 2, shown: 2, truncated: false});
     assert.equal(data.tasks.find((task: {id: string}) => task.id === newer.id).checkReports.length, 50);
   }
 });

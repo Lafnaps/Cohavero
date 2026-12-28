@@ -44,6 +44,17 @@ export interface PitfallsInboxListResult {
 }
 
 export function installPitfallsInboxSchema(db: DatabaseSync): void {
+  inSavepoint(db, () => {
+    const migrated = db.prepare(`
+      SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'
+        AND name IN ('pitfalls_inbox_legacy_audits', 'pitfalls_inbox_audit_runs')
+    `).get()!.n === 2;
+    createInboxTables(db);
+    if (!migrated) migrateLegacyPitfalls(db);
+  });
+}
+
+function createInboxTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS pitfalls_inbox (
       id TEXT PRIMARY KEY,
@@ -67,6 +78,8 @@ export function installPitfallsInboxSchema(db: DatabaseSync): void {
       ON pitfalls_inbox(project_id, fingerprint);
     CREATE INDEX IF NOT EXISTS idx_pitfalls_inbox_status_seen
       ON pitfalls_inbox(status, project_id, last_seen_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_pitfalls_inbox_audit_source
+      ON pitfalls_inbox(project_id, source_id) WHERE source_kind = 'audit';
 
     -- The inbox keeps only the latest source, so it cannot tell us which
     -- earlier worker reports have already contributed to occurrence counts.
@@ -81,6 +94,51 @@ export function installPitfallsInboxSchema(db: DatabaseSync): void {
       PRIMARY KEY (project_id, source_id)
     ) WITHOUT ROWID;
   `);
+}
+
+// Snapshot the evidence before a merge can replace the audit source with a worker.
+// The table also marks the one-time migration across restarts and bounded backfills.
+function migrateLegacyPitfalls(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pitfalls_inbox_legacy_audits (
+      project_id TEXT NOT NULL, source_id TEXT NOT NULL, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+      PRIMARY KEY (project_id, source_id)
+    ) WITHOUT ROWID;
+    INSERT OR IGNORE INTO pitfalls_inbox_legacy_audits
+      SELECT p.project_id, p.source_id, max(p.created_at), max(p.last_seen_at) FROM pitfalls_inbox p
+      WHERE p.source_kind = 'audit' AND NOT EXISTS (
+        SELECT 1 FROM pitfalls_inbox_audit_runs a WHERE a.project_id = p.project_id AND a.source_id = p.source_id
+      ) GROUP BY p.project_id, p.source_id;
+  `);
+  const find = db.prepare('SELECT * FROM pitfalls_inbox WHERE project_id = ? AND fingerprint = ?');
+  const rename = db.prepare('UPDATE pitfalls_inbox SET fingerprint = ?, text = ? WHERE id = ?');
+  const merge = db.prepare(`
+    UPDATE pitfalls_inbox SET occurrences_count = occurrences_count + ?, created_at = min(created_at, ?),
+      last_seen_at = ?, conversation_id = ?, task_id = ?, source_kind = ?, source_id = ?, source_label = ?,
+      status = ?, kb_target_ref = ?, reviewed_at = ?, reviewed_by = ?
+    WHERE id = ?
+  `);
+  const remove = db.prepare('DELETE FROM pitfalls_inbox WHERE id = ?');
+  const priority = {pending: 0, dismissed: 1, promoted: 2};
+  for (const row of db.prepare('SELECT * FROM pitfalls_inbox ORDER BY id').all()) {
+    const item = toRecord(row);
+    const fingerprint = computePitfallFingerprint(item.projectId, item.text);
+    if (fingerprint === item.fingerprint) continue;
+    const collision = find.get(item.projectId, fingerprint);
+    if (!collision) {
+      rename.run(fingerprint, item.text.trimStart().replace(SEVERITY_PREFIX, ''), item.id);
+      continue;
+    }
+    const existing = toRecord(collision);
+    const latest = item.lastSeenAt > existing.lastSeenAt ? item : existing;
+    const preferItem = priority[item.status] > priority[existing.status] ||
+      (item.status === existing.status && (item.reviewedAt ?? '') > (existing.reviewedAt ?? ''));
+    const review = preferItem ? item : existing;
+    merge.run(item.occurrencesCount, item.createdAt,
+      latest.lastSeenAt, latest.conversationId, latest.taskId, latest.sourceKind, latest.sourceId, latest.sourceLabel,
+      review.status, review.kbTargetRef, review.reviewedAt, review.reviewedBy, existing.id);
+    remove.run(item.id);
+  }
 }
 
 const hostPath = /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root)\/|%USERPROFILE%)/i;
@@ -98,8 +156,10 @@ export function sanitizePitfallText(raw: string): string | null {
   return text && (text.length >= 8 || (text.length >= 7 && /\p{L}\s+\p{L}/u.test(text))) ? text : null;
 }
 
+const SEVERITY_PREFIX = /^\[P[0-2]\]\s*/i;
+
 export function computePitfallFingerprint(projectId: string, text: string): string {
-  const normalized = text.trim().replace(/^\[P[0-2]\]\s*/i, '').toLowerCase()
+  const normalized = text.trim().replace(SEVERITY_PREFIX, '').toLowerCase()
     .replace(/\s+/g, ' ').replace(/[.!;]+$/, '').trimEnd();
   return createHash('sha256').update(projectId).update('\0').update(normalized).digest('hex');
 }
@@ -225,8 +285,48 @@ interface AuditIngestParams extends Omit<IngestParams, 'sourceKind' | 'pitfalls'
   findings: readonly {severity: string; title: string}[];
 }
 
-function prepareAuditIngest(db: DatabaseSync) {
+function prepareLegacyAuditFilter(db: DatabaseSync) {
+  const knownSource = db.prepare(`
+    SELECT 1 FROM pitfalls_inbox_legacy_audits WHERE project_id = ? AND source_id = ?
+    UNION ALL
+    SELECT 1 FROM pitfalls_inbox WHERE project_id = ? AND source_id = ? AND source_kind = 'audit'
+  `);
+  const history = db.prepare(`
+    SELECT max(created_at) AS cutoff, max(last_seen_at) AS latest
+    FROM pitfalls_inbox_legacy_audits WHERE project_id = ?
+  `);
+  const windows = new Map<string, Record<string, SQLOutputValue>>();
+  const present = db.prepare('SELECT created_at, last_seen_at FROM pitfalls_inbox WHERE project_id = ? AND fingerprint = ?');
+  return ({projectId, sourceId, nowIso}: Omit<AuditIngestParams, 'findings'>, eligible: AuditIngestParams['findings']) => {
+    if (!eligible.length) return eligible;
+    const known = knownSource.get(projectId, sourceId, projectId, sourceId);
+    if (!windows.has(projectId)) windows.set(projectId, history.get(projectId)!);
+    const {cutoff, latest} = windows.get(projectId)!;
+    if (!known && (!nowIso || !latest || nowIso > String(latest))) return eligible;
+
+    // 1369894 capped the filtered list before grouping by severity, and included
+    // the prefix in the 240 character limit. A newer source can hide an older run.
+    const imported = eligible.slice(0, MAX_BATCH_SIZE).map(({severity, title}) => {
+      const text = screenedText(title, MAX_PITFALL_TEXT_CHARS);
+      if (!text) return true;
+      let row = present.get(projectId, computePitfallFingerprint(projectId, text));
+      if (!row) {
+        const old = screenedText(`[${severity}] ${title}`, MAX_PITFALL_TEXT_CHARS);
+        if (old) row = present.get(projectId, computePitfallFingerprint(projectId, old));
+      }
+      if (!row) return false;
+      // Repeated occurrences can extend past the last creation without adding a row.
+      return !!known || (!!nowIso && (nowIso <= String(cutoff) ||
+        (String(row.created_at) <= nowIso && nowIso <= String(row.last_seen_at))));
+    });
+    if (!known && !imported.every(Boolean)) return eligible;
+    return eligible.filter((_, index) => !imported[index]);
+  };
+}
+
+function prepareAuditIngest(db: DatabaseSync, reconcileLegacy = false) {
   const ingest = prepareIngest(db);
+  const filterLegacy = reconcileLegacy ? prepareLegacyAuditFilter(db) : null;
   const claim = db.prepare(`
     INSERT INTO pitfalls_inbox_audit_runs (project_id, source_id) VALUES (?, ?)
     ON CONFLICT DO NOTHING
@@ -237,9 +337,10 @@ function prepareAuditIngest(db: DatabaseSync) {
     if (!claim.run(source.projectId, source.sourceId).changes) return totals;
     const eligible = findings.filter(f => (f?.severity === 'P0' || f?.severity === 'P1') &&
       typeof f.title === 'string').slice(0, MAX_AUDIT_FINDINGS);
+    const remaining = filterLegacy ? filterLegacy(source, eligible) : eligible;
     const nowIso = source.nowIso ?? new Date().toISOString();
     for (const severity of ['P1', 'P0']) {
-      const titles = eligible.filter(f => f.severity === severity).map(f => f.title);
+      const titles = remaining.filter(f => f.severity === severity).map(f => f.title);
       for (let i = 0; i < titles.length; i += MAX_BATCH_SIZE) {
         const result = ingest({
           ...source, sourceKind: 'audit', sourceLabel: `${source.sourceLabel ?? 'Audit'} (${severity})`,
@@ -259,7 +360,7 @@ export function ingestAuditFindingsPitfalls(db: DatabaseSync, params: AuditInges
 }
 
 export function backfillPitfallsFromAuditRuns(db: DatabaseSync, limit?: number) {
-  const totals = {scanned: 0, inserted: 0, deduplicated: 0};
+  const totals = {scanned: 0, inserted: 0, deduplicated: 0, hasMore: false};
   const columns = new Set(db.prepare("SELECT name FROM pragma_table_info('audit_runs')").all().map(row => row.name));
   if (!columns.has('verdict_json') || !columns.has('status')) return totals;
   const optional = (name: string) => columns.has(name) ? 'r.' + name : 'NULL';
@@ -270,17 +371,22 @@ export function backfillPitfallsFromAuditRuns(db: DatabaseSync, limit?: number) 
            coalesce(${optional('finished_at')}, ${optional('started_at')}) AS seen_at, r.verdict_json
     FROM audit_runs r
     WHERE r.status = 'completed'
-      AND CASE WHEN json_valid(r.verdict_json) THEN json_array_length(r.verdict_json, '$.findings') > 0 END
       AND NOT EXISTS (
         SELECT 1 FROM pitfalls_inbox_audit_runs a
         WHERE a.project_id = r.project_id AND a.source_id = r.id
       )
+      AND CASE WHEN json_valid(r.verdict_json) THEN json_array_length(r.verdict_json, '$.findings') > 0 END
     ORDER BY seen_at, r.rowid
     LIMIT ?
   `);
-  const ingest = prepareAuditIngest(db);
+  const ingest = prepareAuditIngest(db, true);
   return inSavepoint(db, () => {
-    for (const row of reports.iterate(maxRuns)) {
+    // Probe one extra eligible row without claiming it for this batch.
+    for (const row of reports.iterate(maxRuns < 0 ? -1 : maxRuns + 1)) {
+      if (totals.scanned === maxRuns) {
+        totals.hasMore = true;
+        break;
+      }
       totals.scanned++;
       const result = ingest({
         projectId: String(row.project_id), conversationId: String(row.conversation_id),

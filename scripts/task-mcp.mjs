@@ -24,13 +24,16 @@ const checkItemSchema = {
   required: ["text", "status"],
   additionalProperties: false,
 };
-const workerDefaults = {
+const workerOptions = {
   role: { type: "string", enum: ["code", "audit", "arch"], description: "Select the worker role and its configured defaults." },
   env: { type: "object", additionalProperties: { type: "string" }, description: "Non-sensitive environment variables for the worker and verification command." },
   checkWhitespace: { type: "boolean", description: "Run the host whitespace and line-ending check before committing worktree changes." },
-};
-const workerOptions = {
-  ...workerDefaults,
+  engine: { type: "string", enum: ["auto", "codex", "gemini", "claude"], description: "Optional target engine." },
+  profile: { type: "string", description: "Optional allowlisted profile ID or 'auto'." },
+  model: { type: "string", description: "Optional model ID override." },
+  effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Optional reasoning effort." },
+  timeoutSeconds: { type: "integer", minimum: 60, maximum: 3600, description: "Time limit in seconds for each worker." },
+  idleTimeoutSeconds: { type: "integer", minimum: 30, maximum: 1800, description: "Inactivity timeout in seconds before considering the model stalled." },
   toolIdleTimeoutSeconds: { type: "integer", minimum: 60, maximum: 1800, description: "Inactivity timeout while a worker tool is running." },
 };
 const tools = [
@@ -229,7 +232,7 @@ const tools = [
       properties: {
         key: { type: "string", minLength: 3, maxLength: 128, description: "Required stable idempotency key (3-128 chars, e.g. 'wave-1'); reuse the same key on retry within the same task." },
         wakeOn: { type: "string", enum: ["all", "each"], description: "Wake policy: 'all' (default, one consolidated wake after all workers finish) or 'each' (incremental wake per worker)." },
-        ...workerDefaults,
+        ...workerOptions,
         linkIgnoredDirs: { type: "array", maxItems: 8, uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$" }, description: "Host-approved ignored dependency directories for native worktrees. Read only. Set this to [] on a worker to clear the batch default." },
         wslDistro: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "Default allowed WSL distribution for Codex workers on Windows." },
         workdir: { type: "string", description: "Optional default absolute path to the repository directory for all workers in the batch." },
@@ -245,10 +248,6 @@ const tools = [
               goal: { type: "string", description: "Clear task goal for this worker." },
               ...workerOptions,
               prompt: { type: "string", description: "Optional detailed implementation instructions." },
-              engine: { type: "string", enum: ["auto", "codex", "gemini", "claude"], description: "Optional target engine (default 'auto')." },
-              profile: { type: "string", description: "Optional allowlisted profile ID or 'auto' (default 'auto')." },
-              model: { type: "string", description: "Optional model ID override." },
-              effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Optional reasoning effort." },
               workspace: { type: "string", enum: ["worktree", "read_only"], description: "Isolation mode: 'worktree' (default, isolated git worktree branch) or 'read_only'." },
               workdir: { type: "string", description: "Optional per-worker repository directory override." },
               baseRef: { type: "string", description: "Optional per-worker git base ref override." },
@@ -259,8 +258,6 @@ const tools = [
               wslDistro: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "Run Codex and verification in this allowed WSL distribution on Windows." },
               verifyTimeoutSeconds: { type: "integer", minimum: 30, maximum: 900, description: "Timeout for a worktree verifyCommand, capped by the worker timeout (default 300)." },
               verifyCommand: { type: "string", description: "Optional verification command executed automatically inside the worktree after scope verification (worktree mode only)." },
-              timeoutSeconds: { type: "integer", minimum: 60, maximum: 3600, description: "Optional per-worker timeout in seconds (60..3600)." },
-              idleTimeoutSeconds: { type: "integer", minimum: 30, maximum: 1800, description: "Optional per-worker inactivity timeout in seconds (30..1800) before considering the model stalled." },
             },
             required: ["goal"],
             additionalProperties: false,
@@ -283,10 +280,6 @@ const tools = [
         goal: { type: "string", description: "Clear task goal for this worker." },
         ...workerOptions,
         prompt: { type: "string", description: "Optional detailed instructions." },
-        engine: { type: "string", enum: ["auto", "codex", "gemini", "claude"] },
-        profile: { type: "string" },
-        model: { type: "string" },
-        effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"] },
         workspace: { type: "string", enum: ["worktree", "read_only"] },
         workdir: { type: "string" },
         baseRef: { type: "string" },
@@ -297,8 +290,6 @@ const tools = [
         wslDistro: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "Run Codex and verification in this allowed WSL distribution on Windows." },
         verifyTimeoutSeconds: { type: "integer", minimum: 30, maximum: 900, description: "Timeout for a worktree verifyCommand, capped by the worker timeout (default 300)." },
         verifyCommand: { type: "string" },
-        timeoutSeconds: { type: "integer", minimum: 60, maximum: 3600 },
-        idleTimeoutSeconds: { type: "integer", minimum: 30, maximum: 1800, description: "Optional per-worker inactivity timeout in seconds (30..1800) before considering the model stalled." },
       },
       required: ["key", "goal"],
       additionalProperties: false,

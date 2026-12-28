@@ -18,6 +18,7 @@ import {
 export type WorkerRole = 'code' | 'audit' | 'arch';
 export const WORKER_ROLES = ['code', 'audit', 'arch'] as const;
 export const DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS = 600;
+const AUDIT_TOOL_IDLE_ERROR = 'audit and arch roles require toolIdleTimeoutSeconds >= idleTimeoutSeconds';
 
 export interface WorkerDefaultsLayer {
   engine?: Engine | 'auto';
@@ -140,7 +141,7 @@ const DEFAULT_FIELDS: ReadonlySet<string> = new Set<keyof WorkerDefaultsLayer>([
   'timeoutSeconds', 'idleTimeoutSeconds', 'toolIdleTimeoutSeconds', 'env',
 ]);
 
-export function validateWorkerDefaultsLayer(
+function validateWorkerFields(
   raw: unknown, label: string, options: ValidationOptions = {},
 ): WorkerDefaultsLayer {
   const input = asRecord(raw, label);
@@ -199,6 +200,22 @@ export function validateWorkerDefaultsLayer(
   return result;
 }
 
+export function validateWorkerDefaultsLayer(
+  raw: unknown, label: string, options: ValidationOptions = {},
+): WorkerDefaultsLayer {
+  const result = validateWorkerFields(raw, label, options);
+  // Compare only explicit limits in this layer. Later layers can override inherited limits.
+  if (result.timeoutSeconds !== undefined) {
+    if (result.idleTimeoutSeconds !== undefined && result.idleTimeoutSeconds > result.timeoutSeconds) {
+      invalid('idleTimeoutSeconds must be <= timeoutSeconds');
+    }
+    if (result.toolIdleTimeoutSeconds !== undefined && result.toolIdleTimeoutSeconds > result.timeoutSeconds) {
+      invalid('toolIdleTimeoutSeconds must be <= timeoutSeconds');
+    }
+  }
+  return result;
+}
+
 function requireAuditMinimum(field: 'timeoutSeconds' | 'idleTimeoutSeconds' | 'toolIdleTimeoutSeconds', value?: number) {
   if (value !== undefined && value < DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS) {
     invalid(`audit and arch roles require ${field} >= ${DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS}`);
@@ -221,6 +238,10 @@ export function validateWorkerScopedDefaults(
         requireAuditMinimum('timeoutSeconds', defaults.timeoutSeconds);
         requireAuditMinimum('idleTimeoutSeconds', defaults.idleTimeoutSeconds);
         requireAuditMinimum('toolIdleTimeoutSeconds', defaults.toolIdleTimeoutSeconds);
+        if (defaults.idleTimeoutSeconds !== undefined && defaults.toolIdleTimeoutSeconds !== undefined &&
+            defaults.toolIdleTimeoutSeconds < defaults.idleTimeoutSeconds) {
+          invalid(AUDIT_TOOL_IDLE_ERROR);
+        }
       }
       result.roleDefaults[role] = defaults;
     }
@@ -297,7 +318,9 @@ export function resolveInheritedWorkerConfig(params: {
   for (const [source, layer] of layers) {
     if (!layer) continue;
     // Keep only known preference fields, even when passed a full worker request.
-    const { env, ...overrides } = validateWorkerDefaultsLayer(layer, source, { strictUnknownKeys: false });
+    // Direct task overrides retain the resolver's final wall-clock cap on idle limits.
+    const validate = source === 'task' ? validateWorkerFields : validateWorkerDefaultsLayer;
+    const { env, ...overrides } = validate(layer, source, { strictUnknownKeys: false });
     if (review && isExplicitTimeoutSource(source)) {
       requireAuditMinimum('idleTimeoutSeconds', overrides.idleTimeoutSeconds);
       requireAuditMinimum('toolIdleTimeoutSeconds', overrides.toolIdleTimeoutSeconds);
@@ -338,7 +361,7 @@ export function resolveInheritedWorkerConfig(params: {
   fields.idleTimeoutSeconds = Math.min(fields.timeoutSeconds, fields.idleTimeoutSeconds);
   if (review && fields.toolIdleTimeoutSeconds < fields.idleTimeoutSeconds) {
     if (isExplicitTimeoutSource(sources.toolIdleTimeoutSeconds)) {
-      invalid('audit and arch roles require toolIdleTimeoutSeconds >= idleTimeoutSeconds');
+      invalid(AUDIT_TOOL_IDLE_ERROR);
     }
     sources.toolIdleTimeoutSeconds = 'role';
   }

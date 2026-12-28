@@ -14,6 +14,7 @@ import type {Config, WorkerPoolConfig} from '../src/config.ts';
 import {handleManagerInternalRoute} from '../src/manager-internal-routes.ts';
 import {OwnerTasks} from '../src/owner-tasks.ts';
 import {Store} from '../src/store.ts';
+import type {Profile} from '../src/types.ts';
 import {WorkerPoolService, type WorkerPoolDeps} from '../src/worker-pool.ts';
 import type {WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
 import {createReadOnlyDetachedWorktree} from '../src/worker-pool-git.ts';
@@ -70,6 +71,7 @@ function harness(t: TestContext, deps: Pick<WorkerPoolDeps,
   const workspaceMail = new WorkspaceMail(store);
   const ownerTasks = new OwnerTasks(store, workspaceMail);
   const profile = {id: 'primary', engine: 'codex', path: dir('profile'), model: 'base', effort: 'low', hasLogin: true} as const;
+  const profiles: Profile[] = [profile];
   const chat = store.create({
     title: 'Review', project: 'demo', entity: 'Lead', entityId: 'demo-lead', cwd: repo,
     engine: profile.engine, profile: profile.id, model: profile.model, effort: profile.effort,
@@ -80,7 +82,7 @@ function harness(t: TestContext, deps: Pick<WorkerPoolDeps,
   ownerTasks.bind(chat.id, ownerId);
   const events: unknown[] = [];
   const service = new WorkerPoolService({
-    cfg, store, workspaceMail, ownerTasks, allProfiles: () => [profile],
+    cfg, store, workspaceMail, ownerTasks, allProfiles: () => profiles,
     isLaneStopped: () => false, isProjectStopped: () => false, notify() {}, triggerPump() {},
     event: (...args) => events.push(args),
     execWorker: async () => ({...success, rawOutput: 'Done'}),
@@ -110,7 +112,7 @@ function harness(t: TestContext, deps: Pick<WorkerPoolDeps,
     assert.ok(w.transcriptAttachmentId);
     return fs.readFileSync(materializeAttachment(store.attachment(w.transcriptAttachmentId)).path, 'utf8');
   };
-  return {repo, pool, cfg, chat, workspaceMail, ownerTasks, service, store, events, start, finish, transcript};
+  return {repo, pool, profiles, cfg, chat, workspaceMail, ownerTasks, service, store, events, start, finish, transcript};
 }
 
 test('upgrading an existing worker_runs table preserves rows and tolerates a partial migration', t => {
@@ -179,7 +181,49 @@ test('new batch and worker options are validated, hashed only when supplied, and
   }
 });
 
-test('MCP advertises inherited defaults at both levels and the tool idle timeout on each worker', () => {
+test('batch scalar defaults affect only the batch hash and use the same validation as worker options', () => {
+  const normalize = (batch: object, item: object = {}) => normalizeStartWorkersRequest({
+    key: 'normalize', ...batch, workers: [{goal: 'Test', ...item}],
+  });
+  const omitted = normalize({});
+  const values = {
+    engine: 'auto', profile: 'auto', model: 'review', effort: 'high',
+    timeoutSeconds: 900, idleTimeoutSeconds: 240, toolIdleTimeoutSeconds: 480,
+  } as const;
+  const alternatives = {
+    engine: 'codex', profile: 'primary', model: 'build', effort: 'medium',
+    timeoutSeconds: 3600, idleTimeoutSeconds: 1800, toolIdleTimeoutSeconds: 1800,
+  } as const;
+  for (const key of Object.keys(values) as Array<keyof typeof values>) {
+    assert.equal(Object.hasOwn(omitted, key), false);
+    const updated = normalize({[key]: values[key]});
+    assert.equal(updated[key], values[key]);
+    assert.notEqual(updated.requestHash, omitted.requestHash);
+    assert.notEqual(updated.requestHash, normalize({[key]: alternatives[key]}).requestHash);
+    assert.equal(computeLegacyWorkerBatchHash(updated, [900]), null);
+    assert.deepEqual(updated.workers, omitted.workers);
+    assert.notEqual(normalize({[key]: values[key]}, values).requestHash, normalize({}, values).requestHash);
+  }
+  assert.doesNotThrow(() => normalize({timeoutSeconds: 60, idleTimeoutSeconds: 30, toolIdleTimeoutSeconds: 60}));
+  assert.equal(normalize({...values, effort: ' HIGH ', model: ' review '}).requestHash, normalize(values).requestHash);
+  const invalid = {status: 400, code: 'WORKER_REQUEST_INVALID'};
+  for (const options of [
+    {engine: 'other'}, {profile: 'x'.repeat(65)}, {model: 4}, {effort: 'extreme'},
+    {timeoutSeconds: 59}, {timeoutSeconds: 3601}, {timeoutSeconds: '900'},
+    {idleTimeoutSeconds: 29}, {idleTimeoutSeconds: 1801}, {idleTimeoutSeconds: 30.5},
+    {toolIdleTimeoutSeconds: 59}, {toolIdleTimeoutSeconds: 1801}, {toolIdleTimeoutSeconds: null},
+    {timeoutSeconds: 600, idleTimeoutSeconds: 700}, {timeoutSeconds: 600, toolIdleTimeoutSeconds: 700},
+    {wslDistro: 'dev', engine: 'claude'},
+  ]) {
+    assert.throws(() => normalize(options), invalid);
+    assert.throws(() => normalize({}, options), invalid);
+  }
+  assert.throws(() => normalize({engine: 'claude', wslDistro: 'dev'}, {engine: 'codex'}), invalid);
+  assert.throws(() => normalize({engine: 'gemini'}, {wslDistro: 'dev'}), invalid);
+  assert.doesNotThrow(() => normalize({engine: 'gemini'}, {engine: 'codex', wslDistro: 'dev'}));
+});
+
+test('MCP advertises the same defaults on start_workers, each worker and start_worker', () => {
   const output = execFileSync(process.execPath, ['scripts/task-mcp.mjs'], {
     env: {}, input: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', encoding: 'utf8', windowsHide: true,
   });
@@ -193,10 +237,16 @@ test('MCP advertises inherited defaults at both levels and the tool idle timeout
     assert.equal(schema.env.type, 'object');
     assert.deepEqual(schema.env.additionalProperties, {type: 'string'});
     assert.equal(schema.checkWhitespace.type, 'boolean');
-  }
-  for (const schema of [single, item]) {
-    const {type, minimum, maximum} = schema.toolIdleTimeoutSeconds;
-    assert.deepEqual([type, minimum, maximum], ['integer', 60, 1800]);
+    assert.deepEqual(schema.engine.enum, ['auto', 'codex', 'gemini', 'claude']);
+    assert.equal(schema.profile.type, 'string');
+    assert.equal(schema.model.type, 'string');
+    assert.deepEqual(schema.effort.enum, ['low', 'medium', 'high', 'xhigh', 'max']);
+    for (const [field, min, max] of [
+      ['timeoutSeconds', 60, 3600], ['idleTimeoutSeconds', 30, 1800], ['toolIdleTimeoutSeconds', 60, 1800],
+    ] as const) {
+      const {type, minimum, maximum} = schema[field];
+      assert.deepEqual([type, minimum, maximum], ['integer', min, max]);
+    }
   }
 });
 
@@ -235,6 +285,87 @@ test('the internal start_worker route forwards all worker options and returns on
   assert.equal(worker.whitespaceCheck?.ok, true);
   assert.deepEqual(calls[0].extraEnv, {BUILD: 'runtime-option'});
   assert.equal(calls[0].toolIdleTimeoutMs, 700_000);
+});
+
+test('all six inheritance layers reach the executor with batch defaults and per-worker overrides', async t => {
+  const calls = new Map<string, WorkerEngineExecInput>();
+  const h = harness(t, {
+    resolveGitRepoRoot: async () => {
+      throw Object.assign(new Error('Non-Git directory'), {status: 400, code: 'WORKER_GIT_REPO_REQUIRED'});
+    },
+    execWorker: async input => {
+      calls.set(input.label, input);
+      return {...success, rawOutput: 'Checked'};
+    },
+  });
+  const primary = {engine: 'codex', profile: 'primary'} as const;
+  const secondary = {engine: 'claude', profile: 'secondary'} as const;
+  h.profiles.push({...h.profiles[0], id: secondary.profile, engine: secondary.engine});
+  h.pool.profiles!.secondary = {enabled: true, engine: secondary.engine, maxConcurrent: 1, weight: 10};
+  // Each adjacent pair competes for one env key that later layers leave untouched.
+  h.pool.defaults = {
+    ...primary, model: 'platform', effort: 'low',
+    timeoutSeconds: 1000, idleTimeoutSeconds: 600, toolIdleTimeoutSeconds: 650,
+    env: {BASE: 'platform', SCOPE: 'platform'},
+    roleDefaults: {audit: {
+      ...primary, model: 'platform-review', effort: 'high',
+      timeoutSeconds: 1200, idleTimeoutSeconds: 700, toolIdleTimeoutSeconds: 750,
+      env: {REVIEW: 'platform-role', LOCAL: 'platform-role'},
+    }},
+  };
+  h.pool.projectDefaults = {demo: {
+    ...secondary, model: 'project', effort: 'medium',
+    timeoutSeconds: 1100, idleTimeoutSeconds: 650, toolIdleTimeoutSeconds: 700,
+    env: {SCOPE: 'project', REVIEW: 'project'},
+    roleDefaults: {audit: {
+      ...secondary, model: 'project-review', effort: 'xhigh',
+      timeoutSeconds: 1300, idleTimeoutSeconds: 750, toolIdleTimeoutSeconds: 800,
+      env: {LOCAL: 'project-role', GROUP: 'project-role'},
+    }},
+  }};
+  const batch = {
+    ...primary, model: 'batch-review', effort: 'max',
+    timeoutSeconds: 1400, idleTimeoutSeconds: 800, toolIdleTimeoutSeconds: 850,
+  };
+  const task = {
+    ...secondary, model: 'task-review', effort: 'low',
+    timeoutSeconds: 1500, idleTimeoutSeconds: 850, toolIdleTimeoutSeconds: 900,
+  };
+  const request: StartWorkersBatchRequest = {
+    key: 'six-layers', role: 'audit', ...batch, env: {GROUP: 'batch', SELECTION: 'batch'},
+    workers: [
+      {...reader, label: 'batch'},
+      {...reader, label: 'task', ...task, env: {SELECTION: 'task'}},
+    ],
+  };
+  const started = await h.start(request);
+  const {workers} = await h.finish(started.batch.id);
+  assert.equal(calls.size, 2);
+  for (const [source, expected] of [['batch', batch], ['task', task]] as const) {
+    const worker = workers.find(w => w.label === source)!;
+    assert.equal(worker.status, 'completed', worker.errorMessage ?? '');
+    const input = calls.get(source)!;
+    assert.equal(input.engine, expected.engine);
+    assert.equal(input.profile.id, expected.profile);
+    assert.equal(input.model, expected.model);
+    assert.equal(input.effort, expected.effort);
+    assert.equal(input.timeoutMs, expected.timeoutSeconds * 1000);
+    assert.equal(input.idleTimeoutMs, expected.idleTimeoutSeconds * 1000);
+    assert.equal(input.toolIdleTimeoutMs, expected.toolIdleTimeoutSeconds * 1000);
+    assert.deepEqual(input.extraEnv, {
+      BASE: 'platform', SCOPE: 'project', REVIEW: 'platform-role', LOCAL: 'project-role',
+      GROUP: 'batch', SELECTION: source,
+    });
+    const snapshot = worker.resolvedConfig!;
+    assert.equal(snapshot.role, 'audit');
+    assert.equal(snapshot.sources['env.SELECTION'], source);
+    for (const field of Object.keys(expected) as Array<keyof typeof expected>) {
+      assert.equal(snapshot[field], expected[field]);
+      assert.equal(snapshot.sources[field], source);
+    }
+  }
+  assert.equal((await h.start(request)).duplicate, true);
+  await assert.rejects(h.start({...request, timeoutSeconds: 1401}), {status: 409, code: 'WORKER_BATCH_CONFLICT'});
 });
 
 test('project audit defaults reach both executors and only env keys reach storage, transcripts, cards and wakes', async t => {

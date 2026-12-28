@@ -78,6 +78,13 @@ export interface StoredTaskCheckReport {
   createdAt: string;
 }
 
+export interface TaskCheckReportsSummary {
+  total: number;
+  passed: number;
+  shown: number;
+  truncated: boolean;
+}
+
 interface ExpectedRevision {
   expectedHeadSha?: string | null;
   expectedBaseSha?: string | null;
@@ -85,7 +92,8 @@ interface ExpectedRevision {
 
 const TOO_LARGE = 'Report exceeds the byte limit';
 const SHA = /^[a-f0-9]{40}$/i;
-const HOST_PATH = /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root)\/|%USERPROFILE%)/i;
+// Bound drive letters and UNC shares so URL schemes and relative paths remain valid.
+const HOST_PATH = /(?:^|[\s"'(=:,\[{/\\])[a-z]:[\\/]|\\\\|(?:^|[^:])\/\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|~[\\/]|%USERPROFILE%|(?:^|[\s"'(=:,\[{])\/(?:mnt|tmp|var|etc|opt|usr|proc|sys|dev|run|srv|bin|sbin|lib|lib64|home|Users|root|private|Volumes)(?:\/|$)/i;
 const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
 const REPORT_KEYS = [
   'schemaVersion', 'checkId', 'baseSha', 'headSha', 'status', 'durationMs', 'metrics',
@@ -182,7 +190,7 @@ function parseReport(input: unknown): CheckReportV1 {
     durationMs, metrics, artifactRefs, summary, generatedAt} = input;
   requireValid(schemaVersion === CHECKS_V1_SCHEMA_VERSION, 'Invalid check schemaVersion');
   requireValid(typeof checkId === 'string' && /^[A-Za-z0-9._:/-]{1,128}$/.test(checkId) &&
-    isSafeCheckText(checkId), 'Invalid checkId');
+    !checkId.startsWith('/') && isSafeCheckText(checkId), 'Invalid checkId');
   requireValid(baseSha === null || isSha(baseSha), 'Invalid baseSha');
   requireValid(isSha(headSha), 'Invalid headSha');
   requireValid(isStatus(status, CHECK_STATUSES_V1), 'Invalid check status');
@@ -309,7 +317,30 @@ export function installChecksV1Schema(db: DatabaseSync): void {
       ON task_check_reports(project_id, created_at DESC);
   `);
   if (!db.prepare("SELECT 1 FROM pragma_table_info('task_check_reports') WHERE name = 'verify_ok'").get()) {
-    db.exec('ALTER TABLE task_check_reports ADD COLUMN verify_ok INTEGER NOT NULL DEFAULT 1 CHECK (verify_ok IN (0, 1))');
+    db.exec('SAVEPOINT checks_verify_migration');
+    try {
+      db.exec('ALTER TABLE task_check_reports ADD COLUMN verify_ok INTEGER NOT NULL DEFAULT 1 CHECK (verify_ok IN (0, 1))');
+      const hasResults = db.prepare(`
+        SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'worker_runs'
+          AND (SELECT count(*) FROM pragma_table_info('worker_runs') WHERE name IN ('id', 'verify_result_json')) = 2
+      `).get();
+      // Only direct reports inherit the default. A worker needs a confirmed successful command.
+      db.exec(hasResults ? `
+        UPDATE task_check_reports SET verify_ok = EXISTS (
+          SELECT 1 FROM worker_runs w WHERE w.id = task_check_reports.worker_id
+            AND CASE WHEN json_valid(w.verify_result_json) THEN
+              json_type(w.verify_result_json, '$.exitCode') IN ('integer', 'real')
+              AND json_extract(w.verify_result_json, '$.exitCode') = 0
+              AND coalesce(json_extract(w.verify_result_json, '$.timedOut'), 0) = 0
+              AND coalesce(json_extract(w.verify_result_json, '$.aborted'), 0) = 0
+            END
+        ) WHERE worker_id IS NOT NULL
+      ` : 'UPDATE task_check_reports SET verify_ok = 0 WHERE worker_id IS NOT NULL');
+      db.exec('RELEASE checks_verify_migration');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK TO checks_verify_migration; RELEASE checks_verify_migration');
+      throw error;
+    }
   }
 }
 
@@ -412,6 +443,12 @@ export function listTaskCheckReportsForTasks(db: DatabaseSync, filter: {
   const grouped = new Map<string, StoredTaskCheckReport[]>();
   const {conversationId, taskIds, limitPerTask = 50} = filter;
   if (!taskIds.length) return grouped;
+  const limit = Number.isSafeInteger(limitPerTask) ? Math.max(0, limitPerTask) : 50;
+  if (taskIds.length === 1) {
+    const reports = listTaskCheckReports(db, {conversationId, taskId: taskIds[0], limit});
+    if (reports.length) grouped.set(taskIds[0], reports);
+    return grouped;
+  }
   const query = db.prepare(`
     WITH ranked AS (
       SELECT rowid AS reportId, ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC, rowid ASC) AS rn
@@ -421,7 +458,6 @@ export function listTaskCheckReportsForTasks(db: DatabaseSync, filter: {
     SELECT ${CHECK_COLUMNS} FROM ranked JOIN task_check_reports r ON r.rowid = ranked.reportId
     WHERE rn <= ? ORDER BY task_id, rn
   `);
-  const limit = Number.isSafeInteger(limitPerTask) ? Math.max(0, limitPerTask) : 50;
   for (const row of query.iterate(conversationId, JSON.stringify(taskIds), limit)) {
     const report = storedReport(row as CheckRow);
     const taskId = report.taskId!;
@@ -430,6 +466,30 @@ export function listTaskCheckReportsForTasks(db: DatabaseSync, filter: {
     else grouped.set(taskId, [report]);
   }
   return grouped;
+}
+
+export function listTaskCheckReportsSummaryForTasks(db: DatabaseSync, filter: {
+  conversationId: string;
+  taskIds: readonly string[];
+  shownByTask: ReadonlyMap<string, readonly StoredTaskCheckReport[]>;
+}): Map<string, TaskCheckReportsSummary> {
+  const summaries = new Map<string, TaskCheckReportsSummary>();
+  const {conversationId, taskIds, shownByTask} = filter;
+  if (!taskIds.length) return summaries;
+  const query = db.prepare(`
+    SELECT task_id, count(*) AS total,
+      sum(CASE WHEN status = 'pass' AND revision_verified = 1 AND verify_ok = 1 THEN 1 ELSE 0 END) AS passed
+    FROM task_check_reports
+    WHERE conversation_id = ? AND task_id IN (SELECT value FROM json_each(?))
+    GROUP BY task_id
+  `);
+  for (const row of query.iterate(conversationId, JSON.stringify(taskIds))) {
+    const taskId = String(row.task_id);
+    const total = Number(row.total);
+    const shown = shownByTask.get(taskId)?.length ?? 0;
+    summaries.set(taskId, {total, passed: Number(row.passed), shown, truncated: total > shown});
+  }
+  return summaries;
 }
 
 export function summarizeChecksBundleForCard(bundle: Pick<ValidatedChecksBundleV1, 'checks' | 'revisionVerified' | 'schemaError'>) {

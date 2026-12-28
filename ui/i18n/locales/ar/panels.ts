@@ -163,6 +163,7 @@ export const arPanels = {
   'taskCard.filterTaskMessages': 'رسائل المهمة فقط',
   'taskCard.showingTaskOnly': 'تُعرض رسائل المهمة فقط',
   'taskCard.checksHeading': 'عمليات التحقق · {passed} / {total}',
+  'checksV1.truncatedNotice': 'عرض أحدث {shown} من أصل {total} تقارير فحص.',
   'checksV1.status.pass': 'نجح الفحص',
   'checksV1.status.info': 'معلومات',
   'checksV1.status.warn': 'تحذير',

@@ -270,6 +270,45 @@ test('idle limits default on legacy configs, validate before commit and survive 
   assert.equal(changed.diskSettings?.workerPool.toolIdleTimeoutSeconds, 600);
 });
 
+test('invalid audit and arch timeout defaults block settings saves and config reloads', async t => {
+  const root = makeTempDir('pool-role-timeouts-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { cfg, configPath } = createDiskBackedConfig(root);
+  const deps = { cfg, allProfiles: () => [] };
+  const initial = readWorkerPoolSettingsSnapshot(deps);
+  const original = fs.readFileSync(configPath, 'utf8');
+  const save = (expectedConfigSha256: string, patch = {}) => applyWorkerPoolSettingsUpdate(deps, {
+    expectedConfigSha256, auditMaxConcurrentGlobal: 4, workerPool: { ...initial.workerPool, ...patch },
+  });
+  for (const role of ['audit', 'arch']) {
+    for (const [limits, message] of [
+      [{ timeoutSeconds: 1200, idleTimeoutSeconds: 900, toolIdleTimeoutSeconds: 600 }, /toolIdleTimeoutSeconds >= idleTimeoutSeconds/],
+      [{ timeoutSeconds: 600, idleTimeoutSeconds: 900 }, /idleTimeoutSeconds must be <= timeoutSeconds/],
+      [{ timeoutSeconds: 600, toolIdleTimeoutSeconds: 900 }, /toolIdleTimeoutSeconds must be <= timeoutSeconds/],
+    ] as const) {
+      const defaults = { roleDefaults: { [role]: limits } };
+      const patch = role === 'audit' ? { defaults } : { projectDefaults: { alpha: defaults } };
+      await assert.rejects(save(initial.configSha256, patch), {
+        status: 400, code: 'WORKER_POOL_SETTINGS_INVALID', message,
+      });
+      assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+      assert.deepEqual(readWorkerPoolSettingsSnapshot(deps), initial);
+
+      const disk = JSON.parse(original);
+      Object.assign(disk.workerPool, patch);
+      const invalid = JSON.stringify(disk);
+      fs.writeFileSync(configPath, invalid);
+      assert.throws(() => loadConfigFromPath(configPath), { status: 400, code: 'WORKER_REQUEST_INVALID', message });
+      const snapshot = readWorkerPoolSettingsSnapshot(deps);
+      assert.equal(snapshot.writable, false);
+      assert.match(snapshot.writableReason ?? '', message);
+      await assert.rejects(save(snapshot.configSha256), { status: 409, code: 'CONFIG_FILE_UNSAFE' });
+      assert.equal(fs.readFileSync(configPath, 'utf8'), invalid);
+      fs.writeFileSync(configPath, original);
+    }
+  }
+});
+
 test('each idle limit participates in the in-memory settings revision', async () => {
   for (const field of ['idleTimeoutSeconds', 'toolIdleTimeoutSeconds'] as const) {
     const cfg = { testMode: true, workerPool: { idleTimeoutSeconds: 240, toolIdleTimeoutSeconds: 480 } } as Config;

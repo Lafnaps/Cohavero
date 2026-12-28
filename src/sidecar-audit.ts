@@ -977,6 +977,7 @@ export class SidecarAuditService {
   private readonly pendingRevocations = new Map<string, PendingStopRevocation>();
   private asyncFlushInFlight = false;
   private recoveryTimer?: ReturnType<typeof setTimeout>;
+  private pitfallBackfillTimer?: ReturnType<typeof setTimeout>;
   private readonly execEngine: SidecarEngineExecutor;
   private readonly explicitTimeoutMs?: number;
   private readonly defaultMaxRounds: number;
@@ -1175,6 +1176,18 @@ export class SidecarAuditService {
     return row ? rowToRecord(row) : undefined;
   }
 
+  private backfillAuditPitfalls(): void {
+    if (this.shuttingDown || this.pitfallBackfillTimer) return;
+    try {
+      if (!backfillPitfallsFromAuditRuns(this.deps.store.db, 250).hasMore) return;
+      this.pitfallBackfillTimer = setTimeout(() => {
+        this.pitfallBackfillTimer = undefined;
+        this.backfillAuditPitfalls();
+      }, 10);
+      this.pitfallBackfillTimer.unref?.();
+    } catch { /* Leave the rolled-back batch available for the next reconciliation. */ }
+  }
+
   /**
    * Marks interrupted running/stopping audits on startup (without re-running models):
    * - `stopping` (already cancelled by owner before restart) -> `cancelled` with wake_state='none' (G153-P1-02)
@@ -1183,9 +1196,7 @@ export class SidecarAuditService {
    * from G152 (G153-P1-01).
    */
   reconcileStaleOnStartup(): number {
-    try {
-      backfillPitfallsFromAuditRuns(this.deps.store.db, 500);
-    } catch { /* Inbox recovery must not block audit reconciliation. */ }
+    this.backfillAuditPitfalls();
     const stale = this.deps.store.db
       .prepare("SELECT * FROM audit_runs WHERE status IN ('running', 'stopping')")
       .all()
@@ -2494,6 +2505,10 @@ export class SidecarAuditService {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    if (this.pitfallBackfillTimer) {
+      clearTimeout(this.pitfallBackfillTimer);
+      this.pitfallBackfillTimer = undefined;
+    }
     if (this.recoveryTimer) {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = undefined;
