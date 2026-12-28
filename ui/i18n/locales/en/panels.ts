@@ -48,6 +48,11 @@ export const enPanels = {
   'doc.downloadOriginal': 'Download original',
   'doc.lineRef': 'line {line}',
   'doc.openLinkTitle': 'Open document',
+  'doc.dirSummary': '{count} items',
+  'doc.dirTruncated': 'Showing the first {count} items.',
+  'doc.dirEmpty': 'This folder is empty.',
+  'doc.dirParent': 'Parent folder',
+  'doc.dirListAria': 'Folder contents',
 
   // System messages & error boundary
   'sysmsg.sealedSummary': 'System event · details',

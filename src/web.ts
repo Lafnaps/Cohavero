@@ -114,7 +114,13 @@ const listener: http.RequestListener = (req, res) => diagnosticRequest('web',req
         return;
       } catch(e:any) {
         if (e instanceof DocumentReadError) {
-          return json(res,e.status,{error:e.message,code:e.code,errorKey:e.errorKey,errorParams:e.errorParams});
+          return json(res,e.status,{
+            error:e.message,
+            code:e.code,
+            errorKey:e.errorKey,
+            errorParams:e.errorParams,
+            ...(e.downloadable?{downloadable:true}:{}),
+          });
         }
         return json(res,400,{error:e?.code ? 'Failed to open image' : (e?.message || 'Failed to open image'),errorKey:'web.image',errorParams:{}});
       }

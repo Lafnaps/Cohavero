@@ -73,6 +73,14 @@ export function splitDocumentTargetFragment(cleaned: string): {rawPath: string; 
 }
 
 export function documentLinkPath(rawPath: string): string {
+  if (/^file:/i.test(rawPath)) {
+    try {
+      const url = new URL(rawPath);
+      if (url.protocol === 'file:' && !url.hostname && url.search === '?literal=1') {
+        return decodeURIComponent(url.pathname).replace(/^\/(?=[a-z]:[\\/])/i, '');
+      }
+    } catch { /* fall through to standard cleanup */ }
+  }
   const cleaned = stripInvisibleUrlChars(rawPath).trim();
   let value = splitDocumentTargetFragment(cleaned).rawPath;
   if (/^file:/i.test(value)) {

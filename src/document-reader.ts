@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {getLoadedConfigFile, normalizeValidatedLocalRoot, workspaceDatabase, type Config} from './config.ts';
 import {entities} from './catalog.ts';
 import {contentDatabasePath} from './content-storage.ts';
@@ -26,7 +27,19 @@ const skippedProjectEntry =
 export const DOCUMENT_TEXT_MAX_BYTES = 1024 * 1024;
 export const DOCUMENT_DOWNLOAD_MAX_BYTES = 256 * 1024 * 1024;
 export const DOCUMENT_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+export const DOCUMENT_DIRECTORY_MAX_ENTRIES = 500;
+export const DOCUMENT_PATH_MAX_CHARS = 4096;
+export const DOCUMENT_LITERAL_TARGET_MAX_CHARS = 16384;
 const DOCUMENT_LINK_ERROR_MSG = 'Symbolic links and reparse points are not accessible in project preview.';
+
+export interface DocumentDirectoryEntry {
+  name: string;
+  path: string;
+  target: string;
+  kind: 'directory' | 'file';
+  size?: number;
+  previewKind?: 'image' | 'text' | 'download';
+}
 
 export class DocumentReadError extends Error {
   readonly code: string;
@@ -284,6 +297,43 @@ export function isProtectedPath(root: string, file: string) {
 }
 
 const INTERNAL_WORK_SUBDIRS = ['backup-exports', 'profile-transfers', 'attachments'] as const;
+const INTERNAL_WORK_SUBDIRS_SET = new Set<string>(INTERNAL_WORK_SUBDIRS);
+const DIRECTORY_NAME_COLLATOR = new Intl.Collator('en', {numeric: true, sensitivity: 'base'});
+
+function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function normalizeNameKey(name: string): string {
+  return process.platform === 'win32' ? name.toLowerCase() : name;
+}
+
+export function encodeLiteralDocumentTarget(absPath: string): string {
+  const url = pathToFileURL(absPath);
+  url.search = '?literal=1';
+  return url.href;
+}
+
+function encodeSupportedLiteralTarget(absPath: string): string | null {
+  if (!absPath || absPath.length > DOCUMENT_PATH_MAX_CHARS) return null;
+  const encoded = encodeLiteralDocumentTarget(absPath);
+  return encoded.length <= DOCUMENT_LITERAL_TARGET_MAX_CHARS ? encoded : null;
+}
+
+function hasSkippedRelativeSegment(relative: string): boolean {
+  return Boolean(relative) && relative.split(/[\\/]/).some((seg) => skippedProjectEntry.test(seg));
+}
+
+function mapDirectoryFsError(e: any, targetPath: string): DocumentReadError {
+  let swappedLink = false;
+  try { swappedLink = fs.lstatSync(targetPath).isSymbolicLink(); } catch { /* ignore */ }
+  if (swappedLink || pathHasSymlinkSegment(targetPath)) {
+    return new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+  }
+  if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return documentChanged();
+  return new DocumentReadError('Could not read the file.', {code: 'DOCUMENT_READ_FAILED', status: 400});
+}
 
 export function isInternalWorkPath(cfg: Pick<Config, 'work'>, file: string): boolean {
   const workRoot = path.resolve(cfg.work);
@@ -292,53 +342,60 @@ export function isInternalWorkPath(cfg: Pick<Config, 'work'>, file: string): boo
   const rel = path.relative(workRoot, resolved);
   if (!rel) return false;
   const firstSegment = rel.split(/[\\/]/)[0]?.toLowerCase() || '';
-  return INTERNAL_WORK_SUBDIRS.includes(firstSegment as (typeof INTERNAL_WORK_SUBDIRS)[number]);
+  return INTERNAL_WORK_SUBDIRS_SET.has(firstSegment);
 }
 
-function pushSqliteFiles(list: string[], dbFile: string): void {
-  const resolved = path.resolve(dbFile);
-  list.push(resolved, resolved + '-wal', resolved + '-shm', resolved + '-journal');
+interface InternalAppPathMatcher {
+  cfgDirNorm?: string;
+  cfgPrefixNorm?: string;
+  exactFiles: Set<string>;
+  exactRawFiles: string[];
+  internalDirs: string[];
 }
 
-function isInternalAppPath(cfg: Config, file: string): boolean {
-  const resolved = path.resolve(file);
+function createInternalAppPathMatcher(cfg: Config): InternalAppPathMatcher {
+  const exactFiles = new Set<string>();
+  const exactRawFiles: string[] = [];
+  const addExact = (p: string) => {
+    const resolved = path.resolve(p);
+    const key = normalizePathKey(resolved);
+    if (exactFiles.has(key)) return;
+    exactFiles.add(key);
+    exactRawFiles.push(resolved);
+  };
+  let cfgDirNorm: string | undefined;
+  let cfgPrefixNorm: string | undefined;
   const loadedConfig = getLoadedConfigFile(cfg);
   if (loadedConfig) {
     const cfgResolved = path.resolve(loadedConfig);
-    const cfgDir = path.dirname(cfgResolved);
-    const cfgBase = path.basename(cfgResolved);
-    if (samePathNormalized(resolved, cfgResolved)) return true;
-    if (samePathNormalized(path.dirname(resolved), cfgDir)) {
-      const targetBase = path.basename(resolved);
-      const matchesStaging =
-        process.platform === 'win32'
-          ? targetBase.toLowerCase().startsWith(cfgBase.toLowerCase() + '.')
-          : targetBase.startsWith(cfgBase + '.');
-      if (matchesStaging) return true;
-    }
+    addExact(cfgResolved);
+    cfgDirNorm = normalizePathKey(path.dirname(cfgResolved));
+    cfgPrefixNorm = normalizeNameKey(path.basename(cfgResolved)) + '.';
   }
-  const dbFiles: string[] = [];
+  const addSqlite = (dbFile: string) => {
+    const resolved = path.resolve(dbFile);
+    for (const suffix of ['', '-wal', '-shm', '-journal']) addExact(resolved + suffix);
+  };
   let eventBodiesDir: string | null = null;
   if (cfg.databasePath || cfg.runtime) {
     const mainDb = path.resolve(workspaceDatabase(cfg));
     const dbDir = path.dirname(mainDb);
-    pushSqliteFiles(dbFiles, mainDb);
-    pushSqliteFiles(dbFiles, contentDatabasePath(mainDb));
-    pushSqliteFiles(dbFiles, coldDatabasePath(mainDb));
-    pushSqliteFiles(dbFiles, path.join(dbDir, 'search-index.sqlite'));
+    addSqlite(mainDb);
+    addSqlite(contentDatabasePath(mainDb));
+    addSqlite(coldDatabasePath(mainDb));
+    addSqlite(path.join(dbDir, 'search-index.sqlite'));
     const historyCatalogPath =
       typeof cfg.historyCatalog === 'string' && cfg.historyCatalog.trim()
         ? cfg.historyCatalog.trim()
         : path.join(dbDir, 'history-catalog.sqlite');
-    pushSqliteFiles(dbFiles, historyCatalogPath);
+    addSqlite(historyCatalogPath);
     eventBodiesDir = path.join(dbDir, 'event-bodies');
   }
   if (cfg.searchDatabasePath && cfg.searchDatabasePath !== ':memory:') {
-    pushSqliteFiles(dbFiles, cfg.searchDatabasePath);
+    addSqlite(cfg.searchDatabasePath);
   }
-  if (cfg.tlsKey) dbFiles.push(path.resolve(cfg.tlsKey));
-  if (cfg.quotaStateFile) dbFiles.push(path.resolve(cfg.quotaStateFile));
-  if (dbFiles.some((p) => samePathNormalized(resolved, p))) return true;
+  if (cfg.tlsKey) addExact(cfg.tlsKey);
+  if (cfg.quotaStateFile) addExact(cfg.quotaStateFile);
 
   const projectsRoot = path.resolve(cfg.projects);
   const workRoot = path.resolve(cfg.work);
@@ -348,22 +405,44 @@ function isInternalAppPath(cfg: Config, file: string): boolean {
       : typeof cfg.work === 'string' && cfg.work.trim()
         ? path.resolve(cfg.work, 'attachments')
         : null;
-  const internalDirs = [
+  const internalDirs: string[] = [];
+  const seenDirs = new Set<string>();
+  for (const rawDir of [
     cfg.runtime,
     cfg.logsPath,
     cfg.attachmentsPath,
     effectiveAttachmentsDir,
     cfg.cache,
     eventBodiesDir,
-  ]
-    .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-    .map((d) => path.resolve(d));
-  for (const dir of internalDirs) {
+  ]) {
+    if (typeof rawDir !== 'string' || !rawDir.trim()) continue;
+    const dir = path.resolve(rawDir);
+    const key = normalizePathKey(dir);
+    if (seenDirs.has(key)) continue;
+    seenDirs.add(key);
     // Only treat as internal app storage when distinct from (and not an ancestor of) projects/work.
     if (within(dir, projectsRoot) || within(dir, workRoot)) continue;
+    internalDirs.push(dir);
+  }
+  return {cfgDirNorm, cfgPrefixNorm, exactFiles, exactRawFiles, internalDirs};
+}
+
+function matchesInternalAppPath(matcher: InternalAppPathMatcher, file: string): boolean {
+  const resolved = path.resolve(file);
+  if (matcher.exactFiles.has(normalizePathKey(resolved))) return true;
+  if (matcher.cfgDirNorm && matcher.cfgPrefixNorm) {
+    if (normalizePathKey(path.dirname(resolved)) === matcher.cfgDirNorm) {
+      if (normalizeNameKey(path.basename(resolved)).startsWith(matcher.cfgPrefixNorm)) return true;
+    }
+  }
+  for (const dir of matcher.internalDirs) {
     if (within(dir, resolved)) return true;
   }
   return false;
+}
+
+function isInternalAppPath(cfg: Config, file: string): boolean {
+  return matchesInternalAppPath(createInternalAppPathMatcher(cfg), file);
 }
 
 function normalizeConfiguredExtraRoots(candidates: unknown[]): string[] {
@@ -462,46 +541,90 @@ export function verifyPhysicalRootBoundary(root: string) {
 }
 
 function resolveDocumentTarget(cfg: Config, target: string, project = '', base = '') {
-  if (!target || target.length > 4096 || /[\0\r\n]/.test(target)) {
+  if (!target || target.length > DOCUMENT_LITERAL_TARGET_MAX_CHARS || /[\0\r\n]/.test(target)) {
     throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
   }
-  const cleaned = stripInvisibleUrlChars(target).trim();
-  if (!cleaned) throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
-  const {rawPath, rawFragment} = splitDocumentTargetFragment(cleaned);
+  let value = '';
   let fragment = '';
-  if (rawFragment) {
-    try { fragment = stripInvisibleUrlChars(decodeURIComponent(rawFragment)).trim(); } catch {
-      throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+  let line = 0;
+  let literalHandled = false;
+  if (/^file:/i.test(target)) {
+    let url: URL | null = null;
+    try { url = new URL(target); } catch { url = null; }
+    if (url && url.protocol === 'file:' && url.search === '?literal=1') {
+      if (url.username || url.password) {
+        throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+      }
+      if (url.hostname) {
+        throw new DocumentReadError('Network files are not accessible in document preview', {code: 'network', status: 400});
+      }
+      if (url.hash) {
+        if (url.hash.length > DOCUMENT_PATH_MAX_CHARS) {
+          throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+        }
+        try { fragment = stripInvisibleUrlChars(decodeURIComponent(url.hash.slice(1))).trim(); } catch {
+          throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+        }
+        line = parseDocumentLineFragment(fragment);
+      }
+      const cleanUrl = new URL(url.href);
+      cleanUrl.search = '';
+      cleanUrl.hash = '';
+      try {
+        value = fileURLToPath(cleanUrl);
+      } catch {
+        throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+      }
+      if (!value || value.length > DOCUMENT_PATH_MAX_CHARS || /[\0\r\n]/.test(value)) {
+        throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+      }
+      if (/^(?:\\\\|\/\/)/.test(value)) {
+        throw new DocumentReadError('Network files are not accessible in document preview', {code: 'network', status: 400});
+      }
+      literalHandled = true;
     }
   }
-  let value: string;
-  if (/^file:/i.test(rawPath)) {
-    let url: URL;
-    try { url = new URL(rawPath); } catch {
+  if (!literalHandled) {
+    if (target.length > DOCUMENT_PATH_MAX_CHARS) {
       throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
     }
-    if (url.hostname) {
+    const cleaned = stripInvisibleUrlChars(target).trim();
+    if (!cleaned) throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+    const {rawPath, rawFragment} = splitDocumentTargetFragment(cleaned);
+    if (rawFragment) {
+      try { fragment = stripInvisibleUrlChars(decodeURIComponent(rawFragment)).trim(); } catch {
+        throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+      }
+    }
+    if (/^file:/i.test(rawPath)) {
+      let url: URL;
+      try { url = new URL(rawPath); } catch {
+        throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+      }
+      if (url.hostname) {
+        throw new DocumentReadError('Network files are not accessible in document preview', {code: 'network', status: 400});
+      }
+      try { value = stripInvisibleUrlChars(decodeURIComponent(url.pathname)).trim(); } catch {
+        throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+      }
+    } else {
+      try { value = stripInvisibleUrlChars(decodeURIComponent(rawPath)).trim(); } catch {
+        throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+      }
+    }
+    if (!value && !fragment) throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+    if (/[\0\r\n]/.test(value)) throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
+    const suffix = value.match(/:(\d+)(?::\d+)?$/);
+    const suffixLine = suffix?.[1] ? Number(suffix[1]) : 0;
+    line = (Number.isSafeInteger(suffixLine) && suffixLine > 0 ? suffixLine : 0) || parseDocumentLineFragment(fragment);
+    if (suffix) value = value.slice(0, suffix.index);
+    if (/^\/[a-z]:[\\/]/i.test(value)) value = value.slice(1);
+    if (/^[a-z][a-z\d+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) {
+      throw new DocumentReadError('Not a project file link', {code: 'scheme', status: 400});
+    }
+    if (/^(?:\\\\|\/\/)/.test(value)) {
       throw new DocumentReadError('Network files are not accessible in document preview', {code: 'network', status: 400});
     }
-    try { value = stripInvisibleUrlChars(decodeURIComponent(url.pathname)).trim(); } catch {
-      throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
-    }
-  } else {
-    try { value = stripInvisibleUrlChars(decodeURIComponent(rawPath)).trim(); } catch {
-      throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
-    }
-  }
-  if (!value && !fragment) throw new DocumentReadError('Invalid document link', {code: 'link', status: 400});
-  const suffix = value.match(/:(\d+)(?::\d+)?$/);
-  const suffixLine = suffix?.[1] ? Number(suffix[1]) : 0;
-  const line = (Number.isSafeInteger(suffixLine) && suffixLine > 0 ? suffixLine : 0) || parseDocumentLineFragment(fragment);
-  if (suffix) value = value.slice(0, suffix.index);
-  if (/^\/[a-z]:[\\/]/i.test(value)) value = value.slice(1);
-  if (/^[a-z][a-z\d+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) {
-    throw new DocumentReadError('Not a project file link', {code: 'scheme', status: 400});
-  }
-  if (/^(?:\\\\|\/\/)/.test(value)) {
-    throw new DocumentReadError('Network files are not accessible in document preview', {code: 'network', status: 400});
   }
   // Fail closed before inspecting catalog or files whenever strict storage policy
   // verification fails (missing/tampered policy or unconfirmed restore staging).
@@ -581,8 +704,15 @@ function resolveDocumentTarget(cfg: Config, target: string, project = '', base =
       let sawSymlinkRoot = false;
       for (const sr of searchRoots) {
         const candidate = path.resolve(sr, value);
-        // Check root/internal boundaries BEFORE any disk symlink/existence probe.
-        if (!permitted(candidate).length || isInternalWorkPath(cfg, candidate) || isInternalAppPath(cfg, candidate)) {
+        const candRoot = permitted(candidate)[0];
+        const candRel = candRoot ? path.relative(candRoot, candidate) : '';
+        // Check root/internal/skipped boundaries BEFORE any disk symlink/existence probe.
+        if (
+          !candRoot ||
+          isInternalWorkPath(cfg, candidate) ||
+          isInternalAppPath(cfg, candidate) ||
+          hasSkippedRelativeSegment(candRel)
+        ) {
           continue;
         }
         if (pathHasSymlinkSegment(sr)) {
@@ -599,13 +729,33 @@ function resolveDocumentTarget(cfg: Config, target: string, project = '', base =
       if (!candidates.length && sawSymlinkRoot) {
         throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
       }
-      if (candidates.length > 1 && new Set(candidates.map(p => fs.realpathSync(p).toLowerCase())).size > 1) {
-        throw new DocumentReadError('Multiple files share this name in the project. Use a full path.', {
-          code: 'ambiguous',
-          status: 400,
-        });
+      if (candidates.length > 1) {
+        const liveCandidates: string[] = [];
+        const realKeys = new Set<string>();
+        for (const candidate of candidates) {
+          try {
+            realKeys.add(fs.realpathSync(candidate).toLowerCase());
+            liveCandidates.push(candidate);
+          } catch (e: any) {
+            let isLink = false;
+            try { isLink = fs.lstatSync(candidate).isSymbolicLink(); } catch { /* ignore */ }
+            if (isLink || pathHasSymlinkSegment(candidate)) {
+              throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+            }
+            if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') continue;
+            throw new DocumentReadError('Could not read the file.', {code: 'DOCUMENT_READ_FAILED', status: 400});
+          }
+        }
+        if (realKeys.size > 1) {
+          throw new DocumentReadError('Multiple files share this name in the project. Use a full path.', {
+            code: 'ambiguous',
+            status: 400,
+          });
+        }
+        file = liveCandidates[0] || path.resolve(primaryProjectDir, value);
+      } else {
+        file = candidates[0] || path.resolve(primaryProjectDir, value);
       }
-      file = candidates[0] || path.resolve(primaryProjectDir, value);
     }
   }
   const root = permitted(file)[0];
@@ -629,9 +779,16 @@ function resolveDocumentTarget(cfg: Config, target: string, project = '', base =
       {code: 'DOCUMENT_PROTECTED', status: 403, localPath: file},
     );
   }
+  const relative = path.relative(root, file);
+  // Uniform skipped-segment policy BEFORE any symlink/existence disk probe (preserves protected precedence above).
+  if (hasSkippedRelativeSegment(relative)) {
+    throw new DocumentReadError('This file is not accessible in project preview', {
+      code: 'DOCUMENT_UNAVAILABLE',
+      status: 400,
+    });
+  }
   verifyPhysicalRootBoundary(root);
   rejectSymlinkPath(file);
-  const relative = path.relative(root, file);
   return {root, file, relative, fragment, line};
 }
 
@@ -712,7 +869,11 @@ export function readBoundedImageDescriptor(
     if (before.size > BigInt(maxBytes)) {
       throw new DocumentReadError(
         'Image preview supports files up to 10 MB; open the file locally or ask to attach it to the chat.',
-        {code: 'DOCUMENT_TOO_LARGE', status: 400},
+        {
+          code: 'DOCUMENT_TOO_LARGE',
+          status: 400,
+          downloadable: before.size <= BigInt(DOCUMENT_DOWNLOAD_MAX_BYTES),
+        },
       );
     }
     const chunks: Buffer[] = [];
@@ -725,9 +886,14 @@ export function readBoundedImageDescriptor(
       if (n <= 0) break;
       total += n;
       if (total > maxBytes) {
+        const current = fs.fstatSync(fd, {bigint: true});
         throw new DocumentReadError(
           'Image preview supports files up to 10 MB; open the file locally or ask to attach it to the chat.',
-          {code: 'DOCUMENT_TOO_LARGE', status: 400},
+          {
+            code: 'DOCUMENT_TOO_LARGE',
+            status: 400,
+            downloadable: current.size <= BigInt(DOCUMENT_DOWNLOAD_MAX_BYTES),
+          },
         );
       }
       chunks.push(Buffer.from(scratch.subarray(0, n)));
@@ -793,10 +959,298 @@ export function readDocumentImage(cfg: Config, target: string, project = '', bas
   return loadVerifiedImage(root, relative, file);
 }
 
+function classifyDirectoryChildPreviewKind(fileName: string, size?: number): 'image' | 'text' | 'download' {
+  const ext = path.extname(fileName).toLowerCase();
+  if (DOCUMENT_IMAGE_EXTS.has(ext)) {
+    if (typeof size === 'number' && size > DOCUMENT_IMAGE_MAX_BYTES && size <= DOCUMENT_DOWNLOAD_MAX_BYTES) {
+      return 'download';
+    }
+    return 'image';
+  }
+  if (isTextDocumentFileName(fileName)) {
+    if (typeof size === 'number' && size > DOCUMENT_TEXT_MAX_BYTES && size <= DOCUMENT_DOWNLOAD_MAX_BYTES) {
+      return 'download';
+    }
+    return 'text';
+  }
+  return 'download';
+}
+
+interface VerifiedDirectoryEntry {
+  isDir: boolean;
+  name: string;
+  childPath: string;
+  target: string;
+  size?: number;
+}
+
+function compareDirectoryOrder(a: {isDir: boolean; name: string}, b: {isDir: boolean; name: string}): number {
+  if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+  const cmp = DIRECTORY_NAME_COLLATOR.compare(a.name, b.name);
+  if (cmp !== 0) return cmp;
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+function maxHeapPush(heap: VerifiedDirectoryEntry[], item: VerifiedDirectoryEntry): void {
+  heap.push(item);
+  let i = heap.length - 1;
+  while (i > 0) {
+    const p = (i - 1) >> 1;
+    if (compareDirectoryOrder(heap[i], heap[p]) <= 0) break;
+    const tmp = heap[i];
+    heap[i] = heap[p];
+    heap[p] = tmp;
+    i = p;
+  }
+}
+
+function maxHeapReplaceRoot(heap: VerifiedDirectoryEntry[], item: VerifiedDirectoryEntry): void {
+  heap[0] = item;
+  let i = 0;
+  const n = heap.length;
+  while (true) {
+    const left = (i << 1) + 1;
+    if (left >= n) break;
+    const right = left + 1;
+    let largest = left;
+    if (right < n && compareDirectoryOrder(heap[right], heap[left]) > 0) largest = right;
+    if (compareDirectoryOrder(heap[i], heap[largest]) >= 0) break;
+    const tmp = heap[i];
+    heap[i] = heap[largest];
+    heap[largest] = tmp;
+    i = largest;
+  }
+}
+
+function readDocumentDirectory(
+  cfg: Config,
+  resolved: ReturnType<typeof resolveDocumentTarget>,
+  initialStat: fs.BigIntStats,
+  maxEntries = DOCUMENT_DIRECTORY_MAX_ENTRIES,
+) {
+  const {root, file, relative, fragment, line} = resolved;
+  if (hasSkippedRelativeSegment(relative)) {
+    throw new DocumentReadError('This file is not accessible in project preview', {
+      code: 'DOCUMENT_UNAVAILABLE',
+      status: 400,
+    });
+  }
+  const appMatcher = createInternalAppPathMatcher(cfg);
+  const resolvedRoot = path.resolve(root);
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(resolvedRoot);
+  } catch (e: any) {
+    if (pathHasSymlinkSegment(resolvedRoot)) {
+      throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+    }
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') throw documentChanged();
+    throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+  }
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(file);
+  } catch (e: any) {
+    throw mapDirectoryFsError(e, file);
+  }
+  if (
+    !within(realRoot, realDir) ||
+    realDir.split(/[\\/]/).some((seg) => PROTECTED_PROJECT_SEGMENT.test(seg)) ||
+    isInternalWorkPath(cfg, realDir) ||
+    matchesInternalAppPath(appMatcher, realDir)
+  ) {
+    throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+  }
+  if (process.platform === 'win32') {
+    if (!file.includes('~') && realDir.toLowerCase() !== file.toLowerCase()) {
+      throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+    }
+  } else if (realDir !== file) {
+    throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+  }
+
+  // Precompute immediate blocked child names once per listing (O(1) per entry).
+  const parentDirNorm = normalizePathKey(file);
+  const blockedChildNames = new Set<string>();
+  for (const exact of appMatcher.exactRawFiles) {
+    if (normalizePathKey(path.dirname(exact)) === parentDirNorm) {
+      blockedChildNames.add(normalizeNameKey(path.basename(exact)));
+    }
+  }
+  for (const internalDir of appMatcher.internalDirs) {
+    if (normalizePathKey(path.dirname(internalDir)) === parentDirNorm) {
+      blockedChildNames.add(normalizeNameKey(path.basename(internalDir)));
+    }
+  }
+  const isCfgDir = appMatcher.cfgDirNorm === parentDirNorm;
+  const cfgPrefixNorm = isCfgDir ? appMatcher.cfgPrefixNorm : undefined;
+  const isWorkRoot = samePathNormalized(file, cfg.work);
+
+  let dirHandle: fs.Dir;
+  try {
+    dirHandle = fs.opendirSync(realDir);
+  } catch (e: any) {
+    throw mapDirectoryFsError(e, file);
+  }
+
+  // Incremental enumeration with a bounded max-heap of size (maxEntries + 1) so
+  // large directories never materialize or sort all entries and keep exact truncation.
+  const topHeap: VerifiedDirectoryEntry[] = [];
+  const heapLimit = Math.max(0, maxEntries) + 1;
+  try {
+    while (true) {
+      let entry: fs.Dirent | null;
+      try {
+        entry = dirHandle.readSync();
+      } catch (e: any) {
+        throw mapDirectoryFsError(e, file);
+      }
+      if (entry === null) break;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isFIFO() || entry.isSocket() || entry.isBlockDevice() || entry.isCharacterDevice()) continue;
+      const name = entry.name;
+      if (
+        !name ||
+        name === '.' ||
+        name === '..' ||
+        /[\\/]/.test(name) ||
+        skippedProjectEntry.test(name) ||
+        PROTECTED_PROJECT_SEGMENT.test(name) ||
+        SENSITIVE_PROJECT_FILE.test(name)
+      ) {
+        continue;
+      }
+      const nameKey = normalizeNameKey(name);
+      if (
+        blockedChildNames.has(nameKey) ||
+        (isWorkRoot && INTERNAL_WORK_SUBDIRS_SET.has(name.toLowerCase())) ||
+        (cfgPrefixNorm && nameKey.startsWith(cfgPrefixNorm))
+      ) {
+        continue;
+      }
+      const typeKnown = entry.isDirectory() || entry.isFile();
+      const isDirHint = entry.isDirectory();
+      if (
+        typeKnown &&
+        topHeap.length >= heapLimit &&
+        compareDirectoryOrder({isDir: isDirHint, name}, topHeap[0]) >= 0
+      ) {
+        continue;
+      }
+      const childPath = path.join(file, name);
+      const childTarget = encodeSupportedLiteralTarget(childPath);
+      if (!childTarget) continue;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(childPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      const isDir = st.isDirectory();
+      const isFile = st.isFile();
+      if (!isDir && !isFile) continue;
+      const verified: VerifiedDirectoryEntry = isDir
+        ? {isDir: true, name, childPath, target: childTarget}
+        : {isDir: false, name, childPath, target: childTarget, size: st.size};
+      if (topHeap.length < heapLimit) {
+        maxHeapPush(topHeap, verified);
+      } else if (compareDirectoryOrder(verified, topHeap[0]) < 0) {
+        maxHeapReplaceRoot(topHeap, verified);
+      }
+    }
+  } finally {
+    try { dirHandle.closeSync(); } catch { /* ignore */ }
+  }
+
+  const truncated = topHeap.length > maxEntries;
+  topHeap.sort(compareDirectoryOrder);
+  const selected = truncated ? topHeap.slice(0, maxEntries) : topHeap;
+  const entries: DocumentDirectoryEntry[] = selected.map((item) =>
+    item.isDir
+      ? {
+          name: item.name,
+          path: item.childPath,
+          target: item.target,
+          kind: 'directory',
+        }
+      : {
+          name: item.name,
+          path: item.childPath,
+          target: item.target,
+          kind: 'file',
+          size: item.size!,
+          previewKind: classifyDirectoryChildPreviewKind(item.name, item.size!),
+        },
+  );
+
+  // Re-verify directory identity and ancestor links after reading entries.
+  let afterStat: fs.BigIntStats;
+  try {
+    afterStat = fs.lstatSync(file, {bigint: true});
+  } catch (e: any) {
+    throw mapDirectoryFsError(e, file);
+  }
+  if (afterStat.isSymbolicLink()) {
+    throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+  }
+  if (!afterStat.isDirectory() || afterStat.dev !== initialStat.dev || afterStat.ino !== initialStat.ino) {
+    throw documentChanged();
+  }
+  rejectSymlinkPath(file);
+
+  let parentPath: string | null = null;
+  let parentTarget: string | null = null;
+  if (relative) {
+    const candidateParent = path.dirname(file);
+    const parentRel = path.relative(root, candidateParent);
+    if (
+      !samePathNormalized(candidateParent, file) &&
+      within(root, candidateParent) &&
+      !isInternalWorkPath(cfg, candidateParent) &&
+      !matchesInternalAppPath(appMatcher, candidateParent) &&
+      !isProtectedPath(root, candidateParent) &&
+      !hasSkippedRelativeSegment(parentRel)
+    ) {
+      const encodedParent = encodeSupportedLiteralTarget(candidateParent);
+      if (encodedParent) {
+        parentPath = candidateParent;
+        parentTarget = encodedParent;
+      }
+    }
+  }
+  return {
+    kind: 'directory' as const,
+    path: file,
+    name: path.basename(file) || file,
+    parentPath,
+    parentTarget,
+    entries,
+    truncated,
+    text: '',
+    markdown: false,
+    fragment,
+    line,
+  };
+}
+
 export function readDocument(cfg: Config, target: string, project = '', base = '') {
   const resolved = resolveDocumentTarget(cfg, target, project, base);
   const {root, file, relative, fragment, line} = resolved;
-  if (!relative) throw documentNotFile();
+  let initialStat: fs.BigIntStats;
+  try {
+    initialStat = fs.lstatSync(file, {bigint: true});
+  } catch (e: any) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') throw documentNotFound();
+    throw new DocumentReadError('Could not read the file.', {code: 'DOCUMENT_READ_FAILED', status: 400});
+  }
+  if (initialStat.isSymbolicLink()) {
+    throw new DocumentReadError(DOCUMENT_LINK_ERROR_MSG, {code: 'DOCUMENT_LINK_UNAVAILABLE', status: 403});
+  }
+  if (initialStat.isDirectory()) {
+    return readDocumentDirectory(cfg, resolved, initialStat);
+  }
+  if (!relative || !initialStat.isFile()) throw documentNotFile();
   const extension = path.extname(file).toLowerCase();
   if (DOCUMENT_IMAGE_EXTS.has(extension)) {
     const img = loadVerifiedImage(root, relative, file);

@@ -47,6 +47,11 @@ export const zhCNPanels = {
   'doc.downloadOriginal': '下载原图',
   'doc.lineRef': '第 {line} 行',
   'doc.openLinkTitle': '打开文档',
+  'doc.dirSummary': '{count} 项',
+  'doc.dirTruncated': '仅显示前 {count} 项。',
+  'doc.dirEmpty': '此文件夹为空。',
+  'doc.dirParent': '上级文件夹',
+  'doc.dirListAria': '文件夹内容',
 
   // System messages & error boundary
   'sysmsg.sealedSummary': '系统事件 · 详情',

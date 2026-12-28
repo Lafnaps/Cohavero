@@ -47,6 +47,11 @@ export const arPanels = {
   'doc.downloadOriginal': 'تنزيل الأصل',
   'doc.lineRef': 'السطر {line}',
   'doc.openLinkTitle': 'فتح المستند',
+  'doc.dirSummary': '{count} عنصر',
+  'doc.dirTruncated': 'عرض أول {count} عنصر.',
+  'doc.dirEmpty': 'هذا المجلد فارغ.',
+  'doc.dirParent': 'المجلد الأصلي',
+  'doc.dirListAria': 'محتويات المجلد',
 
   // System messages & error boundary
   'sysmsg.sealedSummary': 'حدث نظام · التفاصيل',

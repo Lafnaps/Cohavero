@@ -211,6 +211,77 @@ test('live document downloads serve bounded binary GET and HEAD and deny protect
     assert.equal(errJson.code,'DOCUMENT_PROTECTED');
     assert.equal(errJson.errorKey,'document.DOCUMENT_PROTECTED');
   }
+
+  // Variant A + R1-01/R1-02: Oversized image returns DOCUMENT_TOO_LARGE with downloadable=true;
+  // directory preview classifies oversized files, preserves literal sibling targets, and hides protected/internal items.
+  const oversizedPng = path.join(codeRepo,'huge.png');
+  const pngHeader = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const oversizedPngBytes = Buffer.alloc(10*1024*1024+16);
+  pngHeader.copy(oversizedPngBytes,0);
+  fs.writeFileSync(oversizedPng,oversizedPngBytes);
+  const oversizedPngResp = await request(oversizedPng,'GET','/api/document');
+  assert.equal(oversizedPngResp.status,400);
+  const oversizedPngJson = await oversizedPngResp.json();
+  assert.equal(oversizedPngJson.code,'DOCUMENT_TOO_LARGE');
+  assert.equal(oversizedPngJson.errorKey,'document.DOCUMENT_TOO_LARGE');
+  assert.equal(oversizedPngJson.downloadable,true);
+  const oversizedPngDlResp = await request(oversizedPng,'GET','/api/document/download');
+  assert.equal(oversizedPngDlResp.status,200);
+  assert.deepEqual(Buffer.from(await oversizedPngDlResp.arrayBuffer()),oversizedPngBytes);
+
+  fs.writeFileSync(path.join(codeRepo,'Report.md'),'plain-sibling\n');
+  fs.writeFileSync(path.join(codeRepo,'Report%E2%80%8B.md'),'encoded-sibling\n');
+  fs.writeFileSync(path.join(codeRepo,'UI\uD83D\uDC69\u200D\uD83D\uDCBB.md'),'zwj-sibling\n');
+
+  const codeDirResp = await request(codeRepo,'GET','/api/document');
+  assert.equal(codeDirResp.status,200);
+  const codeDirJson = await codeDirResp.json();
+  assert.equal(codeDirJson.kind,'directory');
+  assert.equal(codeDirJson.parentPath,null);
+  assert.ok(codeDirJson.entries.some((e:any)=>e.name==='scoped_no_alloc.hpp' && e.previewKind==='text'));
+  assert.ok(codeDirJson.entries.some((e:any)=>e.name==='.clang-format' && e.previewKind==='text'));
+  assert.ok(codeDirJson.entries.some((e:any)=>e.name==='large.cc' && e.previewKind==='download'));
+  assert.ok(codeDirJson.entries.some((e:any)=>e.name==='huge.png' && e.previewKind==='download'));
+  assert.ok(codeDirJson.entries.some((e:any)=>e.name==='latin1.cc' && e.previewKind==='text'));
+  assert.equal(codeDirJson.entries.some((e:any)=>e.name==='.npmrc'),false);
+  for (const [name, expected] of [
+    ['Report.md','plain-sibling\n'],
+    ['Report%E2%80%8B.md','encoded-sibling\n'],
+    ['UI\uD83D\uDC69\u200D\uD83D\uDCBB.md','zwj-sibling\n'],
+  ] as const) {
+    const entry = codeDirJson.entries.find((e:any)=>e.name===name);
+    assert.ok(entry,name);
+    const childResp = await fetch(origin+'/api/document?'+new URLSearchParams({path:entry.target}),{signal:AbortSignal.timeout(5000)});
+    assert.equal(childResp.status,200,name);
+    const childJson = await childResp.json();
+    assert.equal(childJson.name,name);
+    assert.equal(childJson.text,expected);
+    const childDlResp = await fetch(origin+'/api/document/download?'+new URLSearchParams({path:entry.target}),{signal:AbortSignal.timeout(5000)});
+    assert.equal(childDlResp.status,200,name);
+    assert.equal(await childDlResp.text(),expected);
+  }
+
+  const cfgWrapDirResp = await request(cfgWrap,'GET','/api/document');
+  assert.equal(cfgWrapDirResp.status,200);
+  const cfgWrapDirJson = await cfgWrapDirResp.json();
+  assert.equal(cfgWrapDirJson.kind,'directory');
+  assert.ok(cfgWrapDirJson.entries.some((e:any)=>e.name==='sibling.hpp'));
+  assert.equal(cfgWrapDirJson.entries.some((e:any)=>e.name==='web-config.json' || e.name==='web-config.json.lock'),false);
+
+  const webDataDirResp = await request(webDataDir,'GET','/api/document');
+  assert.equal(webDataDirResp.status,200);
+  assert.deepEqual((await webDataDirResp.json()).entries,[]);
+
+  for (const route of ['/api/document/download','/api/document/raw']) {
+    const dirDenied = await request(codeRepo,'GET',route);
+    assert.equal(dirDenied.status,400,`${route} directory`);
+    const dirErr = await dirDenied.json();
+    assert.equal(dirErr.code,'DOCUMENT_NOT_FILE');
+    assert.equal(dirErr.errorKey,'document.DOCUMENT_NOT_FILE');
+  }
 });
 
 const managerSource = fs.readFileSync(new URL('../src/manager.ts', import.meta.url), 'utf8');

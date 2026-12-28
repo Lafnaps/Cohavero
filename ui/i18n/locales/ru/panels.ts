@@ -47,6 +47,11 @@ export const ruPanels = {
   'doc.downloadOriginal': 'Скачать оригинал',
   'doc.lineRef': 'строка {line}',
   'doc.openLinkTitle': 'Открыть документ',
+  'doc.dirSummary': 'Элементов: {count}',
+  'doc.dirTruncated': 'Показаны первые {count} элементов.',
+  'doc.dirEmpty': 'Папка пуста.',
+  'doc.dirParent': 'Родительская папка',
+  'doc.dirListAria': 'Содержимое папки',
 
   // System messages & error boundary
   'sysmsg.sealedSummary': 'Служебное событие · подробнее',

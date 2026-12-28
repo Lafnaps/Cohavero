@@ -42,9 +42,52 @@
   font-size: 12.5px; user-select: all; overflow-wrap: anywhere;
 }
 .document-copy-hint { margin: 0; font-size: 12px; color: #9bafbc; }
+.document-dir-meta {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 6px 12px; margin-bottom: 10px;
+}
+.document-dir-meta .document-path { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.document-dir-count { flex: none; font-size: 12px; color: #9bafbc; }
+.document-dir-notice {
+  margin: 0 0 10px; padding: 6px 10px; border-radius: 6px;
+  font-size: 12.5px; color: #c9dce7; background: rgba(138, 182, 224, 0.08); border: 1px solid #3a4b58;
+}
+.document-dir-list {
+  list-style: none; margin: 0; padding: 0;
+  border: 1px solid #3a4b58; border-radius: 8px; overflow: hidden;
+  background: rgba(0, 0, 0, 0.16);
+}
+.document-dir-list li + li { border-top: 1px solid rgba(138, 182, 224, 0.12); }
+.document-dir-entry {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 12px; min-width: 0;
+  text-decoration: none; color: inherit;
+  transition: background 120ms ease;
+}
+.document-dir-entry:hover, .document-dir-entry:focus-visible {
+  background: rgba(138, 182, 224, 0.12); outline: none;
+}
+.document-dir-icon {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  color: #83bccc;
+}
+.document-dir-entry.is-dir .document-dir-icon { color: #e2b86b; }
+.document-dir-name {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.document-dir-entry.is-dir .document-dir-name { font-weight: 500; }
+.document-dir-trailing {
+  flex: none; font-size: 12px; color: #9bafbc; white-space: nowrap;
+}
+.document-dir-chevron {
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.document-dir-empty { margin: 14px 0 0; color: #9bafbc; font-size: 13px; }
 @media(max-width:600px) {
   .document-preview { width: calc(100vw - 8px); height: calc(100dvh - 8px); border-radius: 8px; }
   .document-preview-body { padding: 10px 12px; }
   .document-preview header button,
   .document-preview header a.document-download { min-height: 40px; min-width: 40px; }
+  .document-dir-entry { padding: 11px 10px; min-height: 44px; }
 }

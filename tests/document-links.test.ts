@@ -5,11 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {
+  DOCUMENT_DIRECTORY_MAX_ENTRIES,
   DOCUMENT_DOWNLOAD_MAX_BYTES,
   DOCUMENT_IMAGE_MAX_BYTES,
+  DOCUMENT_LITERAL_TARGET_MAX_CHARS,
+  DOCUMENT_PATH_MAX_CHARS,
   DOCUMENT_TEXT_MAX_BYTES,
   DocumentReadError,
   detectRasterImageMime,
+  encodeLiteralDocumentTarget,
   listProjectFiles,
   openDocumentDownload,
   previewProjectFile,
@@ -21,6 +25,7 @@ import {
 } from '../src/document-reader.ts';
 import {
   documentFragment,
+  documentLinkPath,
   isDirectDownloadDocumentLink,
   isDocumentLink,
   isLineReferenceFragment,
@@ -142,12 +147,16 @@ test('download metadata and open enforce protected paths, staging isolation, roo
   fs.symlinkSync(path.dirname(f.doc),internalLink,'junction');
   denied(path.join(internalLink,path.basename(f.doc)),'DOCUMENT_LINK_UNAVAILABLE',403);
   denied(path.join(f.project,'missing.exe'),'DOCUMENT_NOT_FOUND',404);
-  denied(path.join(f.project,'Docs'),'DOCUMENT_NOT_FILE',400);
+  assert.throws(()=>openDocumentDownload(f.cfg,path.join(f.project,'Docs')),{code:'DOCUMENT_NOT_FILE',status:400});
+  assert.throws(()=>readDocumentImage(f.cfg,path.join(f.project,'Docs')),{code:'DOCUMENT_UNSUPPORTED_RAW',status:400});
+  assert.equal(readDocument(f.cfg,path.join(f.project,'Docs')).kind,'directory');
   const huge=path.join(f.project,'huge.bin');
   fs.writeFileSync(huge,'');
   assert.equal(DOCUMENT_DOWNLOAD_MAX_BYTES,256*1024*1024);
   fs.truncateSync(huge,DOCUMENT_DOWNLOAD_MAX_BYTES);
-  assert.equal(readDocument(f.cfg,huge).size,DOCUMENT_DOWNLOAD_MAX_BYTES);
+  const hugeDoc=readDocument(f.cfg,huge);
+  assert.equal(hugeDoc.kind,'download');
+  assert.equal(hugeDoc.size,DOCUMENT_DOWNLOAD_MAX_BYTES);
   fs.truncateSync(huge,DOCUMENT_DOWNLOAD_MAX_BYTES+1);
   denied(huge,'DOCUMENT_DOWNLOAD_TOO_LARGE',400);
   assert.throws(()=>openDocumentDownload({...f.cfg,restorePendingEnvironmentConfirm:true},huge),
@@ -350,7 +359,7 @@ test('non-secret raster images resolve and stream safely with magic-byte and siz
   fs.writeFileSync(bigPng,bigBuf);
   assert.throws(
     ()=>readDocument(f.cfg,bigPng,f.projectId),
-    (err:any)=>err instanceof DocumentReadError && err.code==='DOCUMENT_TOO_LARGE',
+    (err:any)=>err instanceof DocumentReadError && err.code==='DOCUMENT_TOO_LARGE' && err.downloadable===true,
   );
 
   // Simulate file growing past maxBytes AFTER fstatSync while reading from the open descriptor
@@ -660,9 +669,18 @@ test('auditAllowedWorkdirs and documentAllowedRoots unlock code repo links with 
   assert.equal(rangeDoc.line, 35);
   assert.equal(rangeDoc.fragment, 'L35-L61');
 
-  // Target pointing at an allowed root directory itself returns 400 DOCUMENT_NOT_FILE.
+  // Target pointing at an allowed root directory previews as kind='directory' (with parentPath=null),
+  // while openDocumentDownload and readDocumentImage still reject directories with 400 DOCUMENT_NOT_FILE.
+  const codeRootDir = readDocument(cfgWithRepos, pathToFileURL(codeRepo).href, f.projectId);
+  assert.equal(codeRootDir.kind, 'directory');
+  assert.equal(codeRootDir.parentPath, null);
+  assert.equal(codeRootDir.parentTarget, null);
   assert.throws(
-    () => readDocument(cfgWithRepos, pathToFileURL(codeRepo).href, f.projectId),
+    () => openDocumentDownload(cfgWithRepos, pathToFileURL(codeRepo).href, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_NOT_FILE' && err.status === 400,
+  );
+  assert.throws(
+    () => readDocumentImage(cfgWithRepos, pathToFileURL(codeRepo).href, f.projectId),
     (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_NOT_FILE' && err.status === 400,
   );
 
@@ -1003,4 +1021,510 @@ test('auditAllowedWorkdirs and documentAllowedRoots unlock code repo links with 
       );
     }
   }
+});
+
+test('directory preview lists safe entries in order, filters protected/internal/symlink items, bounds size, and enforces boundaries', (t) => {
+  const f = fixture();
+  const workDelivery = path.join(f.cfg.work, '2026-12-28-Sample-Delivery');
+  const nestedSub = path.join(workDelivery, 'Advisor', 'handover');
+  const emptySub = path.join(workDelivery, 'empty-dir');
+  const specialDir = path.join(workDelivery, 'C#');
+  const skippedNodeModules = path.join(workDelivery, 'node_modules');
+  const skippedGit = path.join(workDelivery, '.git');
+  const privateDir = path.join(workDelivery, 'Private');
+  const workAttachments = path.join(f.cfg.work, 'attachments', 'att-1');
+  const workBackups = path.join(f.cfg.work, 'backup-exports');
+  const workTransfers = path.join(f.cfg.work, 'profile-transfers');
+  for (const d of [
+    nestedSub, emptySub, specialDir, skippedNodeModules, skippedGit,
+    privateDir, workAttachments, workBackups, workTransfers,
+  ]) {
+    fs.mkdirSync(d, {recursive: true});
+  }
+  const jsonFile = path.join(workDelivery, 'result.json');
+  const imgFile = path.join(workDelivery, 'shot.png');
+  const binFile = path.join(workDelivery, 'tool.exe');
+  const pctFile = path.join(workDelivery, '100%done.txt');
+  const num2 = path.join(workDelivery, 'file2.txt');
+  const num10 = path.join(workDelivery, 'file10.txt');
+  const specialMd = path.join(specialDir, 'notes#1.md');
+  fs.writeFileSync(jsonFile, '{"ok":true}\n');
+  fs.writeFileSync(imgFile, PNG_1X1);
+  fs.writeFileSync(binFile, binary);
+  fs.writeFileSync(pctFile, 'percent ok\n');
+  fs.writeFileSync(num2, 'two');
+  fs.writeFileSync(num10, 'ten');
+  fs.writeFileSync(specialMd, '# Special hash\n');
+  fs.writeFileSync(path.join(nestedSub, 'receipt.json'), '{"done":true}\n');
+  fs.writeFileSync(path.join(workDelivery, '.env'), 'SECRET=1');
+  fs.writeFileSync(path.join(workDelivery, '.npmrc'), '//example.invalid/:_authToken=x');
+  fs.writeFileSync(path.join(workDelivery, '.pypirc'), '[pypi]\npassword=x');
+  fs.writeFileSync(path.join(workDelivery, '.netrc'), 'machine example.invalid password x');
+  fs.writeFileSync(path.join(workDelivery, 'auth.json'), '{}');
+  fs.writeFileSync(path.join(workDelivery, 'tls.key'), 'private');
+  fs.writeFileSync(path.join(privateDir, 'secret.txt'), 'secret');
+  fs.writeFileSync(path.join(skippedNodeModules, 'pkg.js'), 'module.exports = 1');
+  fs.writeFileSync(path.join(skippedGit, 'config'), '[core]');
+  fs.writeFileSync(path.join(workAttachments, 'secret.txt'), 'att');
+  fs.writeFileSync(path.join(workBackups, 'export.zip'), binary);
+  fs.writeFileSync(path.join(workTransfers, 't.bin'), binary);
+  const symDir = path.join(workDelivery, 'linked-outside');
+  fs.symlinkSync(f.root, symDir, 'junction');
+
+  // Opening delivery folder returns sorted directories first, then numeric-sorted files, omitting all filtered items.
+  const delivery = readDocument(f.cfg, pathToFileURL(workDelivery).href, f.projectId);
+  assert.equal(delivery.kind, 'directory');
+  assert.equal(delivery.name, '2026-12-28-Sample-Delivery');
+  assert.equal(delivery.path, workDelivery);
+  assert.equal(delivery.parentPath, f.cfg.work);
+  assert.equal(delivery.parentTarget, encodeLiteralDocumentTarget(f.cfg.work));
+  assert.equal(delivery.truncated, false);
+  const names = delivery.entries.map((e) => e.name);
+  assert.deepEqual(names, [
+    'Advisor',
+    'C#',
+    'empty-dir',
+    '100%done.txt',
+    'file2.txt',
+    'file10.txt',
+    'result.json',
+    'shot.png',
+    'tool.exe',
+  ]);
+  assert.equal(delivery.entries.find((e) => e.name === 'result.json')?.previewKind, 'text');
+  assert.equal(delivery.entries.find((e) => e.name === 'shot.png')?.previewKind, 'image');
+  assert.equal(delivery.entries.find((e) => e.name === 'tool.exe')?.previewKind, 'download');
+
+  // Every returned target opens cleanly via readDocument, including `%` and `#` special characters.
+  const openedPct = readDocument(f.cfg, delivery.entries.find((e) => e.name === '100%done.txt')!.target, f.projectId);
+  assert.equal(openedPct.kind, 'text');
+  assert.equal(openedPct.text, 'percent ok\n');
+  const openedCsharp = readDocument(f.cfg, delivery.entries.find((e) => e.name === 'C#')!.target, f.projectId);
+  assert.equal(openedCsharp.kind, 'directory');
+  assert.deepEqual(openedCsharp.entries.map((e) => e.name), ['notes#1.md']);
+  const openedHashMd = readDocument(f.cfg, openedCsharp.entries[0].target, f.projectId);
+  assert.equal(openedHashMd.kind, 'text');
+  assert.equal(openedHashMd.text, '# Special hash\n');
+
+  // Empty directory returns empty entries with truncated=false.
+  const emptyView = readDocument(f.cfg, delivery.entries.find((e) => e.name === 'empty-dir')!.target, f.projectId);
+  assert.equal(emptyView.kind, 'directory');
+  assert.deepEqual(emptyView.entries, []);
+  assert.equal(emptyView.truncated, false);
+
+  // Stepping up to cfg.work root omits attachments, backup-exports, profile-transfers and stops at root (parentPath=null).
+  const workRootView = readDocument(f.cfg, delivery.parentTarget!, f.projectId);
+  assert.equal(workRootView.kind, 'directory');
+  assert.equal(workRootView.parentPath, null);
+  assert.equal(workRootView.parentTarget, null);
+  assert.deepEqual(workRootView.entries.map((e) => e.name), ['2026-12-28-Sample-Delivery']);
+
+  // Direct directory opens enforce protected/internal/skipped/symlink boundaries.
+  for (const deniedDir of [privateDir, workAttachments, workBackups, workTransfers]) {
+    assert.throws(
+      () => readDocument(f.cfg, pathToFileURL(deniedDir).href, f.projectId),
+      (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_PROTECTED' && err.status === 403,
+      deniedDir,
+    );
+  }
+  // R2-01: Skipped paths return uniform 400 DOCUMENT_UNAVAILABLE regardless of existence,
+  // while preserving 403 DOCUMENT_PROTECTED precedence for protected segments/sensitive names.
+  for (const skippedTarget of [
+    skippedNodeModules,
+    skippedGit,
+    path.join(skippedNodeModules, 'pkg.js'),
+    path.join(skippedNodeModules, 'never-existed.js'),
+    path.join(workDelivery, 'dist', 'missing-bundle.js'),
+    path.join(skippedGit, 'HEAD-missing'),
+  ]) {
+    for (const fn of [readDocument, openDocumentDownload]) {
+      assert.throws(
+        () => fn(f.cfg, encodeLiteralDocumentTarget(skippedTarget), f.projectId),
+        (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_UNAVAILABLE' && err.status === 400,
+        skippedTarget,
+      );
+    }
+  }
+  assert.throws(
+    () => readDocument(f.cfg, 'node_modules/missing-relative.js', f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_UNAVAILABLE' && err.status === 400,
+  );
+  for (const protectedUnderSkipped of [
+    path.join(skippedNodeModules, 'Private', 'secret.txt'),
+    path.join(skippedNodeModules, '.env'),
+  ]) {
+    assert.throws(
+      () => readDocument(f.cfg, encodeLiteralDocumentTarget(protectedUnderSkipped), f.projectId),
+      (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_PROTECTED' && err.status === 403,
+      protectedUnderSkipped,
+    );
+  }
+  assert.throws(
+    () => readDocument(f.cfg, pathToFileURL(symDir).href, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_LINK_UNAVAILABLE' && err.status === 403,
+  );
+
+  // Internal app files/dirs (config.json, SQLite DBs, runtime, custom attachments) are omitted when browsing ancestor documentAllowedRoots.
+  const appRoot = path.join(f.root, 'BrowseApp');
+  const appCfgDir = path.join(appRoot, 'config');
+  const appDataDir = path.join(appRoot, 'data');
+  const appStateDir = path.join(appRoot, 'state');
+  const appDocsDir = path.join(appRoot, 'docs');
+  const appAttDir = path.join(appDataDir, 'attachments');
+  const appEventBodies = path.join(appDataDir, 'event-bodies');
+  for (const d of [appCfgDir, appDataDir, appStateDir, appDocsDir, appAttDir, appEventBodies]) {
+    fs.mkdirSync(d, {recursive: true});
+  }
+  const appCfgPath = path.join(appCfgDir, 'config.json');
+  const appDbPath = path.join(appDataDir, 'workspace.sqlite');
+  fs.writeFileSync(appCfgPath, JSON.stringify({
+    testMode: true,
+    projects: f.cfg.projects,
+    work: f.cfg.work,
+    runtime: appStateDir,
+    databasePath: appDbPath,
+    attachmentsPath: appAttDir,
+    documentAllowedRoots: [appRoot],
+  }));
+  fs.writeFileSync(appCfgPath + '.lock', 'lock');
+  fs.writeFileSync(appDbPath, 'db');
+  fs.writeFileSync(path.join(appDataDir, 'content.sqlite'), 'db');
+  fs.writeFileSync(path.join(appDataDir, 'cold-history.sqlite'), 'db');
+  fs.writeFileSync(path.join(appDataDir, 'search-index.sqlite'), 'db');
+  fs.writeFileSync(path.join(appDataDir, 'history-catalog.sqlite'), 'db');
+  fs.writeFileSync(path.join(appDocsDir, 'guide.md'), '# Guide\n');
+
+  const prevAwConfig = process.env.AW_CONFIG;
+  let loadedBrowseCfg: any;
+  try {
+    process.env.AW_CONFIG = appCfgPath;
+    loadedBrowseCfg = readConfig({createDirs: false});
+  } finally {
+    if (prevAwConfig === undefined) delete process.env.AW_CONFIG;
+    else process.env.AW_CONFIG = prevAwConfig;
+  }
+  const appRootListing = readDocument(loadedBrowseCfg, pathToFileURL(appRoot).href, f.projectId);
+  assert.equal(appRootListing.kind, 'directory');
+  assert.equal(appRootListing.entries.some((e) => e.name === 'state'), false);
+  assert.equal(appRootListing.entries.some((e) => e.name === 'docs'), true);
+  const appCfgListing = readDocument(loadedBrowseCfg, pathToFileURL(appCfgDir).href, f.projectId);
+  assert.equal(appCfgListing.kind, 'directory');
+  assert.deepEqual(appCfgListing.entries, []);
+  const appDataListing = readDocument(loadedBrowseCfg, pathToFileURL(appDataDir).href, f.projectId);
+  assert.equal(appDataListing.kind, 'directory');
+  assert.deepEqual(appDataListing.entries, []);
+
+  // R1-01: Oversized previewable files (> text/image cap, <= 256 MiB) are classified as download in directory listings,
+  // while non-UTF-8 text extensions remain previewKind='text' until probed and > 256 MiB images omit downloadable.
+  const classifyDir = path.join(f.cfg.work, 'classify-sizes');
+  fs.mkdirSync(classifyDir, {recursive: true});
+  const bigCc = path.join(classifyDir, 'large.cc');
+  const bigImg = path.join(classifyDir, 'huge.png');
+  const latinCc = path.join(classifyDir, 'latin1.cc');
+  fs.writeFileSync(bigCc, Buffer.alloc(DOCUMENT_TEXT_MAX_BYTES + 1, 0x61));
+  const bigImgBuf = Buffer.alloc(DOCUMENT_IMAGE_MAX_BYTES + 16);
+  PNG_1X1.copy(bigImgBuf, 0);
+  fs.writeFileSync(bigImg, bigImgBuf);
+  fs.writeFileSync(latinCc, Buffer.from([0x2f, 0x2f, 0x20, 0x63, 0x61, 0x66, 0xe9, 0x0a]));
+  const classifyListing = readDocument(f.cfg, encodeLiteralDocumentTarget(classifyDir), f.projectId);
+  assert.equal(classifyListing.kind, 'directory');
+  assert.equal(classifyListing.entries.find((e) => e.name === 'large.cc')?.previewKind, 'download');
+  assert.equal(classifyListing.entries.find((e) => e.name === 'huge.png')?.previewKind, 'download');
+  assert.equal(classifyListing.entries.find((e) => e.name === 'latin1.cc')?.previewKind, 'text');
+  assert.equal(readDocument(f.cfg, classifyListing.entries.find((e) => e.name === 'latin1.cc')!.target, f.projectId).kind, 'download');
+  assert.throws(
+    () => readDocument(f.cfg, classifyListing.entries.find((e) => e.name === 'huge.png')!.target, f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_TOO_LARGE' && err.downloadable === true,
+  );
+  const origFstat = fs.fstatSync;
+  const fstatMock = t.mock.method(fs, 'fstatSync', ((fd: number, opts?: any) => {
+    const st = origFstat(fd, opts);
+    if (opts?.bigint) {
+      return new Proxy(st as any, {
+        get(target, prop, receiver) {
+          if (prop === 'size') return BigInt(DOCUMENT_DOWNLOAD_MAX_BYTES + 1);
+          const v = Reflect.get(target, prop, receiver);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+    }
+    return st;
+  }) as any);
+  assert.throws(
+    () => readBoundedImageDescriptor(bigImg),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_TOO_LARGE' && err.downloadable === undefined,
+  );
+  fstatMock.mock.restore();
+
+  // R1-02: Literal server-generated targets round-trip losslessly for filenames and parent dirs containing
+  // literal percent-encoded invisible sequences and Unicode ZWJ joiners, without cross-resolving siblings.
+  const literalDir = path.join(f.cfg.work, 'literal-roundtrip');
+  const encodedParent = path.join(literalDir, 'Dir%E2%80%8B');
+  const encodedChild = path.join(encodedParent, 'child');
+  const zwjParent = path.join(literalDir, 'Dir\uD83D\uDC69\u200D\uD83D\uDCBB');
+  const zwjChild = path.join(zwjParent, 'child');
+  for (const d of [encodedChild, zwjChild]) fs.mkdirSync(d, {recursive: true});
+  const plainReport = path.join(literalDir, 'Report.md');
+  const encodedReport = path.join(literalDir, 'Report%E2%80%8B.md');
+  const noZwjMd = path.join(literalDir, 'UI\uD83D\uDC69\uD83D\uDCBB.md');
+  const zwjMd = path.join(literalDir, 'UI\uD83D\uDC69\u200D\uD83D\uDCBB.md');
+  const zwjPng = path.join(literalDir, 'UI\uD83D\uDC69\u200D\uD83D\uDCBB.png');
+  fs.writeFileSync(plainReport, 'plain-report\n');
+  fs.writeFileSync(encodedReport, 'literal-encoded-zwsp\n');
+  fs.writeFileSync(noZwjMd, 'without-zwj\n');
+  fs.writeFileSync(zwjMd, 'with-zwj\n');
+  fs.writeFileSync(zwjPng, PNG_1X1);
+  fs.writeFileSync(path.join(encodedChild, 'inside.txt'), 'encoded-parent-ok\n');
+  fs.writeFileSync(path.join(zwjChild, 'inside.txt'), 'zwj-parent-ok\n');
+
+  const literalListing = readDocument(f.cfg, encodeLiteralDocumentTarget(literalDir), f.projectId);
+  assert.equal(literalListing.kind, 'directory');
+  const byName = new Map(literalListing.entries.map((e) => [e.name, e]));
+  for (const [name, expectedText] of [
+    ['Report.md', 'plain-report\n'],
+    ['Report%E2%80%8B.md', 'literal-encoded-zwsp\n'],
+    ['UI\uD83D\uDC69\uD83D\uDCBB.md', 'without-zwj\n'],
+    ['UI\uD83D\uDC69\u200D\uD83D\uDCBB.md', 'with-zwj\n'],
+  ] as const) {
+    const entry = byName.get(name);
+    assert.ok(entry, `missing entry ${name}`);
+    assert.equal(path.basename(documentLinkPath(entry.target)), name);
+    const opened = readDocument(f.cfg, entry.target, f.projectId);
+    assert.equal(opened.kind, 'text');
+    assert.equal(opened.name, name);
+    assert.equal(opened.text, expectedText);
+    const dl = openDocumentDownload(f.cfg, entry.target, f.projectId);
+    try {
+      assert.equal(dl.name, name);
+      assert.equal(fs.readFileSync(dl.fd, 'utf8'), expectedText);
+    } finally {
+      fs.closeSync(dl.fd);
+    }
+  }
+  const zwjImgEntry = byName.get('UI\uD83D\uDC69\u200D\uD83D\uDCBB.png');
+  assert.ok(zwjImgEntry);
+  assert.equal(readDocumentImage(f.cfg, zwjImgEntry.target, f.projectId).name, 'UI\uD83D\uDC69\u200D\uD83D\uDCBB.png');
+
+  for (const [parentName, expectedParent] of [
+    ['Dir%E2%80%8B', encodedParent],
+    ['Dir\uD83D\uDC69\u200D\uD83D\uDCBB', zwjParent],
+  ] as const) {
+    const parentEntry = byName.get(parentName);
+    assert.ok(parentEntry);
+    const parentView = readDocument(f.cfg, parentEntry.target, f.projectId);
+    assert.equal(parentView.kind, 'directory');
+    assert.equal(parentView.path, expectedParent);
+    const childView = readDocument(f.cfg, parentView.entries[0].target, f.projectId);
+    assert.equal(childView.kind, 'directory');
+    assert.equal(childView.parentPath, expectedParent);
+    const steppedUp = readDocument(f.cfg, childView.parentTarget!, f.projectId);
+    assert.equal(steppedUp.kind, 'directory');
+    assert.equal(steppedUp.path, expectedParent);
+  }
+
+  // Crafted ?literal=1 targets still enforce every path/security boundary.
+  const outsideForLiteral = path.join(f.root, 'outside-literal.txt');
+  fs.writeFileSync(outsideForLiteral, 'outside');
+  assert.throws(
+    () => readDocument(f.cfg, encodeLiteralDocumentTarget(outsideForLiteral), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'outsideProjects' && err.status === 400,
+  );
+  assert.throws(
+    () => readDocument(f.cfg, encodeLiteralDocumentTarget(path.join(workDelivery, '.env')), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_PROTECTED' && err.status === 403,
+  );
+  assert.throws(
+    () => readDocument(f.cfg, encodeLiteralDocumentTarget(path.join(privateDir, 'secret.txt')), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_PROTECTED' && err.status === 403,
+  );
+  assert.throws(
+    () => readDocument(f.cfg, 'file://evilhost/share/a.txt?literal=1', f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'network' && err.status === 400,
+  );
+  for (const malformed of [
+    'file://user:pass@/C:/tmp/a.txt?literal=1',
+    'file:///C:/tmp/a%00b.txt?literal=1',
+    'file:///C:/tmp/a%2Fb.txt?literal=1',
+  ]) {
+    assert.throws(
+      () => readDocument(f.cfg, malformed, f.projectId),
+      (err: any) => err instanceof DocumentReadError && err.code === 'link' && err.status === 400,
+      malformed,
+    );
+  }
+
+  // Exact cap (500 visible files + filtered items) reports truncated=false.
+  const exactCapDir = path.join(f.cfg.work, 'exact-cap-dir');
+  fs.mkdirSync(path.join(exactCapDir, 'node_modules'), {recursive: true});
+  fs.mkdirSync(path.join(exactCapDir, 'Private'), {recursive: true});
+  fs.writeFileSync(path.join(exactCapDir, '.env'), 'SECRET=1');
+  fs.writeFileSync(path.join(exactCapDir, '.npmrc'), 'token=1');
+  fs.symlinkSync(f.root, path.join(exactCapDir, 'linked'), 'junction');
+  for (let i = 0; i < DOCUMENT_DIRECTORY_MAX_ENTRIES; i++) {
+    fs.writeFileSync(path.join(exactCapDir, `exact-${String(i).padStart(4, '0')}.txt`), 'x');
+  }
+  const exactListing = readDocument(f.cfg, encodeLiteralDocumentTarget(exactCapDir), f.projectId);
+  assert.equal(exactListing.kind, 'directory');
+  assert.equal(exactListing.entries.length, DOCUMENT_DIRECTORY_MAX_ENTRIES);
+  assert.equal(exactListing.truncated, false);
+
+  // R1-03: Large directory (5 000 files + late-sorting subdir) stays bounded, keeps directories first, and runs quickly.
+  const hugeDir = path.join(f.cfg.work, 'huge-dir');
+  fs.mkdirSync(path.join(hugeDir, 'z-folder'), {recursive: true});
+  for (let i = 0; i < 5000; i++) {
+    fs.writeFileSync(path.join(hugeDir, `item-${String(i).padStart(4, '0')}.txt`), 'x');
+  }
+  const t0 = performance.now();
+  const hugeListing = readDocument(f.cfg, encodeLiteralDocumentTarget(hugeDir), f.projectId);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(hugeListing.kind, 'directory');
+  assert.equal(hugeListing.entries.length, DOCUMENT_DIRECTORY_MAX_ENTRIES);
+  assert.equal(hugeListing.truncated, true);
+  assert.equal(hugeListing.entries[0].name, 'z-folder');
+  assert.equal(hugeListing.entries[0].kind, 'directory');
+  assert.equal(hugeListing.entries[1].name, 'item-0000.txt');
+  assert.equal(hugeListing.entries[DOCUMENT_DIRECTORY_MAX_ENTRIES - 1].name, 'item-0498.txt');
+  assert.ok(elapsedMs < 2000, `expected large directory listing < 2000ms, took ${elapsedMs.toFixed(1)}ms`);
+
+  // R1-04: Directory disappearance or symlink replacement during realpathSync produces structured DocumentReadError.
+  const vanishDir = path.join(f.cfg.work, 'vanish-realpath');
+  fs.mkdirSync(vanishDir, {recursive: true});
+  const origRealpath = fs.realpathSync;
+  let vanishTriggered = false;
+  const realpathVanishMock = t.mock.method(fs, 'realpathSync', ((target: any, opts?: any) => {
+    if (!vanishTriggered && path.resolve(String(target)).toLowerCase() === path.resolve(vanishDir).toLowerCase()) {
+      vanishTriggered = true;
+      fs.rmSync(vanishDir, {recursive: true, force: true});
+    }
+    return origRealpath(target, opts);
+  }) as any);
+  assert.throws(
+    () => readDocument(f.cfg, encodeLiteralDocumentTarget(vanishDir), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_CHANGED' && err.status === 409,
+  );
+  realpathVanishMock.mock.restore();
+
+  const brokenSwapDir = path.join(f.cfg.work, 'broken-link-realpath');
+  const brokenTarget = path.join(f.root, 'missing-junction-target');
+  fs.mkdirSync(brokenSwapDir, {recursive: true});
+  let linkSwapped = false;
+  const realpathLinkMock = t.mock.method(fs, 'realpathSync', ((target: any, opts?: any) => {
+    if (!linkSwapped && path.resolve(String(target)).toLowerCase() === path.resolve(brokenSwapDir).toLowerCase()) {
+      linkSwapped = true;
+      fs.rmSync(brokenSwapDir, {recursive: true, force: true});
+      fs.symlinkSync(brokenTarget, brokenSwapDir, 'junction');
+    }
+    return origRealpath(target, opts);
+  }) as any);
+  assert.throws(
+    () => readDocument(f.cfg, encodeLiteralDocumentTarget(brokenSwapDir), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_LINK_UNAVAILABLE' && err.status === 403,
+  );
+  realpathLinkMock.mock.restore();
+
+  // R2-05: Deeply nested Unicode (CJK) paths whose percent-encoded literal URL exceeds 4096 chars
+  // still round-trip cleanly within DOCUMENT_PATH_MAX_CHARS / DOCUMENT_LITERAL_TARGET_MAX_CHARS,
+  // while over-limit literal targets are rejected cleanly.
+  const cjkSeg = '\u4e2d'.repeat(78);
+  let cjkDir = path.join(f.cfg.work, 'cjk-deep');
+  let cjkCreated = true;
+  try {
+    for (let i = 0; i < 5; i++) {
+      cjkDir = path.join(cjkDir, cjkSeg);
+      fs.mkdirSync(cjkDir, {recursive: true});
+    }
+    const cjkFile = path.join(cjkDir, cjkSeg + '.txt');
+    fs.writeFileSync(cjkFile, 'deep-cjk-ok\n');
+    const cjkListing = readDocument(f.cfg, encodeLiteralDocumentTarget(cjkDir), f.projectId);
+    assert.equal(cjkListing.kind, 'directory');
+    assert.equal(cjkListing.entries.length, 1);
+    const cjkEntry = cjkListing.entries[0];
+    assert.ok(cjkEntry.target.length > DOCUMENT_PATH_MAX_CHARS, `expected encoded target > 4096, got ${cjkEntry.target.length}`);
+    assert.ok(cjkEntry.target.length <= DOCUMENT_LITERAL_TARGET_MAX_CHARS);
+    const cjkDoc = readDocument(f.cfg, cjkEntry.target, f.projectId);
+    assert.equal(cjkDoc.kind, 'text');
+    assert.equal(cjkDoc.text, 'deep-cjk-ok\n');
+    const cjkDl = openDocumentDownload(f.cfg, cjkEntry.target, f.projectId);
+    try {
+      assert.equal(fs.readFileSync(cjkDl.fd, 'utf8'), 'deep-cjk-ok\n');
+    } finally {
+      fs.closeSync(cjkDl.fd);
+    }
+    assert.ok(cjkListing.parentTarget);
+    const cjkParent = readDocument(f.cfg, cjkListing.parentTarget!, f.projectId);
+    assert.equal(cjkParent.kind, 'directory');
+    assert.equal(cjkParent.path, path.dirname(cjkDir));
+  } catch (e: any) {
+    if (e?.code !== 'ENAMETOOLONG' && e?.code !== 'ENOENT') throw e;
+    cjkCreated = false;
+  }
+  assert.equal(cjkCreated, true, 'expected nested CJK directory creation to succeed on host');
+  assert.throws(
+    () => readDocument(f.cfg, 'file:///C:/' + 'a'.repeat(DOCUMENT_PATH_MAX_CHARS + 10) + '.txt?literal=1', f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'link' && err.status === 400,
+  );
+  assert.throws(
+    () => readDocument(f.cfg, 'file:///C:/' + '%E4%B8%AD'.repeat(2000) + '?literal=1', f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'link' && err.status === 400,
+  );
+
+  // R2-04: Disappearing ambiguous relative candidates do not throw raw ENOENT;
+  // link replacement right before opendirSync maps to 403 DOCUMENT_LINK_UNAVAILABLE.
+  const extraRepo = path.join(f.root, 'extra-ambig-repo');
+  fs.mkdirSync(extraRepo, {recursive: true});
+  const cfgWithExtra = {...f.cfg, auditAllowedWorkdirs: {[f.projectId]: [extraRepo]}};
+  const dupA = path.join(f.project, 'dup-race.md');
+  const dupB = path.join(extraRepo, 'dup-race.md');
+  fs.writeFileSync(dupA, 'from-project\n');
+  fs.writeFileSync(dupB, 'from-extra\n');
+  let removedDupA = false;
+  const ambigMock = t.mock.method(fs, 'realpathSync', ((target: any, opts?: any) => {
+    if (!removedDupA && path.resolve(String(target)).toLowerCase() === path.resolve(dupA).toLowerCase()) {
+      removedDupA = true;
+      fs.unlinkSync(dupA);
+    }
+    return origRealpath(target, opts);
+  }) as any);
+  const resolvedLive = readDocument(cfgWithExtra, 'dup-race.md', f.projectId);
+  assert.equal(resolvedLive.kind, 'text');
+  assert.equal(resolvedLive.path, dupB);
+  assert.equal(resolvedLive.text, 'from-extra\n');
+  ambigMock.mock.restore();
+
+  const opendirLinkDir = path.join(f.cfg.work, 'opendir-link-swap');
+  fs.mkdirSync(opendirLinkDir, {recursive: true});
+  const origOpendir = fs.opendirSync;
+  let swappedBeforeOpen = false;
+  const opendirLinkMock = t.mock.method(fs, 'opendirSync', ((target: any, opts?: any) => {
+    if (!swappedBeforeOpen && path.resolve(String(target)).toLowerCase() === path.resolve(opendirLinkDir).toLowerCase()) {
+      swappedBeforeOpen = true;
+      fs.rmSync(opendirLinkDir, {recursive: true, force: true});
+      fs.symlinkSync(brokenTarget, opendirLinkDir, 'junction');
+    }
+    return origOpendir(target, opts);
+  }) as any);
+  assert.throws(
+    () => readDocument(f.cfg, encodeLiteralDocumentTarget(opendirLinkDir), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_LINK_UNAVAILABLE' && err.status === 403,
+  );
+  opendirLinkMock.mock.restore();
+
+  // Concurrent directory replacement between initial lstat and post-opendir check fails closed with 409 DOCUMENT_CHANGED.
+  const raceDir = path.join(f.cfg.work, 'race-dir');
+  fs.mkdirSync(raceDir, {recursive: true});
+  fs.writeFileSync(path.join(raceDir, 'a.txt'), 'ok');
+  let swapped = false;
+  t.mock.method(fs, 'opendirSync', ((target: any, opts: any) => {
+    const out = origOpendir(target, opts);
+    if (!swapped && path.resolve(String(target)).toLowerCase() === path.resolve(raceDir).toLowerCase()) {
+      swapped = true;
+      fs.renameSync(raceDir, raceDir + '-old');
+      fs.mkdirSync(raceDir);
+    }
+    return out;
+  }) as any);
+  assert.throws(
+    () => readDocument(f.cfg, encodeLiteralDocumentTarget(raceDir), f.projectId),
+    (err: any) => err instanceof DocumentReadError && err.code === 'DOCUMENT_CHANGED' && err.status === 409,
+  );
 });

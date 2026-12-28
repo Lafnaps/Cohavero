@@ -13,11 +13,22 @@ import {fileIdFromUrl} from './file-preview-data';
 import {useI18n, translateServerError} from './i18n/index.ts';
 
 type DocumentRequest = {path:string; project:string; base:string};
-type DocumentOpenRequest = DocumentRequest & {directDownload:boolean};
+type DocumentOpenRequest = DocumentRequest & {directDownload:boolean; downloadName?:string};
 type DocumentErrorInfo = {message:string; code?:string; errorKey?:string; errorParams?:Record<string,unknown>; localPath?:string; downloadable?:boolean};
 type DocumentResult = {request:DocumentRequest} & (
   {data:ReturnType<typeof readDocument>; error?:never} | {error:DocumentErrorInfo; data?:never}
 );
+
+export function isDownloadableDocumentResult(
+  result: {data?: {kind?: string}; error?: {code?: string; downloadable?: boolean}},
+): boolean {
+  if (result.data?.kind === 'download') return true;
+  return Boolean(
+    result.error &&
+    (result.error.code === 'textSize' || result.error.code === 'DOCUMENT_TOO_LARGE') &&
+    result.error.downloadable === true,
+  );
+}
 export const DocumentScope = createContext('');
 const DocumentOpen = createContext<((request:DocumentOpenRequest)=>void)|null>(null);
 
@@ -79,12 +90,14 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
   const [stack,setStack]=useState<DocumentRequest[]>([]), [loaded,setLoaded]=useState<DocumentResult|null>(null);
   const [zoom,setZoom]=useState(false), [imageError,setImageError]=useState(false), [copyState,setCopyState]=useState<''|'ok'|'fail'>('');
   const dialog=useRef<HTMLDialogElement>(null), body=useRef<HTMLDivElement>(null), trigger=useRef<HTMLElement|null>(null), copyTimer=useRef<number|undefined>(undefined);
-  const probes=useRef(new Map<string,AbortController>());
+  const probes=useRef(new Map<string,{controller:AbortController;seq:number}>());
+  const navSeq=useRef(0);
   const current=stack.at(-1), visible=!!current;
   const result=loaded?.request===current ? loaded : null;
   const data=result?.data, error=result?.error;
   const cancelProbes=useCallback(()=>{
-    for (const controller of probes.current.values()) controller.abort();
+    navSeq.current+=1;
+    for (const entry of probes.current.values()) entry.controller.abort();
     probes.current.clear();
   },[]);
   useEffect(()=>cancelProbes,[cancelProbes]);
@@ -96,7 +109,7 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
   const load=useCallback(async (request:DocumentRequest, signal:AbortSignal):Promise<DocumentResult>=>{
     try {
       const data=await api('/document?'+new URLSearchParams(request),{signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])});
-      if (!['text','image','download'].includes(data?.kind)) return {request,error:{message:''}};
+      if (!['text','image','download','directory'].includes(data?.kind)) return {request,error:{message:''}};
       return {request,data};
     } catch (e:any) {
       return {request,error:{
@@ -116,24 +129,38 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
       return [...old,request];
     });
   },[]);
-  const open=useCallback(async ({directDownload,...request}:DocumentOpenRequest)=>{
+  const open=useCallback(async ({directDownload,downloadName,...request}:DocumentOpenRequest)=>{
+    const seq=++navSeq.current;
     if (!directDownload) return show(request);
     const params=new URLSearchParams(request).toString();
-    if (probes.current.has(params)) return;
+    const existing=probes.current.get(params);
+    if (existing) {
+      existing.seq=seq;
+      return;
+    }
     const controller=new AbortController();
-    probes.current.set(params,controller);
+    const probeEntry={controller,seq};
+    probes.current.set(params,probeEntry);
     try {
       const probe=await load(request,controller.signal);
       if (controller.signal.aborted) return;
-      if (probe.data?.kind!=='download') return show(request,probe);
-      const link=document.createElement('a');
-      link.href='/api/document/download?'+params;
-      link.download=probe.data.name;
-      link.hidden=true;
-      (dialog.current || document.body).appendChild(link);
-      try { link.click(); } finally { link.remove(); }
+      if (isDownloadableDocumentResult(probe)) {
+        const fileName =
+          probe.data?.kind === 'download'
+            ? probe.data.name
+            : downloadName || titleFromDocumentPath(request.path);
+        const link=document.createElement('a');
+        link.href='/api/document/download?'+params;
+        link.download=fileName;
+        link.hidden=true;
+        (dialog.current || document.body).appendChild(link);
+        try { link.click(); } finally { link.remove(); }
+        return;
+      }
+      if (probeEntry.seq!==navSeq.current) return;
+      show(request,probe);
     } finally {
-      if (probes.current.get(params)===controller) probes.current.delete(params);
+      if (probes.current.get(params)===probeEntry) probes.current.delete(params);
     }
   },[load,show]);
   useEffect(()=>{
@@ -164,8 +191,11 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
   },[data]);
   const isImage = data?.kind === 'image';
   const isDownload = data?.kind === 'download';
+  const isDirectory = data?.kind === 'directory';
   const isText = data?.kind === 'text';
-  const isOversizedDownloadable = error?.code === 'textSize' && error.downloadable === true;
+  const isOversizedDownloadable =
+    (error?.code === 'textSize' || error?.code === 'DOCUMENT_TOO_LARGE') &&
+    error.downloadable === true;
   const downloadUrl = (isDownload || isText || isOversizedDownloadable) && current
     ? '/api/document/download?' + new URLSearchParams(current)
     : '';
@@ -174,12 +204,13 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
   const protectedPath = error?.code === 'DOCUMENT_PROTECTED'
     ? (error.localPath || (current ? formatLocalDocumentPath(current.path) : ''))
     : '';
+  const copyablePath = isDirectory ? data.path : protectedPath;
   const headerName = data?.name || (current ? titleFromDocumentPath(current.path) : '') || t('doc.fallbackTitle');
   const headerTitle = data?.path || protectedPath || current?.path || '';
   const localizedError = error ? translateServerError(error, 'document', locale, error.message || t('doc.readFailed')) : '';
-  async function copyProtectedPath() {
-    if (!protectedPath) return;
-    const ok = await copyTextInDialog(protectedPath, dialog.current);
+  async function copyCurrentPath() {
+    if (!copyablePath) return;
+    const ok = await copyTextInDialog(copyablePath, dialog.current);
     setCopyState(ok ? 'ok' : 'fail');
     if (copyTimer.current !== undefined) window.clearTimeout(copyTimer.current);
     if (ok) copyTimer.current = window.setTimeout(() => setCopyState(''), 2500);
@@ -188,9 +219,14 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
     <dialog ref={dialog} className="document-preview" aria-label={t('doc.dialogAria')} onCancel={e=>{e.preventDefault();close();}} onClick={e=>{if(e.target===e.currentTarget)close();}}>
       <div className="document-preview-frame">
         <header>
-          {stack.length>1 && <button aria-label={t('doc.backAria')} onClick={()=>{cancelProbes();setStack(old=>old.slice(0,-1));}}><span className="rtl-flip" aria-hidden="true">&larr;</span></button>}
+          {stack.length>1 && <button aria-label={t('doc.backAria')} onClick={()=>{navSeq.current+=1;setStack(old=>old.slice(0,-1));}}><span className="rtl-flip" aria-hidden="true">&larr;</span></button>}
           <strong title={headerTitle}>{headerName}</strong>
           {isImage && <button type="button" onClick={()=>setZoom(v=>!v)}>{zoom?t('img.fit'):t('img.fullSize')}</button>}
+          {isDirectory && copyablePath && (
+            <button type="button" onClick={()=>{void copyCurrentPath();}}>
+              {copyState==='ok' ? t('doc.pathCopied') : t('doc.copyPath')}
+            </button>
+          )}
           {isImage ? <a className="document-download" href={downloadImageUrl} download={data.name}>{t('img.download')}</a>
             : downloadUrl ? <a className="document-download" href={downloadUrl} download={headerName}>{t('img.download')}</a>
             : null}
@@ -203,7 +239,7 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
               {protectedPath && (
                 <div className="document-protected-path-row">
                   <code className="document-protected-path">{protectedPath}</code>
-                  <button type="button" onClick={()=>{void copyProtectedPath();}}>
+                  <button type="button" onClick={()=>{void copyCurrentPath();}}>
                     {copyState==='ok' ? t('doc.pathCopied') : t('doc.copyPath')}
                   </button>
                 </div>
@@ -220,7 +256,89 @@ export function DocumentPreviewProvider({api,children}:{api:(url:string,init?:Re
               )}
               <button type="button" onClick={()=>setLoaded(null)}>{t('common.retry')}</button>
             </p>
-          )) : !data ? <p role="status">{t('doc.loading')}</p> : isDownload ? <>
+          )) : !data ? <p role="status">{t('doc.loading')}</p> : isDirectory ? <>
+            <div className="document-dir-meta">
+              <p className="document-path" dir="ltr">{data.path}</p>
+              <span className="document-dir-count">{t('doc.dirSummary', {count: data.entries.length})}</span>
+            </div>
+            {copyState==='fail' && <p className="document-copy-hint">{t('doc.copyFallbackHint')}</p>}
+            {data.truncated && <p className="document-dir-notice">{t('doc.dirTruncated', {count: data.entries.length})}</p>}
+            {(data.parentTarget || data.entries.length > 0) && (
+            <ul className="document-dir-list" aria-label={t('doc.dirListAria')}>
+              {data.parentTarget && (
+                <li>
+                  <a
+                    className="document-dir-entry is-dir is-parent"
+                    href={'/api/document?' + new URLSearchParams({path: data.parentTarget, project: current.project, base: ''})}
+                    title={data.parentPath || t('doc.dirParent')}
+                    onClick={(e) => {
+                      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+                      e.preventDefault();
+                      open({path: data.parentTarget!, project: current.project, base: '', directDownload: false});
+                    }}
+                  >
+                    <span className="document-dir-icon" aria-hidden="true">
+                      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h3l1.4 1.5H13a1.2 1.2 0 0 1 1.2 1.2v6.1A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2z"/>
+                      </svg>
+                    </span>
+                    <span className="document-dir-name">..</span>
+                    <span className="document-dir-trailing">{t('doc.dirParent')}</span>
+                  </a>
+                </li>
+              )}
+              {data.entries.map((entry) => {
+                const isChildDir = entry.kind === 'directory';
+                const isDirectDl = !isChildDir && entry.previewKind === 'download';
+                const reqParams = {path: entry.target, project: current.project, base: ''};
+                return (
+                  <li key={entry.path}>
+                    <a
+                      className={'document-dir-entry' + (isChildDir ? ' is-dir' : ' is-file')}
+                      href={(isDirectDl ? '/api/document/download?' : '/api/document?') + new URLSearchParams(reqParams)}
+                      download={isDirectDl ? entry.name : undefined}
+                      title={entry.path}
+                      onClick={(e) => {
+                        if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+                        e.preventDefault();
+                        open({...reqParams, directDownload: !isChildDir, downloadName: isChildDir ? undefined : entry.name});
+                      }}
+                    >
+                      <span className="document-dir-icon" aria-hidden="true">
+                        {isChildDir ? (
+                          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h3l1.4 1.5H13a1.2 1.2 0 0 1 1.2 1.2v6.1A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2z"/>
+                          </svg>
+                        ) : (
+                          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M4 2h5.2L13 5.8V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/>
+                            <path d="M9 2v4h4"/>
+                          </svg>
+                        )}
+                      </span>
+                      <span className="document-dir-name" dir="auto">{entry.name}</span>
+                      {isChildDir ? (
+                        <span className="document-dir-trailing" aria-hidden="true">
+                          <span className="document-dir-chevron rtl-flip">
+                            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M6 3.5L10.5 8 6 12.5"/>
+                            </svg>
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="document-dir-trailing" dir="ltr">
+                          {typeof entry.size === 'number' ? fmt.bytes(entry.size) : ''}
+                          {isDirectDl ? ' ↓' : ''}
+                        </span>
+                      )}
+                    </a>
+                  </li>
+                );
+              })}
+            </ul>
+            )}
+            {data.entries.length === 0 && <p className="document-dir-empty">{t('doc.dirEmpty')}</p>}
+          </> : isDownload ? <>
             <p className="document-path">{data.path} - {fmt.bytes(data.size)}</p>
             <p>{t('preview.unsupportedBody')} <a href={downloadUrl} download={data.name}>{t('preview.downloadOriginal')}</a></p>
           </> : isImage ? <>
