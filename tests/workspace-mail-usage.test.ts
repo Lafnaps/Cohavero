@@ -45,9 +45,9 @@ test('batch usage preserves root chains, terminal and time boundaries, every att
   const before=f.raw(),inputs=JSON.stringify(selected),legacy=selected.map(w=>f.mail.usage(w));
   const actual=f.mail.usageBatch(selected);
   assert.deepEqual(actual,legacy);
-  assert.deepEqual(actual[0],{openTasks:6,createdLastMinute:7,dispatches:49,stages:1,repeated:4,failures:2});
-  assert.deepEqual(actual[1],{openTasks:1,createdLastMinute:1,dispatches:10,stages:0,repeated:0,failures:0});
-  assert.deepEqual(actual[4],{openTasks:0,createdLastMinute:0,dispatches:0,stages:0,repeated:0,failures:0});
+  assert.deepEqual(actual[0],{depth:7,openTasks:6,createdLastMinute:7,dispatches:49,stages:1,repeated:4,failures:2});
+  assert.deepEqual(actual[1],{depth:0,openTasks:1,createdLastMinute:1,dispatches:10,stages:0,repeated:0,failures:0});
+  assert.deepEqual(actual[4],{depth:0,openTasks:0,createdLastMinute:0,dispatches:0,stages:0,repeated:0,failures:0});
   assert.equal(actual[3].stages,0,'per-work fields come from that input, not another item with the same root');
   assert.equal(JSON.stringify(selected),inputs);
   assert.equal(f.raw(),before,'reads preserve durable Work, Stop/UNKNOWN reasons and attempt receipts');
@@ -59,7 +59,7 @@ test('the next batch observes changed work and attempts and a later rolling-minu
   const f=fixture(t),root=work('root',{createdAt:now-59999}),child=work('child',{root:'root',status:'completed',createdAt:now-59999});
   f.put(root);f.put(child);f.attempt('first',root);
   const first=f.mail.usageBatch([root])[0];
-  assert.deepEqual(first,{openTasks:1,createdLastMinute:2,dispatches:1,stages:0,repeated:0,failures:0});
+  assert.deepEqual(first,{depth:0,openTasks:1,createdLastMinute:2,dispatches:1,stages:0,repeated:0,failures:0});
   f.put({...root,status:'cancelled',taskDisposition:{version:1,dispatches:3}});
   f.put({...child,status:'uncertain'});
   f.put(work('new-child',{root:'root',createdAt:now+2}));
@@ -70,8 +70,8 @@ test('the next batch observes changed work and attempts and a later rolling-minu
   time=now+2;
   const second=f.mail.usageBatch([root])[0];
   assert.deepEqual(second,f.mail.usage(root));
-  assert.deepEqual(second,{openTasks:2,createdLastMinute:1,dispatches:4,stages:0,repeated:0,failures:0});
-  assert.deepEqual(first,{openTasks:1,createdLastMinute:2,dispatches:1,stages:0,repeated:0,failures:0},'prior result is detached');
+  assert.deepEqual(second,{depth:0,openTasks:2,createdLastMinute:1,dispatches:4,stages:0,repeated:0,failures:0});
+  assert.deepEqual(first,{depth:0,openTasks:1,createdLastMinute:2,dispatches:1,stages:0,repeated:0,failures:0},'prior result is detached');
   f.db.prepare('DELETE FROM workspace_attempts WHERE id=?').run('second');
   assert.equal(f.mail.usageBatch([root])[0].dispatches,3,'attempt deletion is visible on the next call');
 });

@@ -29,6 +29,7 @@ export const ruServer = {
   'command.REVISION_CHANGED': "Состояние изменилось. Обновите данные и повторите проверку.",
   'command.CONFIRM_RECONCILE_DENIED': "Сейчас нельзя подтвердить сверку истории.",
   'command.RECONCILE_MESSAGES_CHANGED': "Список неподтверждённых сообщений изменился. Повторите проверку.",
+  'command.TASK_LIMITS_NOT_ACTIVE': "Ограничения защиты от циклов можно менять только для активной незавершённой задачи.",
   'command.SQLITE_BUSY': "База данных занята.",
   'task.reason.natural_event_not_observed': "Сохранённая сверка выполнена. Ждём настоящего события квоты или зависимости; действий владельца не требуется.",
   'task.reason.natural_event_review_ready': "Появился новый факт квоты или зависимости для проверки.",

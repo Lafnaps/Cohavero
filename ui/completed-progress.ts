@@ -23,12 +23,35 @@ export function completedStage(message:any,tasks:readonly TaskState[]|null) {
     Number.isFinite(s.startedAt) && Number.isFinite(s.completedAt) && stamp>=s.startedAt && stamp<s.completedAt!);
 }
 
+export interface CompletedProgressGroups {
+  folds: Map<string, number>;
+  headByMember: Map<string, string>;
+  countByHead: Map<string, number>;
+}
+
 // Task completion is separate from the end of an assistant turn. Null means the
 // task snapshot is loading/unavailable; missing identities never prove completion.
 // This is a presentation map only: every entry stays in Work progress.
-export function completedProgress(messages: any[], enabled = true, tasks: readonly TaskState[] | null = [], availableIds?: ReadonlySet<string>) {
+export function completedProgressGroups(
+  messages: any[],
+  enabled = true,
+  tasks: readonly TaskState[] | null = [],
+  availableIds?: ReadonlySet<string>,
+  expandedHeads?: ReadonlySet<string>,
+): CompletedProgressGroups {
   const folds = new Map<string, number>();
-  if (!enabled) return folds;
+  const headByMember = new Map<string, string>();
+  const countByHead = new Map<string, number>();
+  if (!enabled) return {folds, headByMember, countByHead};
+  const recordGroup = (group: any[]) => {
+    if (!group.length) return;
+    const headId = group[0].id;
+    countByHead.set(headId, group.length);
+    for (const member of group) headByMember.set(member.id, headId);
+    if (!expandedHeads?.has(headId)) {
+      group.forEach((m, n) => folds.set(m.id, n === 0 ? group.length : 0));
+    }
+  };
   const finishedTurns = new Set(messages.filter(m =>
     m.role === 'assistant' && m.status === 'completed' && m.authorKind === 'primary' &&
     turnIdOf(m).length > 0).map(turnIdOf));
@@ -53,8 +76,8 @@ export function completedProgress(messages: any[], enabled = true, tasks: readon
         group.push(m); turnGroups.set(key, group);
       }
     }
-    for (const group of turnGroups.values()) group.forEach((m, n) => folds.set(m.id, n === 0 ? group.length : 0));
-    return folds;
+    for (const group of turnGroups.values()) recordGroup(group);
+    return {folds, headByMember, countByHead};
   }
   const completed = new Map(tasks.filter(t=>t.status === 'completed').map(t=>[t.id,t]));
   for (const m of messages) {
@@ -108,6 +131,10 @@ export function completedProgress(messages: any[], enabled = true, tasks: readon
     if(!final) continue;
     const key = 'legacy:' + final.id, group = groups.get(key) || [];group.push(m);groups.set(key,group);
   }
-  for(const group of groups.values()) group.forEach((m,n)=>folds.set(m.id,n===0?group.length:0));
-  return folds;
+  for(const group of groups.values()) recordGroup(group);
+  return {folds, headByMember, countByHead};
+}
+
+export function completedProgress(messages: any[], enabled = true, tasks: readonly TaskState[] | null = [], availableIds?: ReadonlySet<string>) {
+  return completedProgressGroups(messages, enabled, tasks, availableIds).folds;
 }

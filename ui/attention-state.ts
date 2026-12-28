@@ -154,8 +154,13 @@ export function withLivePending(chats:any[], detail:any) {
 
 // The attention revision is independent of conversation.updatedAt/serverNow.
 // Preserve timing acceptance while merging this newer projection separately.
-export function acceptWorkspaceDetail(previous:any, incoming:any, receivedAt:number) {
-  let accepted=acceptExecutionDetail(previous,incoming,receivedAt);
+export function acceptWorkspaceDetail(
+  previous:any,
+  incoming:any,
+  receivedAt:number,
+  options?: {navigation?: boolean},
+) {
+  let accepted=acceptExecutionDetail(previous,incoming,receivedAt,options);
   if (previous?.conversation?.id!==incoming?.conversation?.id) return accepted;
   // Shared conversation objects still prefer incoming detail when revisions tie.
   if(utcTime(previous.conversation.updatedAt)===utcTime(incoming.conversation.updatedAt) &&

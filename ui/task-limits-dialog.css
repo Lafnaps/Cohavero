@@ -1,0 +1,88 @@
+.task-limits-dialog {
+  box-sizing: border-box;
+  inline-size: min(42rem, calc(100vw - 24px));
+  inset-block: var(--visible-top, 0px) var(--visible-bottom, 0px);
+  max-block-size: calc(var(--visible-height, 100dvh) - 24px);
+  margin: auto;
+  padding: 0;
+  color: var(--ink, #e3eaf4);
+  background: var(--surface, #0e1b2e);
+  border: 1px solid var(--edge, #34516b);
+  border-radius: 14px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.task-limits-dialog::backdrop { background: rgb(0 5 12 / 65%); }
+.task-limits-dialog form {
+  display: flex;
+  flex-direction: column;
+  max-block-size: calc(var(--visible-height, 100dvh) - 28px);
+  margin: 0;
+}
+.task-limits-dialog :is(header, footer) {
+  display: flex;
+  flex: none;
+  gap: 10px;
+  align-items: center;
+  padding: 12px 16px;
+  background: var(--card-paint, #142b43);
+}
+.task-limits-dialog header { min-block-size: 0; justify-content: space-between; border-block-end: 1px solid var(--line); }
+.task-limits-dialog header > div { min-inline-size: 0; }
+.task-limits-dialog h2 { margin: 0; font-size: 1.08rem; line-height: 1.35; }
+.task-limits-dialog header button { flex: none; padding: 0; inline-size: 36px; font-size: 1.3rem; }
+.task-limits-dialog button { min-block-size: 36px; max-inline-size: 100%; }
+.task-limits-dialog footer { flex-wrap: wrap; justify-content: flex-end; border-block-start: 1px solid var(--line); }
+.limits-task-name { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.limits-body { min-block-size: 0; overflow: auto; overscroll-behavior: contain; padding-inline: 16px; }
+.limits-body p { font-size: .88rem; margin-block: 12px; }
+.limits-body [role="alert"] { color: var(--danger, #f3aab9); }
+.limits-body table {
+  table-layout: fixed;
+  inline-size: 100%;
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: .9rem;
+  font-variant-numeric: tabular-nums;
+}
+.limits-body .limits-used { inline-size: 22%; }
+.limits-body .limits-max { inline-size: 23%; }
+.limits-body :is(th, td) {
+  padding: 10px 6px;
+  text-align: center;
+  vertical-align: middle;
+  border-block-end: 1px solid var(--line, #8ab6e024);
+}
+.limits-body th:first-child { padding-inline-start: 0; text-align: start; }
+.limits-body thead th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--surface, #0e1b2e);
+  color: var(--muted, #a6b7ca);
+  font-size: .82rem;
+}
+.limits-body small { display: block; font-size: .8rem; font-weight: 400; line-height: 1.4; margin-block-start: 3px; }
+.limits-body th small, .limits-hint { color: var(--muted, #a6b7ca); }
+.limits-body .limits-warning { color: var(--warning, #e9c89a); font-weight: 600; }
+.limits-body input[type="number"] {
+  box-sizing: border-box;
+  inline-size: 100%;
+  max-inline-size: 7rem;
+  min-inline-size: 0;
+  min-block-size: 36px;
+  padding: 4px;
+  text-align: center;
+  font-size: 1rem;
+}
+.limits-body input:invalid { border-color: var(--danger); }
+@media (max-width: 480px) {
+  .task-limits-dialog :is(header, footer, .limits-body) { padding-inline: 10px; }
+  .limits-body :is(th, td) { padding: 8px 3px; }
+  .limits-body .limits-max { inline-size: 26%; }
+  .limits-body:lang(ru) .limits-used { inline-size: 29%; }
+  .limits-body input[type="number"] { padding-inline: 1px; }
+  .limits-body table { font-size: .85rem; }
+}
+@media (pointer: coarse) {
+  .task-limits-dialog button, .limits-body input[type="number"] { min-block-size: 44px; }
+}

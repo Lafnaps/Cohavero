@@ -6,16 +6,19 @@ export { mergeProgressMessage } from '../src/public-progress';
 export type ProgressVersion = {
   messages: number;
   events: number;
+  facts?: number;
 };
 
 export function validProgressVersion(v: unknown): v is ProgressVersion {
+  const facts = (v as any)?.facts;
   return (
     !!v &&
     typeof v === 'object' &&
     Number.isSafeInteger((v as any).messages) &&
     (v as any).messages >= 0 &&
     Number.isSafeInteger((v as any).events) &&
-    (v as any).events >= 0
+    (v as any).events >= 0 &&
+    (facts === undefined || (Number.isSafeInteger(facts) && facts >= 0))
   );
 }
 
@@ -25,22 +28,28 @@ export function mergeProgressVersion(
 ): ProgressVersion | null {
   if (!validProgressVersion(a)) return validProgressVersion(b) ? { ...b } : null;
   if (!validProgressVersion(b)) return { ...a };
+  const hasFacts = a.facts !== undefined || b.facts !== undefined;
   return {
     messages: Math.max(a.messages, b.messages),
     events: Math.max(a.events, b.events),
+    ...(hasFacts ? { facts: Math.max(a.facts ?? 0, b.facts ?? 0) } : {}),
   };
 }
 
 /**
- * Returns true only when `confirmed` proves that both the messages and events
- * revisions carried by `wanted` have already been read by `/progress` (111-V2-P2-01).
+ * Returns true only when `confirmed` proves that the messages, events, and (when present)
+ * system-facts revisions carried by `wanted` have already been read by `/progress` (111-V2-P2-01, P2-02).
  */
 export function isProgressVersionCovered(
   confirmed: ProgressVersion | null | undefined,
   wanted: ProgressVersion | null | undefined,
 ): boolean {
   if (!validProgressVersion(confirmed) || !validProgressVersion(wanted)) return false;
-  return confirmed.messages >= wanted.messages && confirmed.events >= wanted.events;
+  if (confirmed.messages < wanted.messages || confirmed.events < wanted.events) return false;
+  if (wanted.facts !== undefined) {
+    return confirmed.facts !== undefined && confirmed.facts >= wanted.facts;
+  }
+  return true;
 }
 
 export function isLiveProgressStatus(status: Status | string | null | undefined): boolean {

@@ -133,7 +133,7 @@ export interface Work {
   title?: string;
   ownerTitle?: boolean;
   ownerGoal?: boolean;
-  plan?: {step: string; status: 'pending' | 'in_progress' | 'completed'}[];
+  plan?: {step: string; status: 'pending' | 'in_progress' | 'completed'; startedAt?: number; completedAt?: number}[];
   checks?: {text: string; status: 'passed' | 'failed' | 'not_run'}[];
   id: string;
   key: string;
@@ -152,6 +152,8 @@ export interface Work {
   reason: string;
   createdAt: number;
   updatedAt: number;
+  completedAt?: number;
+  originMessageId?: string;
   conversationId?: string;
   messageId?: string;
   result?: string;

@@ -28,6 +28,7 @@ export interface UseChatComposerOptions {
   };
   historyWindow: MutableRefObject<ChatWindow>;
   scrollFollow: MutableRefObject<boolean>;
+  onNavigateTail?: () => void;
   refreshQueue?: MutableRefObject<WorkspaceRefreshQueue | null>;
   api: (url: string, init?: RequestInit) => Promise<any>;
   post: (url: string, value?: unknown) => Promise<any>;
@@ -169,6 +170,7 @@ export function useChatComposer(opts: UseChatComposerOptions) {
     getContext,
     historyWindow,
     scrollFollow,
+    onNavigateTail: opts.onNavigateTail,
     refreshQueue,
     api,
     post,

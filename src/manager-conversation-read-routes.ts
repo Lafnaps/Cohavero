@@ -4,14 +4,14 @@ import {AttachmentMetadataError} from './store.ts';
 import {findNewerInFamily} from './live-model-catalog.ts';
 import {CodexAgent} from './codex.ts';
 import {geminiSettingsView} from './gemini-integration.ts';
-import {hasQueuedDispatchedWorkCandidate, pendingInputs} from './delivery.ts';
+import {hasQueuedDispatchedWorkCandidate, pendingInputs, resolveActiveOwnerRequest} from './delivery.ts';
 import {observeDispatchedLaneAvailability} from './dispatched-lane-guard.ts';
 import {conversationHistoryView} from './harness-workflow/conversation-history-view.ts';
 import {progressTaskStates} from './progress-task-state.ts';
 import {chatProgressVersion, historyRevision} from './history-revision.ts';
 import {resolveDisplayMessageOriginCode} from './system-facts.ts';
 import {historyPageView, nativeHistoryBinding} from './history-view.ts';
-import {messageWindow, type WindowDirection} from './message-window.ts';
+import {messageWindow, resolveTaskAnchorMessage, taskMessageWindow, type WindowDirection} from './message-window.ts';
 import {inspectSwitchEngineOptionsAsync, switchProfiles} from './switch-engine.ts';
 import {inspectRotateSession} from './session-rotate.ts';
 import {buildEmergencyRunCommand} from './entity-session.ts';
@@ -22,11 +22,53 @@ import {json, revisionJson, semanticEtag} from './http.ts';
 import {
   getCachedTasksResponse,
   projectPublicTaskWork,
+  readTaskOrigins,
   setCachedTasksResponse,
   sqliteMutationStamp,
 } from './read-cache.ts';
 import type {Conversation, Message} from './types.ts';
 import type {ManagerContext} from './manager-context.ts';
+import type {Work} from './workspace-mail.ts';
+
+function unsignedParam(params: URLSearchParams, name: string, max: number) {
+  const values = params.getAll(name);
+  if (!values.length) return 0;
+  const value = Number(values[0]);
+  if (values.length !== 1 || !/^\d+$/.test(values[0]) || !Number.isSafeInteger(value) || value > max) {
+    throw Object.assign(Error(`Invalid ${name} parameter`), {status: 400});
+  }
+  return value;
+}
+
+function chatPage(store: Store, id: string, params: URLSearchParams, works: readonly Work[]) {
+  const window = params.get('window');
+  if (window === 'task') {
+    const taskId = params.get('taskId')?.trim();
+    if (!taskId) throw Object.assign(Error('Missing taskId parameter'), {status: 400});
+    return taskMessageWindow(store, id, taskId, unsignedParam(params, 'before', Number.MAX_SAFE_INTEGER));
+  }
+  if (window !== 'bounded') {
+    return store.messagePage(id, Number(params.get('before') || 0), Number(params.get('from') || 0));
+  }
+  const anchorTaskId = params.get('anchorTaskId');
+  if (anchorTaskId !== null) {
+    const matchedWork = works.find(w => w.id === anchorTaskId);
+    const anchor = resolveTaskAnchorMessage(store, id, anchorTaskId, matchedWork);
+    if (!anchor) {
+      throw Object.assign(Error('Task messages not found in this chat'), {status: 404, code: 'TASK_MESSAGES_NOT_FOUND'});
+    }
+    return {...messageWindow(store, id, anchor.position, 'around'), resolvedAnchorId: anchor.id};
+  }
+  const anchorId = params.get('anchorId');
+  const savedAnchor = anchorId ? store.messageRowid(id, anchorId) : null;
+  if (anchorId && savedAnchor === null) {
+    throw Object.assign(Error('Saved message not found in this chat'), {status: 404});
+  }
+  return messageWindow(
+    store, id, savedAnchor ?? Number(params.get('anchor') || 0),
+    (params.get('direction') || 'tail') as WindowDirection,
+  );
+}
 
 function safePublicAttachment(store: Store, attachmentId: string): Record<string, unknown> {
   try {
@@ -170,17 +212,13 @@ export async function handleConversationReadRoute(
   }
 
   if (parts[3] === 'tasks') {
-    const rawLimit = url.searchParams.get('completedLimit');
-    let completedLimit: number | null = null;
-    if (rawLimit !== null && rawLimit !== '') {
-      const parsed = Number(rawLimit);
-      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 1000) {
-        throw Object.assign(Error('Invalid completedLimit parameter'), {status: 400});
-      }
-      completedLimit = parsed > 0 ? parsed : null;
-    }
-    const includeTaskId = (url.searchParams.get('include') || '').trim();
-    const cacheKey = `${id}:${completedLimit ?? 'all'}:${includeTaskId}`;
+    const completedLimit = unsignedParam(url.searchParams, 'completedLimit', 1000) || null;
+    const completedOffset = unsignedParam(url.searchParams, 'completedOffset', 100000);
+    const rawInclude = (url.searchParams.get('include') || url.searchParams.get('includeTaskId') || '').trim();
+    const includeTaskIds = rawInclude
+      ? [...new Set(rawInclude.split(',').map((part) => part.trim()).filter(Boolean))].slice(0, 8)
+      : [];
+    const cacheKey = JSON.stringify([id, completedLimit, completedOffset, includeTaskIds]);
     const stamp = `${ctx.managerEpoch}|${sqliteMutationStamp(store.db)}|${c.activeTaskId || ''}|${c.status}`;
     const cached = getCachedTasksResponse(ctx.state, cacheKey, stamp);
     if (cached) {
@@ -189,31 +227,45 @@ export async function handleConversationReadRoute(
     }
 
     const allWorks = ownerTasks.list(id);
+    const workOrder = new Map(allWorks.map((w, i) => [w.id, i]));
     const isTerminalWork = (w: {status: string}) => w.status === 'completed' || w.status === 'cancelled';
-    const terminalWorks = allWorks.filter(isTerminalWork);
-    let visibleWorks = allWorks;
+    const completedTime = (w: Work) => w.completedAt !== undefined && Number.isFinite(w.completedAt)
+      ? w.completedAt : w.updatedAt;
+    const terminalWorks = allWorks.filter(isTerminalWork)
+      .sort((a, b) => completedTime(b) - completedTime(a) || (workOrder.get(b.id)! - workOrder.get(a.id)!) || a.id.localeCompare(b.id));
+    let visibleTerminal = terminalWorks;
     let hasMoreCompleted = false;
-    let returnedCompletedCount = terminalWorks.length;
-    if (completedLimit !== null && terminalWorks.length > completedLimit) {
-      const keptTerminalIds = new Set(terminalWorks.slice(-completedLimit).map((w) => w.id));
-      if (c.activeTaskId) keptTerminalIds.add(c.activeTaskId);
-      if (includeTaskId) keptTerminalIds.add(includeTaskId);
-      visibleWorks = allWorks.filter((w) => !isTerminalWork(w) || keptTerminalIds.has(w.id));
-      returnedCompletedCount = visibleWorks.filter(isTerminalWork).length;
-      hasMoreCompleted = returnedCompletedCount < terminalWorks.length;
+    if (completedLimit !== null) {
+      const sliced = terminalWorks.slice(completedOffset, completedOffset + completedLimit);
+      hasMoreCompleted = completedOffset + sliced.length < terminalWorks.length;
+      const kept = new Set(sliced.map(w => w.id));
+      if (c.activeTaskId) kept.add(c.activeTaskId);
+      for (const includeId of includeTaskIds) kept.add(includeId);
+      visibleTerminal = terminalWorks.filter(w => kept.has(w.id));
     }
+    const returnedCompletedCount = visibleTerminal.length;
+    const visibleWorks = [...allWorks.filter(w => !isTerminalWork(w)), ...visibleTerminal];
 
     const usage = workspaceMail.usageBatch(visibleWorks);
+    const origins = readTaskOrigins(store.db, id, visibleWorks);
     const hasRollingMinuteUsage = usage.some((u) => u.createdLastMinute > 0);
     const tasks = visibleWorks.map((w, index) =>
-      projectPublicTaskWork(w, workspaceMail.limits(w), usage[index]),
+      projectPublicTaskWork(w, workspaceMail.limits(w), usage[index], origins[index]),
     );
+    const originByWorkId = new Map(visibleWorks.map((w, index) => [w.id, origins[index]?.originMessageId]));
+    const visibleUserTasks = ownerTasks.userTasks(id, visibleWorks, originByWorkId);
+    const allUserTasks = visibleWorks.length < allWorks.length
+      ? ownerTasks.userTasks(id, allWorks, new Map())
+      : visibleUserTasks;
+    const totalCompletedItemCount = allUserTasks.items.filter((item) => item.section === 'history').length;
     const payload = {
       tasks,
       active: c.activeTaskId || null,
       progressTasks: progressTaskStates(store, c, allWorks),
-      userTasks: ownerTasks.userTasks(id, visibleWorks),
+      userTasks: visibleUserTasks,
+      completedOffset,
       totalCompletedCount: terminalWorks.length,
+      totalCompletedItemCount,
       returnedCompletedCount,
       hasMoreCompleted,
     };
@@ -255,25 +307,8 @@ export async function handleConversationReadRoute(
 
   if (parts.length === 3 && url.searchParams.get('view') === 'chat') {
     streamingDeltas?.flushConversation(id);
-    const bounded = url.searchParams.get('window') === 'bounded';
-    const anchorId = url.searchParams.get('anchorId');
-    const savedAnchor =
-      bounded && anchorId
-        ? (store.db
-            .prepare('SELECT rowid AS position FROM message_journal WHERE conversation_id=? AND id=?')
-            .get(id, anchorId) as {position: number} | undefined)
-        : undefined;
-    if (bounded && anchorId && !savedAnchor) {
-      throw Object.assign(Error('Saved message not found in this chat'), {status: 404});
-    }
-    const page = bounded
-      ? messageWindow(
-          store,
-          id,
-          savedAnchor?.position ?? Number(url.searchParams.get('anchor') || 0),
-          (url.searchParams.get('direction') || 'tail') as WindowDirection,
-        )
-      : store.messagePage(id, Number(url.searchParams.get('before') || 0), Number(url.searchParams.get('from') || 0));
+    const ownerWorks = ownerTasks.list(id);
+    const page = chatPage(store, id, url.searchParams, ownerWorks);
     const attachments = Object.fromEntries(
       [...new Set<string>(page.messages.flatMap((m: Message) => m.attachments))].map((a) => [
         a,
@@ -305,11 +340,15 @@ export async function handleConversationReadRoute(
     const pendingFiles = Object.fromEntries(
       [...new Set(pendingItems.flatMap((m) => m.attachments))].map((a) => [a, safePublicAttachment(store, a)]),
     );
-    const ownerWorks = ownerTasks.list(id);
     const progressTasks = progressTaskStates(store, current, ownerWorks);
     const activeWork = current.activeTaskId ? ownerWorks.find((w) => w.id === current.activeTaskId) || null : null;
     const activeTask = activeWork
-      ? {...activeWork, limits: workspaceMail.limits(activeWork), limitUsage: workspaceMail.usageBatch([activeWork])[0]}
+      ? projectPublicTaskWork(
+          activeWork,
+          workspaceMail.limits(activeWork),
+          workspaceMail.usageBatch([activeWork])[0],
+          readTaskOrigins(store.db, id, [activeWork])[0],
+        )
       : null;
     const taskOptions = ownerWorks.map((w) => ({id: w.id, title: w.title || 'Task'}));
     // 112-V2-P2-02: Only include completed task evidence for currently unread, unheld
@@ -357,7 +396,7 @@ export async function handleConversationReadRoute(
     const progressVersion = chatProgressVersion(store.db, id);
     const messageView = chatDelta.page(
       id,
-      bounded ? (page as ReturnType<typeof messageWindow>).windowKey : Number(url.searchParams.get('from') || 0),
+      'windowKey' in page ? page.windowKey : Number(url.searchParams.get('from') || 0),
       ctx.workerPool ? ctx.workerPool.overlayLiveTelemetryOnMessages(pageMessages) : pageMessages,
       url.searchParams.get('since') || '',
     );
@@ -386,6 +425,7 @@ export async function handleConversationReadRoute(
       attachments,
       pendingRequests,
       pendingInputs: {conversationId: id, items: pendingItems, files: pendingFiles, complete: true},
+      activeOwnerRequest: resolveActiveOwnerRequest(store, id, current, activeWork),
       activeTask,
       progressTasks,
       taskOptions,
@@ -448,7 +488,8 @@ export async function handleConversationReadRoute(
     };
     const validator = semanticEtag(res, {
       ...chatPayload,
-      ...(current.status !== 'running' ? {serverNow: undefined} : {}),
+      // Only a live execution or active owner request clock needs a fresh server time sample on every read.
+      ...(chatPayload.execution?.phase === 'running' || chatPayload.activeOwnerRequest ? {} : {serverNow: undefined}),
       currentSession: stableCurrentSession,
       conversation: {
         ...conversation,

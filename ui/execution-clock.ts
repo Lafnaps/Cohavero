@@ -73,11 +73,30 @@ export class ExecutionClock {
 
 // A late response must not restore an earlier turn/session or earlier phase.
 // Navigation is fenced by main's selected ID and request generation as well.
-export function acceptExecutionDetail(previous: any, incoming: any, receivedAt: number) {
+export function acceptExecutionDetail(
+  previous: any,
+  incoming: any,
+  receivedAt: number,
+  options?: {navigation?: boolean},
+) {
   if (previous?.conversation?.id === incoming?.conversation?.id) {
     const oldRevision = utcTime(previous.conversation.updatedAt), revision = utcTime(incoming.conversation.updatedAt);
     const oldSample = utcTime(previous.serverNow), sample = utcTime(incoming.serverNow);
-    if (revision < oldRevision || sample < oldSample) return previous;
+    if (revision < oldRevision) return previous;
+    if (sample < oldSample) {
+      if (options?.navigation || incoming.messageWindow !== previous.messageWindow) {
+        return {
+          ...incoming,
+          serverNow: previous.serverNow,
+          execution: previous.execution,
+          clockSample: previous.clockSample,
+        };
+      }
+      return previous;
+    }
+    if (sample === oldSample && previous.clockSample) {
+      return {...incoming, clockSample: previous.clockSample};
+    }
   }
   return {...incoming, clockSample: {serverNow: incoming.serverNow, receivedAt}};
 }

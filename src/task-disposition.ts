@@ -38,7 +38,7 @@ export interface TaskContinuationAuth {
   version: 1; ownerInputId: string; revision: number; mode: ContinuationMode;
   maxImmediateSteps: number; maxScheduledChecks: number; maxDurationMs: number;
   immediateUsed: number; scheduledUsed: number; authorizedAt: number; deadlineAt: number;
-  revokedAt?: number; revokedReason?: ContinuationRevokeReason; stopRevision?: string | null;
+  revokedAt?: number; revokedReason?: ContinuationRevokeReason; stopRevision?: string | null; priorAuthorizedAt?: Record<string, number>;
 }
 export interface PlanProvenance {
   updatedBy: 'agent' | 'owner'; inputId: string | null; turnId: string | null;

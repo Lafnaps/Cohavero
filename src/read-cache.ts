@@ -3,6 +3,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import type {ManagerContext} from './manager-context.ts';
 import type {Work} from './workspace-mail.ts';
 import type {HygieneDriftReport} from './hygiene-audit.ts';
+import {compactSnippet, isDirectOwnerMessage, legacyOriginKeyId} from './delivery.ts';
 import {systemFactsRevision} from './history-revision.ts';
 import {SYSTEM_FACTS_SCHEMA_VERSION} from './system-facts.ts';
 
@@ -253,19 +254,52 @@ export function setCachedTasksResponse(
   }
 }
 
+type TaskOriginMeta = {originMessageId?: string; originPreview?: string; originCreatedAt?: string};
+
+/** Resolve verified direct-owner origin messages in one query, aligned with visible works. */
+export function readTaskOrigins(db: DatabaseSync, chat: string, works: readonly Work[]): (TaskOriginMeta | undefined)[] {
+  const ids = works.map((w) => w.originMessageId ?? legacyOriginKeyId(w.key));
+  const uniqueIds = new Set<string>();
+  for (const id of ids) {
+    if (id) uniqueIds.add(id);
+  }
+  const verified = new Map<string, TaskOriginMeta>();
+  if (uniqueIds.size) {
+    const rows = db.prepare(
+      'SELECT id, data FROM messages WHERE conversation_id=? AND id IN (SELECT value FROM json_each(?))',
+    ).iterate(chat, JSON.stringify([...uniqueIds])) as Iterable<{id: string; data: string}>;
+    for (const {id, data} of rows) {
+      const parsed = JSON.parse(data);
+      if (!isDirectOwnerMessage(parsed)) continue;
+      verified.set(id, {
+        originMessageId: id,
+        originPreview: compactSnippet(parsed.displayText || parsed.text || '', 200),
+        originCreatedAt: parsed.createdAt,
+      });
+    }
+  }
+  return ids.map((id) => (id ? verified.get(id) : undefined));
+}
+
 /**
  * Strip internal server-only dispatch/continuation fields from public GET `/tasks` items
  * while preserving every field consumed by UI (`TaskCard`, `TasksDrawer`, `readUserTasks`).
  */
-export function projectPublicTaskWork(w: Work, limits: unknown, limitUsage: unknown) {
+export function projectPublicTaskWork(w: Work, limits: unknown, limitUsage: unknown, originMeta?: TaskOriginMeta) {
   const {
     taskDisposition: _td,
     continuationAuth: _ca,
     progressGuard: _pg,
     planProvenance: _pp,
+    originMessageId: _rawOrigin,
     ...publicWork
-  } = w as any;
-  return {...publicWork, limits, limitUsage};
+  } = w;
+  return {
+    ...publicWork, limits, limitUsage,
+    ...(originMeta?.originMessageId ? {originMessageId: originMeta.originMessageId} : {}),
+    ...(originMeta?.originPreview !== undefined ? {originPreview: originMeta.originPreview} : {}),
+    ...(originMeta?.originCreatedAt ? {originCreatedAt: originMeta.originCreatedAt} : {}),
+  };
 }
 
 // --- 5) /api/insights?view=summary read cache (keyed by exact revisionJson ETag tuple) ---

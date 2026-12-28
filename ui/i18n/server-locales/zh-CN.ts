@@ -29,6 +29,7 @@ export const zhCNServer = {
   'command.REVISION_CHANGED': "状态已改变，请刷新后重新检查。",
   'command.CONFIRM_RECONCILE_DENIED': "暂时无法确认历史核对结果。",
   'command.RECONCILE_MESSAGES_CHANGED': "未确认消息列表已变更，请重新检查。",
+  'command.TASK_LIMITS_NOT_ACTIVE': "仅可修改当前未完成活跃任务的防循环保护限制。",
   'command.SQLITE_BUSY': "数据库繁忙。",
   'task.reason.natural_event_not_observed': "已核对保存的状态。正在等待配额或依赖事件，无需操作。",
   'task.reason.natural_event_review_ready': "有新的配额或依赖信息待检查。",

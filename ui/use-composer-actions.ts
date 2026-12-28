@@ -122,6 +122,7 @@ export interface UseComposerActionsOptions {
   };
   historyWindow: MutableRefObject<ChatWindow>;
   scrollFollow: MutableRefObject<boolean>;
+  onNavigateTail?: () => void;
   refreshQueue?: MutableRefObject<WorkspaceRefreshQueue | null>;
   api: (url: string, init?: RequestInit) => Promise<any>;
   post: (url: string, value?: unknown) => Promise<any>;
@@ -158,6 +159,7 @@ export function useComposerActions(opts: UseComposerActionsOptions) {
     getContext,
     historyWindow,
     scrollFollow,
+    onNavigateTail,
     refreshQueue,
     api,
     post,
@@ -314,6 +316,7 @@ export function useComposerActions(opts: UseComposerActionsOptions) {
       if (local) {
         historyWindow.current = tailWindow();
         scrollFollow.current = true;
+        onNavigateTail?.();
         setPendingInputs((old) => ({...pruneRestoredRejected(old, id), [local.id]: local}));
       }
       // Same React event batch as the pending bubble, after durable intent and before POST.

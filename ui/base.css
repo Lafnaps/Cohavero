@@ -18,6 +18,9 @@
 .result-seen button { background: transparent; border: 0; padding: 2px 0; color: #91afb9; font-size: 11px; }
 .task-picker { max-width: 230px; min-width: 80px; font-size: 12px; padding: 3px; }
 .task-filter-notice {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -26,6 +29,7 @@
   padding: 10px;
   border: 1px solid #476675;
   border-radius: 8px;
+  background: var(--panel, #131c24);
   color: var(--muted);
 }
 .task-filter-notice span { flex: 1 1 18rem; overflow-wrap: anywhere; }

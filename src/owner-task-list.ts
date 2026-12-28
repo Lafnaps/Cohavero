@@ -11,7 +11,7 @@ export type UserTaskInspection = {
 export type UserTaskItem = {
   id:string;workId:string;title:string;number?:number;status:UserTaskStatus;
   reason:string;reasonCode?:string;authoredReason?:string;stepProgress?:{completed:number;total:number};
-  nextStep?:string;updatedAt:number;
+  nextStep?:string;updatedAt:number;createdAt?:number;completedAt?:number;originMessageId?:string;
   section?:'unfinished'|'deferred'|'history';steps?:Omit<UserTaskItem,'steps'>[];
 };
 export type UserTaskList = {
@@ -20,7 +20,12 @@ export type UserTaskList = {
   items:UserTaskItem[];
 };
 type Inspect=(work:Work,obligationId?:string)=>UserTaskInspection;
+type OriginResolver=(work:Work)=>string|undefined;
 const terminal=(s:UserTaskStatus)=>s==='completed'||s==='cancelled';
+export function taskOriginMessageId(work:Pick<Work,'originMessageId'|'key'>) {
+  return work.originMessageId || (typeof work.key==='string' && work.key.startsWith('input-') && work.key.length>6
+    ? work.key.slice(6) : undefined);
+}
 const reasonText:Record<string,string>={
   natural_event_not_observed:'Saved check completed. Waiting for an actual quota or dependency event; no owner action required.',
   natural_event_review_ready:'A new quota or dependency event is ready for review.',
@@ -93,7 +98,7 @@ function aggregate(own:UserTaskInspection,steps:UserTaskInspection[]):UserTaskIn
 
 /** Pure projection over detached journal rows. It neither changes the registry
  * nor calls final/queue/send, and legacy phase metadata is never migrated. */
-export function projectOwnerTaskList(works:readonly Work[],inspect:Inspect):UserTaskList {
+export function projectOwnerTaskList(works:readonly Work[],inspect:Inspect,resolveOrigin?:OriginResolver):UserTaskList {
   const items:UserTaskList['items']=[],active=new Set<string>(),current:NonNullable<UserTaskList['current']>[]=[];
   const number=(value:number|undefined)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>0?{number:value}:{};
   // Remove only a redundant, explicitly registered visible number. IDs are never parsed from prose.
@@ -104,6 +109,14 @@ export function projectOwnerTaskList(works:readonly Work[],inspect:Inspect):User
     const goals=obligations.filter(o=>o.kind==='task')
       .slice().sort((a,b)=>a.priority-b.priority||a.id.localeCompare(b.id));
     const updatedAt=Number.isFinite(work.updatedAt)?work.updatedAt:work.createdAt;
+    const originMessageId=resolveOrigin?resolveOrigin(work):work.originMessageId;
+    const workTerminal=work.status==='completed'||work.status==='cancelled';
+    const metadata=(includeWorkCompleted:boolean)=>({
+      updatedAt,
+      ...(Number.isFinite(work.createdAt)?{createdAt:work.createdAt}:{}),
+      ...(includeWorkCompleted&&workTerminal&&Number.isFinite(work.completedAt)?{completedAt:work.completedAt}:{}),
+      ...(originMessageId?{originMessageId}:{}),
+    });
     // Historical terminal results predate ownerScope; both agent and UI must see the same result.
     const workState=readable(work.status==='completed'||work.status==='cancelled'
       ?{status:work.status,reason:'owner_task_'+work.status}:inspect(work));
@@ -111,15 +124,15 @@ export function projectOwnerTaskList(works:readonly Work[],inspect:Inspect):User
       status:workState.status,reason:workState.reason,
       ...(workState.reasonCode?{reasonCode:workState.reasonCode}:{}),
       ...(workState.authoredReason?{authoredReason:workState.authoredReason}:{})});
-    const row=(id:string,label:string,state:UserTaskInspection,n?:number):UserTaskItem=>({
+    const row=(id:string,label:string,state:UserTaskInspection,n?:number,isWorkRow=false):UserTaskItem=>({
       id,workId:work.id,title:title(label,n),...number(n),status:state.status,reason:state.reason,
       ...(state.reasonCode?{reasonCode:state.reasonCode}:{}),
       ...(state.authoredReason?{authoredReason:state.authoredReason}:{}),
       ...(state.stepProgress?{stepProgress:state.stepProgress}:{}),
-      ...(state.nextStep?{nextStep:state.nextStep}:{}),updatedAt,
+      ...(state.nextStep?{nextStep:state.nextStep}:{}),...metadata(isWorkRow&&terminal(state.status)),
       section:terminal(state.status)?'history':'unfinished'});
     if(!goals.length) {
-      items.push(row(work.id,work.title||'Current task',workState));
+      items.push(row(work.id,work.title||'Current task',workState,undefined,true));
       if(workState.active)active.add(work.id);
     }
     const inspected=new Map<string,UserTaskInspection>();
@@ -132,8 +145,8 @@ export function projectOwnerTaskList(works:readonly Work[],inspect:Inspect):User
       const own=stateOf(goal),children=obligations.filter(o=>o.kind!=='task'&&o.parentTaskId===goal.id),
         steps=children.map(stateOf);
       const state=aggregate(own,steps),id=work.id+':'+goal.id;
-      items.push({...row(id,goal.title,state,goal.displayNumber),
-        ...(children.length?{steps:children.map((step,i)=>row(work.id+':'+step.id,step.title,steps[i]))}:{})});
+      items.push({...row(id,goal.title,state,goal.displayNumber,false),
+        ...(children.length?{steps:children.map((step,i)=>row(work.id+':'+step.id,step.title,steps[i],undefined,false))}:{})});
       if(!terminal(state.status)&&(own.active||steps.some(s=>s.active)))active.add(id);
     }
     for(const deferred of work.ownerScope?.deferredTasks||[]) {
@@ -143,7 +156,7 @@ export function projectOwnerTaskList(works:readonly Work[],inspect:Inspect):User
         ...number(deferred.displayNumber),status:completed?'completed':'deferred',
         reason:completed?'Deferred task result accepted.':deferred.reason,
         ...(!completed && typeof deferred.reason==='string' && deferred.reason.trim()?{authoredReason:deferred.reason}:{}),
-        updatedAt,section:completed?'history':'deferred'});
+        ...metadata(false),section:completed?'history':'deferred'});
     }
   }
   const order={unfinished:0,deferred:1,history:2};

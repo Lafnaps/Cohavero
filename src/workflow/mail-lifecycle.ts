@@ -245,6 +245,7 @@ export function finishWorkTurn(
         w.hadExternalToolCalls = undefined;
         w.failureDetail = undefined;
         w.status = 'completed';
+        w.completedAt ??= Date.now();
         mail.save(w);
         return;
       }
@@ -284,6 +285,7 @@ export function finishWorkTurn(
         return;
       }
       w.status = 'completed';
+      w.completedAt ??= Date.now();
       w.result = report.summary;
       w.resultAttachments = report.attachments;
       mail.save(w);
@@ -656,6 +658,7 @@ export function cancelWorkInTransaction(
         'Task is still running or has unfinished child works; stop the active turn or close child works first',
       );
     w.status = 'cancelled';
+    w.completedAt ??= Date.now();
     w.reason = reason?.trim() || 'Inactive task closed by owner; previous results preserved';
     mail.save(w);
     if (c.activeTaskId === w.id) {
@@ -737,6 +740,7 @@ export function cancelWorkInTransaction(
   }
   const previousStatus = w.status;
   w.status = 'cancelled';
+  w.completedAt ??= Date.now();
   w.failureKind = undefined;
   w.hadExternalToolCalls = undefined;
   w.failureDetail = undefined;
@@ -936,6 +940,7 @@ export function cancelUncertainWorkInTransaction(mail: WorkspaceMail, id: string
     }
   }
   w.status = 'cancelled';
+  w.completedAt ??= Date.now();
   w.failureKind = undefined;
   w.hadExternalToolCalls = undefined;
   w.failureDetail = undefined;

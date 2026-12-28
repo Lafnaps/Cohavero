@@ -1,7 +1,9 @@
 import {createHash, randomUUID} from 'node:crypto';
 import type {Store} from './store.ts';
 import type {WorkspaceMail, Work} from './workspace-mail.ts';
-import type {ContinuationMode} from './types.ts';
+import type {ContinuationMode, Message} from './types.ts';
+import {isDirectOwnerMessage, legacyOriginKeyId, resolveVerifiedTaskOrigin} from './delivery.ts';
+import {CommandRejectedError} from './command-errors.ts';
 import {validateReportText, validateTaskLimits} from './task-limits.ts';
 import {validateWaitFor, waitReportBinding} from './owner-attention.ts';
 import {recordTaskProgress} from './task-progress.ts';
@@ -80,18 +82,40 @@ export class OwnerTasks {
     ).filter((w) => w.origin === 'chat' && w.conversationId === chat);
   }
 
-  userTasks(chat: string, works: readonly Work[] = this.list(chat)) {
+  userTasks(chat: string, works: readonly Work[] = this.list(chat), preResolvedOrigins?: ReadonlyMap<string, string | undefined>) {
     const c = this.store.get(chat);
+    const list = works.filter((w) => w.origin === 'chat' && w.conversationId === chat);
+    let originByWorkId = preResolvedOrigins;
+    if (!originByWorkId) {
+      const candidates = list.map((w) => w.originMessageId ?? legacyOriginKeyId(w.key));
+      const uniqueIds = [...new Set(candidates.filter((id): id is string => Boolean(id)))];
+      const verifiedIds = new Set<string>();
+      if (uniqueIds.length) {
+        const rows = this.store.db
+          .prepare('SELECT id, data FROM messages WHERE conversation_id=? AND id IN (SELECT value FROM json_each(?))')
+          .iterate(chat, JSON.stringify(uniqueIds)) as Iterable<{id: string; data: string}>;
+        for (const {id, data} of rows) {
+          if (isDirectOwnerMessage(JSON.parse(data))) verifiedIds.add(id);
+        }
+      }
+      const map = new Map<string, string | undefined>();
+      list.forEach((w, i) => {
+        const cid = candidates[i];
+        map.set(w.id, cid && verifiedIds.has(cid) ? cid : undefined);
+      });
+      originByWorkId = map;
+    }
     return {
       chatId: chat,
       ...projectOwnerTaskList(
-        works.filter((w) => w.origin === 'chat' && w.conversationId === chat),
+        list,
         (w, id) => {
           if (!id && c.status === 'running' && c.activeTaskId === w.id && this.mail.execution(w).state === 'started') {
             return {status: 'running', reason: 'exact_native_execution', active: true};
           }
           return this.disposition.inspectObligation(w, id);
         },
+        (w) => originByWorkId!.get(w.id),
       ),
     };
   }
@@ -109,13 +133,14 @@ export class OwnerTasks {
     return id ? this.find(chat, id) : undefined;
   }
 
-  create(chat: string, key: string, title = 'Current task', goal = '') {
+  create(chat: string, key: string, title = 'Current task', goal = '', input?: Message) {
     if (!/^[\w.-]{8,128}$/.test(key)) throw Error('Stable task key is required');
     const prior = this.mail.receipt('chat:' + chat, key);
     if (prior) return prior;
     const c = this.store.get(chat);
     const id = randomUUID();
     const now = Date.now();
+    const origin = input ?? (key.startsWith('input-') ? this.store.message(key.slice(6)) : null);
     const w: Work = {
       id,
       key,
@@ -124,6 +149,7 @@ export class OwnerTasks {
       to: c.entityId || (c.entity ? this.mail.resolve(c.project + '/' + c.entity).id : 'chat:' + chat),
       kind: 'task',
       origin: 'chat',
+      ...(origin?.conversationId === chat && isDirectOwnerMessage(origin) ? {originMessageId: origin.id} : {}),
       text: String(goal).slice(0, 64000),
       title: String(title).trim().slice(0, 160) || 'Current task',
       attachments: [],
@@ -197,7 +223,7 @@ export class OwnerTasks {
 
     let w = m.taskId ? this.find(chat, m.taskId) : this.current(chat);
     const createdFirstTaskForThisInput = !w && !this.store.get(chat).activeTaskId;
-    const isDirectOwner = m.role === 'user' && !m.sender && !m.workId && !m.purpose;
+    const isDirectOwner = isDirectOwnerMessage(m);
     const freshOwnerInput =
       isDirectOwner &&
       ['queued', 'sending', 'accepted'].includes(m.status) &&
@@ -212,9 +238,14 @@ export class OwnerTasks {
         !w && !this.store.get(chat).activeTaskId && this.store.get(chat).task
           ? this.store.get(chat).task
           : m.displayText || m.text,
+        m,
       );
     }
-    const nextPatch: Partial<import('./types.ts').Message> = {taskId: w.id};
+    if (isDirectOwner && !w.originMessageId) {
+      const existingOrigin = resolveVerifiedTaskOrigin(this.store, chat, w);
+      w.originMessageId = existingOrigin ? existingOrigin.id : m.id;
+    }
+    const nextPatch: Partial<Message> = {taskId: w.id};
     if (
       createdFirstTaskForThisInput &&
       m.selfContinue?.kind === 'handover_resume' &&
@@ -233,13 +264,34 @@ export class OwnerTasks {
     this.store.patchMessage(messageId, nextPatch);
     if (!w.text && (m.role === 'user' || m.selfContinue?.kind === 'handover_resume')) w.text = m.displayText || m.text;
 
-    // SEQ 109 (109-P1-01): Establish per-input continuation authority once per direct owner input.
-    // Re-binding the SAME owner input (e.g., queued -> sending in pump) preserves existing revision,
-    // counters, and any Stop/steer revocation that happened in the meantime.
-    if (isDirectOwner && w.continuationAuth?.ownerInputId !== m.id) {
+    // SEQ 109 (109-P1-01) & Q2-01: Establish per-input continuation authority once per direct owner input.
+    // Re-binding the SAME owner input (e.g., queued -> sending in pump, or update_task/report_task
+    // metadata re-binds while a newer follow-up B is already queued) must preserve both B's authority
+    // and A's original authorization timestamp.
+    const alreadyAuthorized = Boolean(
+      w.continuationAuth &&
+      (w.continuationAuth.ownerInputId === m.id ||
+        Object.prototype.hasOwnProperty.call(w.continuationAuth.priorAuthorizedAt || {}, m.id)),
+    );
+    const rebindingActiveWithNewerAuth = Boolean(
+      w.messageId === m.id &&
+      w.continuationAuth &&
+      w.continuationAuth.ownerInputId !== m.id,
+    );
+    if (isDirectOwner && !alreadyAuthorized && !rebindingActiveWithNewerAuth) {
       const resolvedMode: ContinuationMode | undefined = options?.continuationMode ?? m.continuationMode;
       const now = options?.now ?? Date.now();
-      const prevRev = w.continuationAuth?.revision ?? 0;
+      const prevAuth = w.continuationAuth;
+      const prevRev = prevAuth?.revision ?? 0;
+      const priorEntries = Object.entries(prevAuth?.priorAuthorizedAt || {}).filter(
+        ([, ts]) => typeof ts === 'number' && Number.isFinite(ts),
+      );
+      if (prevAuth?.ownerInputId && Number.isFinite(prevAuth.authorizedAt)) {
+        priorEntries.push([prevAuth.ownerInputId, prevAuth.authorizedAt]);
+      }
+      const nextPrior = priorEntries.length
+        ? Object.fromEntries(priorEntries.slice(-8))
+        : undefined;
       if (resolvedMode) {
         w.continuationAuth = {
           version: 1,
@@ -254,10 +306,11 @@ export class OwnerTasks {
           authorizedAt: now,
           deadlineAt: now + DEFAULT_MAX_CONTINUATION_DURATION_MS,
           ...(options?.stopRevision !== undefined ? {stopRevision: options.stopRevision} : {}),
+          ...(nextPrior ? {priorAuthorizedAt: nextPrior} : {}),
         };
-      } else if (w.continuationAuth && w.continuationAuth.revokedAt === undefined) {
+      } else if (prevAuth && prevAuth.revokedAt === undefined) {
         w.continuationAuth = {
-          ...w.continuationAuth,
+          ...prevAuth,
           revision: prevRev + 1,
           revokedAt: now,
           revokedReason: 'new_owner_input',
@@ -294,17 +347,29 @@ export class OwnerTasks {
     }
     w.messageId = messageId;
     w.status = 'running';
+    w.completedAt = undefined;
     this.mail.save(w);
     return w;
   }
 
   update(chat: string, data: any, owner = false) {
-    const w = data.id ? this.find(chat, data.id) : this.current(chat);
-    if (!w) throw Error('No task selected');
-    this.stageUpdate(chat, w, data, owner);
     return this.store.transaction(() => {
+      const conv = this.store.get(chat);
+      const w = data.id ? this.find(chat, data.id) : this.current(chat);
+      if (!w) throw Error('No task selected');
+      if (data.limits !== undefined) {
+        if (!owner) throw Error('Task limits can only be changed by the owner in the task card');
+        if (conv.activeTaskId !== w.id || w.status === 'completed' || w.status === 'cancelled') {
+          throw new CommandRejectedError(
+            'TASK_LIMITS_NOT_ACTIVE',
+            'Loop protection limits can only be changed on the active unfinished task.',
+            409,
+          );
+        }
+      }
+      this.stageUpdate(chat, w, data, owner);
       this.mail.save(w);
-      if (data.goal !== undefined && this.store.get(chat).activeTaskId === w.id) {
+      if (data.goal !== undefined && conv.activeTaskId === w.id) {
         this.store.update(chat, {task: w.text});
       }
       return w;
@@ -347,7 +412,38 @@ export class OwnerTasks {
       ) {
         throw Error('Invalid plan');
       }
-      w.plan = data.plan.map((p: any) => ({step: p.step, status: p.status}));
+      const now = Date.now();
+      const previous = new Map<string, NonNullable<Work['plan']>>();
+      for (const item of w.plan || []) {
+        const key = item.step.trim();
+        const matches = previous.get(key);
+        if (matches) matches.push(item);
+        else previous.set(key, [item]);
+      }
+      w.plan = data.plan.map(({step, status}: NonNullable<Work['plan']>[number]) => {
+        const prior = previous.get(step.trim())?.shift();
+        if (status === 'pending') return {step, status};
+        if (prior && prior.status === status) {
+          return {
+            step,
+            status,
+            ...(prior.startedAt !== undefined ? {startedAt: prior.startedAt} : {}),
+            ...(status === 'completed' && prior.completedAt !== undefined ? {completedAt: prior.completedAt} : {}),
+          };
+        }
+        if (status === 'in_progress') {
+          return {step, status, startedAt: prior?.startedAt ?? now};
+        }
+        const startedAt = prior?.status === 'in_progress'
+          ? prior.startedAt
+          : prior?.startedAt ?? now;
+        return {
+          step,
+          status,
+          ...(startedAt !== undefined ? {startedAt} : {}),
+          completedAt: prior?.completedAt ?? now,
+        };
+      });
       // 109-P1-02: Track plan authorship and owner input binding so a new question B never
       // inherits an unfinished plan written during prior owner input A (or edited by the owner).
       const activeInput = owner ? undefined : this.store.activeInput(chat);
@@ -357,7 +453,7 @@ export class OwnerTasks {
         inputId: owner ? null : activeInput?.id || w.messageId || null,
         turnId: owner ? null : activeInput?.nativeTurnId || null,
         ownerInputId: ownerInputId || null,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
     }
     if (data.checks !== undefined) {
@@ -541,6 +637,13 @@ export class OwnerTasks {
     });
   }
 
+  private saveAfterTurn(w: Work) {
+    // T2-09: Delegate terminal completedAt stamping to saveWorkRow so replaying
+    // finished() on an already-terminal legacy work never invents a completion date.
+    if (w.status === 'running') w.completedAt = undefined;
+    this.mail.save(w);
+  }
+
   finished(chat: string, messageId: string, status: string) {
     const m = this.store.message(messageId);
     if (!m?.taskId) return;
@@ -567,7 +670,7 @@ export class OwnerTasks {
     if (status !== 'completed') {
       w.reason = guardReason || 'Turn interrupted; task preserved';
       if (guardReason) w.status = 'waiting_owner';
-      this.mail.save(w);
+      this.saveAfterTurn(w);
       return;
     }
 
@@ -589,7 +692,7 @@ export class OwnerTasks {
       if (w.status === 'completed') w.result = r.summary;
     }
     this.store.ownerAttention.commit(w, m, status);
-    this.mail.save(w);
+    this.saveAfterTurn(w);
     this.mail.unblockParents();
   }
 }

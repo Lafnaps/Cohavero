@@ -29,6 +29,7 @@ export const arServer = {
   'command.REVISION_CHANGED': "تغيّرت الحالة. حدّث البيانات وراجعها مجددًا.",
   'command.CONFIRM_RECONCILE_DENIED': "لا يمكن تأكيد مطابقة السجل الآن.",
   'command.RECONCILE_MESSAGES_CHANGED': "تغيّرت قائمة الرسائل غير المؤكدة. راجعها مجددًا.",
+  'command.TASK_LIMITS_NOT_ACTIVE': "يمكن تعديل حدود الحماية من الحلقات للمهمة النشطة غير المكتملة فقط.",
   'command.SQLITE_BUSY': "قاعدة البيانات مشغولة.",
   'task.reason.natural_event_not_observed': "تمت مراجعة الحالة المحفوظة. بانتظار حدث يخص الحصة أو التبعية. لا يلزمك إجراء.",
   'task.reason.natural_event_review_ready': "يتوفر تحديث للحصة أو التبعية للمراجعة.",

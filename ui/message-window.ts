@@ -1,4 +1,6 @@
-export type ChatWindow={direction:'tail'|'around'|'before'|'after';anchor?:number;anchorId?:string};
+export type ChatWindow =
+  | {direction: 'tail' | 'around' | 'before' | 'after'; anchor?: number; anchorId?: string; anchorTaskId?: string}
+  | {direction: 'task'; taskId: string; before?: number};
 export const tailWindow=():ChatWindow=>({direction:'tail',anchor:0});
 export function savedMessageWindow(saved:any):ChatWindow {
   if(saved.follow!==false)return tailWindow();
@@ -8,10 +10,20 @@ export function savedMessageWindow(saved:any):ChatWindow {
   if(typeof saved.anchor==='string'&&/^[\da-f]{8}-[\da-f-]{27,}$/i.test(saved.anchor))return {direction:'around',anchorId:saved.anchor};
   return Number.isSafeInteger(saved.from)&&saved.from>0?{direction:'around',anchor:saved.from}:tailWindow();
 }
-export const messageWindowKey=(window:ChatWindow)=>window.anchorId?'':JSON.stringify(['bounded-v1',window.direction,window.direction==='tail'?0:window.anchor||0]);
+export function messageWindowKey(window:ChatWindow):string {
+  if(window.direction==='task')return JSON.stringify(['task-v1',window.taskId,window.before||0]);
+  if(window.anchorId || window.anchorTaskId)return '';
+  return JSON.stringify(['bounded-v1',window.direction,window.direction==='tail'?0:window.anchor||0]);
+}
 export function messageWindowRoute(chat:string,window:ChatWindow) {
+  if(window.direction==='task') {
+    const params=new URLSearchParams({view:'chat',window:'task',taskId:window.taskId});
+    if(window.before && window.before>0)params.set('before',String(window.before));
+    return '/conversations/'+chat+'?'+params;
+  }
   const params=new URLSearchParams({view:'chat',window:'bounded',direction:window.direction});
   if(window.anchorId)params.set('anchorId',window.anchorId);
+  else if(window.anchorTaskId)params.set('anchorTaskId',window.anchorTaskId);
   else if(window.direction!=='tail')params.set('anchor',String(window.anchor));
   return '/conversations/'+chat+'?'+params;
 }

@@ -150,10 +150,21 @@ export function saveWorkRow(mail: WorkspaceMail, w: Work): Work {
   const next = mail.store.transaction(() => {
     const prevRow = mail.store.db
       .prepare(
-        "SELECT json_extract(data,'$.conversationId') AS cid, json_extract(data,'$.autoDispatch.ownerConversationId') AS ocid FROM workspace_work WHERE id=?",
+        "SELECT status AS prevStatus, json_extract(data,'$.conversationId') AS cid, json_extract(data,'$.autoDispatch.ownerConversationId') AS ocid FROM workspace_work WHERE id=?",
       )
-      .get(w.id) as {cid?: string | null; ocid?: string | null} | undefined;
-    const updated = {...w, updatedAt: Date.now()};
+      .get(w.id) as {prevStatus?: string; cid?: string | null; ocid?: string | null} | undefined;
+    const now = Date.now();
+    const isTerminal = (s?: string) => s === 'completed' || s === 'cancelled';
+    const nextIsTerminal = isTerminal(w.status);
+    const prevWasTerminal = isTerminal(prevRow?.prevStatus);
+    const completedAt = nextIsTerminal
+      ? w.completedAt ?? (!prevWasTerminal && prevRow ? now : undefined)
+      : undefined;
+    const updated: Work = {
+      ...w,
+      updatedAt: now,
+      ...(completedAt !== undefined ? {completedAt} : {completedAt: undefined}),
+    };
     mail.store.db
       .prepare('UPDATE workspace_work SET status=?,data=? WHERE id=?')
       .run(updated.status, serializeWorkData(updated), updated.id);

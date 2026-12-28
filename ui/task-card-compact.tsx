@@ -4,17 +4,8 @@ import { ChatMarkdown } from "./chat-markdown";
 import { ProgressTime } from "./chat-progress";
 import { ResultSeen } from "./result-seen";
 import {executionNoticeText} from './activity-state';
-import {
-  taskLimits,
-  taskLimitLabels,
-  type TaskLimits,
-} from "../src/task-limits";
+import { formatPlanStepTiming, formatTaskTimeWindow } from "./task-time";
 import { getActiveI18n, useI18n, type CoreMessageKey, type I18nContextValue } from "./i18n/index.ts";
-
-function snapshotTaskBudget(task: any) {
-  return task?.limits && typeof task.limits === 'object' && !Array.isArray(task.limits) &&
-    task?.limitUsage && typeof task.limitUsage === 'object' && !Array.isArray(task.limitUsage) ? task : null;
-}
 
 const taskStateKeys: Record<string, CoreMessageKey> = {
   running: "taskCard.state.running",
@@ -38,63 +29,39 @@ export const taskStates: Record<string, string> = new Proxy({} as Record<string,
   },
 });
 
-const limitHelpKeys: Record<keyof TaskLimits, CoreMessageKey> = {
-  maxDepth: "taskCard.limitHelp.maxDepth",
-  maxOpenTasks: "taskCard.limitHelp.maxOpenTasks",
-  maxCreatedPerMinute: "taskCard.limitHelp.maxCreatedPerMinute",
-  maxNoProgress: "taskCard.limitHelp.maxNoProgress",
-  maxFailures: "taskCard.limitHelp.maxFailures",
-  maxDispatches: "taskCard.limitHelp.maxDispatches",
-  maxStages: "taskCard.limitHelp.maxStages",
-};
-
-const limitNameKeys: Record<keyof TaskLimits, CoreMessageKey> = {
-  maxDepth: "taskCard.limitName.maxDepth",
-  maxOpenTasks: "taskCard.limitName.maxOpenTasks",
-  maxCreatedPerMinute: "taskCard.limitName.maxCreatedPerMinute",
-  maxNoProgress: "taskCard.limitName.maxNoProgress",
-  maxFailures: "taskCard.limitName.maxFailures",
-  maxDispatches: "taskCard.limitName.maxDispatches",
-  maxStages: "taskCard.limitName.maxStages",
+type TaskCardProps = {
+  task: any;
+  chat?: string;
+  api?: unknown;
+  post?: (path: string, value: any) => Promise<unknown>;
+  onRefresh?: () => void;
+  insight?: any;
+  onJumpToTask?: (taskId: string, originMessageId?: string) => void;
+  onFilterTask?: (taskId: string) => void;
+  isFiltered?: boolean;
 };
 
 export function TaskCard({
   task,
   chat,
   post,
-  api,
   onRefresh,
   insight,
-  onChecks,
-}: any) {
-  const { t, fmt } = useI18n();
+  onJumpToTask,
+  onFilterTask,
+  isFiltered = false,
+}: TaskCardProps) {
+  const { t, fmt, dir } = useI18n();
   const [editing, setEditing] = useState(false),
     [title, setTitle] = useState(""),
     [goal, setGoal] = useState(""),
     [error, setError] = useState(""),
     [saving, setSaving] = useState(false);
-  const [budget, setBudget] = useState<any>(null),
-    [editingLimits, setEditingLimits] = useState(false),
-    [limits, setLimits] = useState(taskLimits());
   const identity = JSON.stringify([chat, task?.id]),
     currentIdentity = useRef(identity);
   currentIdentity.current = identity;
-  const suppliedBudget = snapshotTaskBudget(task);
-  useEffect(() => {
-    setBudget(null);
-    if (suppliedBudget || !chat || !task?.id || !api) return;
-    const controller = new AbortController();
-    void api(`/conversations/${chat}/tasks`, { signal: controller.signal })
-      .then((d: any) => {
-        if (!controller.signal.aborted)
-          setBudget(d.tasks?.find((t: any) => t.id === task.id) || null);
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [chat, task?.id, task?.updatedAt, api, !!suppliedBudget]);
   useEffect(() => {
     setEditing(false);
-    setEditingLimits(false);
     setError("");
     setSaving(false);
   }, [identity]);
@@ -107,9 +74,13 @@ export function TaskCard({
         </p>
       </div>
     );
-  const currentBudget = suppliedBudget || (budget?.id === task.id ? budget : null);
-  const activeLimits = taskLimits(currentBudget?.limits || task.limits),
-    usage = currentBudget?.limitUsage;
+  const isTerminal = task.status === "completed" || task.status === "cancelled";
+  const time = formatTaskTimeWindow(task.createdAt, isTerminal ? task.completedAt : undefined,
+    {fmt, t, dir, terminal: isTerminal});
+  const startedOnly = !time && isTerminal
+    ? formatTaskTimeWindow(task.createdAt, undefined, {fmt, t, dir, terminal: false})
+    : "";
+  const updated = !time && task.updatedAt != null ? new Date(task.updatedAt) : null;
   const plan = task.plan || [],
     checks = task.checks || [],
     passed = checks.filter((c: any) => c.status === "passed").length;
@@ -118,15 +89,14 @@ export function TaskCard({
       : task.report.waitFor === "owner" ? t('taskCard.state.waiting_owner_owner') : getTaskStateLabel("waiting_owner", t)
     : getTaskStateLabel(task.status, t);
   async function save(value: any) {
-    if (saving || !chat || ['completed','cancelled'].includes(task.status)) return;
+    if (saving || !chat || !post || isTerminal) return;
     setSaving(true);
     setError("");
     try {
       await post(`/conversations/${chat}/tasks`, { id: task.id, ...value });
       if (currentIdentity.current !== identity) return;
       setEditing(false);
-      setEditingLimits(false);
-      onRefresh();
+      onRefresh?.();
     } catch (e: any) {
       if (currentIdentity.current === identity) setError(e.message);
     } finally {
@@ -143,11 +113,22 @@ export function TaskCard({
       </div>
       <div className="task-meta">
         <small>
-          {t('taskCard.updatedPrefix')}
-          <ProgressTime value={new Date(task.updatedAt).toISOString()} />
+          {time || (
+            <>
+              {startedOnly}
+              {startedOnly && updated && Number.isFinite(updated.getTime()) ? " · " : null}
+              {updated && Number.isFinite(updated.getTime()) && (
+                <>
+                  {t('taskCard.updatedPrefix')}
+                  <ProgressTime value={updated.toISOString()} />
+                </>
+              )}
+            </>
+          )}
         </small>
-        {chat && !['completed','cancelled'].includes(task.status) && (
+        {chat && !isTerminal && (
           <button
+            type="button"
             className="quiet-action"
             aria-label={t('taskCard.editAria')}
             aria-expanded={editing}
@@ -161,7 +142,32 @@ export function TaskCard({
           </button>
         )}
       </div>
-      {editing && !['completed','cancelled'].includes(task.status) ? (
+      {(task.originPreview || task.originCreatedAt || task.originMessageId || onJumpToTask || onFilterTask) && (
+        <section className="task-origin-box">
+          {(task.originPreview || task.originCreatedAt) && (
+            <h4>
+              {t('taskCard.originHeading')}
+              {task.originCreatedAt && <ProgressTime value={task.originCreatedAt} />}
+            </h4>
+          )}
+          {task.originPreview && <p className="task-origin-preview" dir="auto">{task.originPreview}</p>}
+          {(onJumpToTask || onFilterTask) && (
+            <div className="task-chat-actions">
+              {onJumpToTask && (
+                <button type="button" onClick={() => onJumpToTask(task.id, task.originMessageId)}>
+                  {t('taskCard.jumpToChat')}
+                </button>
+              )}
+              {onFilterTask && (
+                <button type="button" aria-pressed={!!isFiltered} onClick={() => onFilterTask(isFiltered ? "" : task.id)}>
+                  {isFiltered ? t('taskCard.showingTaskOnly') : t('taskCard.filterTaskMessages')}
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+      {editing && !isTerminal ? (
         <form
           className="task-edit"
           onSubmit={(e) => {
@@ -244,18 +250,20 @@ export function TaskCard({
         </h4>
         {plan.length ? (
           <ol className="task-plan">
-            {plan.map((p: any, i: number) => (
-              <li key={i} className={p.status}>
-                <span aria-hidden="true">
-                  {p.status === "completed"
-                    ? "✓"
-                    : p.status === "in_progress"
-                      ? "→"
-                      : "○"}
-                </span>
-                <span>{p.step}</span>
-              </li>
-            ))}
+            {plan.map((p: any, i: number) => {
+              const timing = formatPlanStepTiming(p, {fmt, t, dir});
+              return (
+                <li key={i} className={p.status}>
+                  <span aria-hidden="true" className={p.status === "in_progress" ? "rtl-flip" : undefined}>
+                    {p.status === "completed" ? "✓" : p.status === "in_progress" ? "→" : "○"}
+                  </span>
+                  <span>
+                    {p.step}
+                    {timing && <span className="task-plan-time">{timing}</span>}
+                  </span>
+                </li>
+              );
+            })}
           </ol>
         ) : (
           <p className="muted">
@@ -308,121 +316,18 @@ export function TaskCard({
         </LazyDetails>
       )}
       {!!checks.length && (
-        <button className="task-check-link" onClick={onChecks}>
-          {t('taskCard.checksPassed', { passed: fmt.number(passed), total: fmt.number(checks.length) })}{" "}
-          <span aria-hidden="true">→</span>
-        </button>
-      )}
-      <LazyDetails className="task-limits" summary={<>
-          {t('taskCard.automationSummary')}{" "}
-          <span className="muted">{t('taskCard.loopGuard')}</span>
-        </>}>
-        {() => <>
-        <p className="muted">
-          {t('taskCard.limitsHint')}
-        </p>
-        {usage && (
-          <div className="task-usage">
-            <span>
-              {t('taskCard.limitName.maxOpenTasks')} <b>{fmt.number(usage.openTasks)}</b>
-            </span>
-            <span>
-              {t('taskCard.limitName.maxFailures')} <b>{fmt.number(usage.failures)}</b>
-            </span>
-            <span>
-              {t('taskCard.limitName.maxNoProgress')} <b>{fmt.number(usage.repeated)}</b>
-            </span>
-            <span>
-              {t('taskCard.limitName.maxCreatedPerMinute')} <b>{fmt.number(usage.createdLastMinute)}</b>
-            </span>
-            <span>
-              {t('taskCard.usageDispatches')} <b>{fmt.number(usage.dispatches)}</b>
-            </span>
-          </div>
-        )}
-        <div className="task-limit-grid">
-          {Object.keys(taskLimitLabels).map((key) => {
-            const k = key as keyof TaskLimits;
-            const limitLabel = t(limitNameKeys[k]);
-            return (
-            <label key={key} className="task-limit-row">
-              <span title={t(limitHelpKeys[k])}>
-                {limitLabel}
-              </span>
-              {editingLimits && !['completed','cancelled'].includes(task.status) ? (
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  required
-                  aria-label={limitLabel}
-                  value={
-                    Number.isNaN(limits[k])
-                      ? ""
-                      : limits[k]
-                  }
-                  onChange={(e) =>
-                    setLimits({
-                      ...limits,
-                      [key]:
-                        e.target.value === "" ? NaN : Number(e.target.value),
-                    })
-                  }
-                />
-              ) : (
-                <output>
-                  {activeLimits[k] ? fmt.number(activeLimits[k]) : t('taskCard.unlimited')}
-                </output>
-              )}
-            </label>
-            );
-          })}
-        </div>
-        <p className="muted">
-          {t('taskCard.limitsZeroHint')}
-        </p>
-        {chat && !['completed','cancelled'].includes(task.status) &&
-          (editingLimits ? (
-            <div className="task-form-actions">
-              <button
-                disabled={
-                  saving ||
-                  Object.values(limits).some(
-                    (n) => !Number.isSafeInteger(n) || n < 0,
-                  )
-                }
-                onClick={() => void save({ limits })}
-              >
-                {saving ? t('projects.saving') : t('taskCard.saveLimits')}
-              </button>
-              <button disabled={saving} onClick={() => setEditingLimits(false)}>
-                {t('common.cancel')}
-              </button>
-            </div>
-          ) : (
-            <button
-              className="quiet-action"
-              onClick={() => {
-                setLimits(activeLimits);
-                setEditingLimits(true);
-              }}
-            >
-              {t('taskCard.editLimits')}
-            </button>
-          ))}
-        <details className="task-limit-help">
-          <summary>{t('taskCard.whatLimitsDo')}</summary>
-          <dl>
-            {(Object.keys(limitHelpKeys) as Array<keyof TaskLimits>).map((key) => (
-              <React.Fragment key={key}>
-                <dt>{t(limitNameKeys[key])}</dt>
-                <dd>{t(limitHelpKeys[key])}</dd>
-              </React.Fragment>
+        <details className="task-checks">
+          <summary>{t('taskCard.checksHeading', {passed: fmt.number(passed), total: fmt.number(checks.length)})}</summary>
+          <ul className="task-checks-list">
+            {checks.map((check: any, i: number) => (
+              <li key={i} className={check.status}>
+                <span>{check.status === "passed" ? "✓" : check.status === "failed" ? "✕" : "○"}</span>
+                <span>{check.text}</span>
+              </li>
             ))}
-          </dl>
+          </ul>
         </details>
-        </>}
-      </LazyDetails>
+      )}
       <ResultSeen item={insight} post={post} />
     </section>
   );

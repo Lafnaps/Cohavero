@@ -9,27 +9,28 @@ import {useChatComposer} from './use-chat-composer';
 import {useBoundConversationSession} from './use-bound-conversation-session';
 import {useWorkspacePanels} from './use-workspace-panels';
 import {Question} from './chat-question';
-import {buildChatTimeline, deferredTurnAnchors, newId, pickDefaultSplitChat, readLocal, saveReadingPosition} from './chat-reading-helpers';
+import {buildChatTimeline, deferredTurnAnchors, mergeCappedTasksRefresh, mergeOlderTaskPageWithBridge, newId, pickDefaultSplitChat, readLocal, reconcileTaskOlderOnLiveUpdate, recordLiveTailIntoPendingBridge, saveReadingPosition, type PendingOlderTaskBridge, type TaskOlderState} from './chat-reading-helpers';
 import {validGeminiVariant,type GeminiCliCatalog,type GeminiVariantSelection} from './gemini-cli-catalog';
 import {engineLabel,selectableProfile,boundGeminiSettings} from './gemini-state';
 import { participant } from "./participants";
 import { FilePreviewProvider, FilePreviewPage } from './file-preview';
 import {lockPreviewFrames} from './file-preview-data';
-import {completedProgress,completedStage} from "./completed-progress";
+import {completedProgressGroups,completedStage} from "./completed-progress";
 import {isLiveProgressStatus, mergeProgress} from './progress-state';
 import { ResultSeen } from "./result-seen";
 import { useChatReadReceipts } from './chat-read-receipt';
 import {taskResultCompanions} from './task-result-receipts';
 import {useTaskResultInputs} from './task-result-inputs';
 import {groupUnread, matchesUnreadFilter} from './unread-groups';
-import {WorkElapsed} from './work-elapsed';
+import {ActiveRequestBar} from './active-request-bar';
+import {useProgressFeed} from './use-progress-feed';
 import {ExecutionClock} from './execution-clock';
 import {acceptWorkspaceDetail, withLivePending} from './attention-state';
 import {mergeChatDelta} from './chat-delta';
 import {tailWindow,savedMessageWindow,messageWindowKey,messageWindowRoute,adjacentMessageWindow,captureReadingAnchor,restoreReadingAnchor,type ChatWindow,type ReadingAnchor} from './message-window';
 import {effectiveSettings} from './effective-settings';
 import { ImagePreviewProvider } from "./image-preview";
-import { ChatProgress, ProgressTime } from "./chat-progress";
+import { ProgressTime } from "./chat-progress";
 import {
   useChatContext,
   QuickSwitch,
@@ -96,7 +97,6 @@ import type {SwitchEngineResult} from '../src/switch-engine';
 import type {RotateSessionResult} from '../src/session-rotate';
 import {SessionStatus} from './session-status';
 import {describeStatusBanner, isStatusBannerVisible} from './status-banner';
-import {PendingDelivery} from './pending-delivery';
 import {composerPrimary,requiresOwnerDecision,isPersonalConversation} from './interface-state';
 import {PendingInputsSection} from './pending-input';
 
@@ -121,6 +121,8 @@ const NewChatModal=lazyPanel(()=>import("./new-chat-modal").then(m=>({default:m.
 const SwitchEngineDialog=lazyPanel(()=>import("./switch-engine-dialog").then(m=>({default:m.SwitchEngineDialog})));
 const RotateSessionDialog=lazyPanel(()=>import("./rotate-session-dialog").then(m=>({default:m.RotateSessionDialog})));
 const AuditLaunchDialog=lazyPanel(()=>import("./audit-launch-dialog").then(m=>({default:m.AuditLaunchDialog})));
+const ChatEventLogDialog=lazyPanel(()=>import("./chat-event-log-dialog").then(m=>({default:m.ChatEventLogDialog})));
+const TaskLimitsDialog=lazyPanel(()=>import("./task-limits-dialog").then(m=>({default:m.TaskLimitsDialog})));
 const SessionOverview=lazyPanel(()=>import("./sessions").then(m=>({default:m.SessionOverview})));
 const WorkInspection=lazyPanel(()=>import("./work").then(m=>({default:m.WorkInspection})));
 const HistoryArchives=lazyPanel(()=>import("./history-archives").then(m=>({default:m.HistoryArchives})));
@@ -144,6 +146,7 @@ type Chat = {
   autoContinue: boolean;
   pool: string[];
   task?: string;
+  activeTaskId?: string;
   retryAt?: string;
   pinned?: boolean;
   executionHostId?: string;
@@ -232,6 +235,10 @@ function App() {
     historySearch,
     setHistorySearch,
     historySearchTrigger,
+    eventLogOpen,
+    setEventLogOpen,
+    limitsDialogOpen,
+    setLimitsDialogOpen,
     chatMenuOpen,
     setChatMenuOpen,
     chatExtraOpen,
@@ -255,11 +262,6 @@ function App() {
     rightPanel,
     setRightPanel,
     filesOpen,
-    progressOpen,
-    progressPanel,
-    resultTab,
-    setResultTab,
-    resultRequest,
     openResults,
     syncRightPanelForChat,
     dismissedStatusBanners,
@@ -301,13 +303,22 @@ function App() {
     if (progressNavigation.cancelled || selectedRef.current !== progressNavigation.chat) return;
     const initial = !progressNavigation.childPublished;
     progressNavigation.childPublished = true;
-    // A newly mounted ChatProgress first publishes its empty initial state.
-    // Keep this navigation's confirmed head until the same child publishes it.
+    // A newly bound progress feed first publishes its empty initial state.
+    // Keep this navigation's confirmed head until the feed publishes real rows.
     if (initial && !rows.length && progressNavigation.seeded &&
         progressNavigation.version === refreshVersion.current) return;
     setProgressRows(rows);
   }, [progressNavigation]);
-  const [progressFocus, setProgressFocus] = useState<{chat:string;id:string;revision:number}|null>(null);
+  const [expandedFoldIds, setExpandedFoldIds] = useState<Set<string>>(() => new Set());
+  const toggleFoldGroup = useCallback((headId: string) => {
+    setExpandedFoldIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(headId)) next.delete(headId);
+      else next.add(headId);
+      return next;
+    });
+  }, []);
+  const pendingEventLogChat = useRef('');
   const [nativeHistoryState,setNativeHistoryState] = useState<any>(null);
   const [taskData, setTaskData] = useState<any>({ chat: '', tasks: [], active: null, ready: false });
   const insightFrom = useMemo(() => {
@@ -347,7 +358,7 @@ function App() {
   const taskPanelOpen = useRef(filesOpen);
   taskPanelOpen.current = filesOpen;
   const taskChangeKey = taskRefreshKey(detail?.conversation?.id === selected ? detail.conversation : null);
-  const needsTaskData = Boolean(selected && (filesOpen || taskSelection));
+  const needsTaskData = Boolean(selected && (filesOpen || taskSelection || limitsDialogOpen));
   // Sync inline progressTasks delivered inside GET /conversations/:id?view=chat
   // so progress folding works immediately without waiting for GET /tasks.
   useEffect(() => {
@@ -379,9 +390,52 @@ function App() {
     });
   }, [selected, detail?.conversation?.id, detail?.progressTasks, detail?.taskOptions]);
   // A task filter is a temporary reading view, never the default for reopening a chat.
-  const [showAllCompletedTasks, setShowAllCompletedTasks] = useState(false);
-  const includedTaskQuery = showAllCompletedTasks ? "" : taskSelection;
-  useEffect(() => { setTaskSelection(""); setShowAllCompletedTasks(false); }, [selected]);
+  const INITIAL_COMPLETED_LIMIT = 30;
+  const MAX_COMPLETED_LIMIT = 1000;
+  const completedLimitRef = useRef(INITIAL_COMPLETED_LIMIT);
+  const taskFetchGenRef = useRef(0);
+  const taskRefreshAbortRef = useRef<AbortController | null>(null);
+  const taskRefreshDeferredRef = useRef(false);
+  const taskPageControllerRef = useRef<AbortController | null>(null);
+  const taskPageReqIdRef = useRef(0);
+  const taskHistoryEpochRef = useRef(0);
+  const pendingOlderBridgeRef = useRef<PendingOlderTaskBridge | null>(null);
+  const [detailTaskId, setDetailTaskId] = useState("");
+  const [loadingMoreCompleted, setLoadingMoreCompleted] = useState(false);
+  const loadingMoreCompletedRef = useRef(false);
+  const [tailTransitionPending, setTailTransitionPending] = useState(false);
+  const [taskOlder, setTaskOlder] = useState<TaskOlderState | null>(null);
+  const [pendingJump, setPendingJump] = useState<{chat: string; messageId: string} | null>(null);
+  const includeTaskParam = useMemo(
+    () => [...new Set([taskSelection, detailTaskId].filter(Boolean))].join(","),
+    [taskSelection, detailTaskId],
+  );
+  useEffect(() => {
+    taskFetchGenRef.current++;
+    taskPageReqIdRef.current++;
+    taskHistoryEpochRef.current++;
+    taskRefreshAbortRef.current?.abort();
+    taskRefreshAbortRef.current = null;
+    taskRefreshDeferredRef.current = false;
+    taskPageControllerRef.current?.abort();
+    taskPageControllerRef.current = null;
+    pendingOlderBridgeRef.current = null;
+    setTaskSelection("");
+    setDetailTaskId("");
+    setTailTransitionPending(false);
+    setTaskOlder(null);
+    setPendingJump(null);
+    setExpandedFoldIds(new Set());
+    completedLimitRef.current = INITIAL_COMPLETED_LIMIT;
+    loadingMoreCompletedRef.current = false;
+    setLoadingMoreCompleted(false);
+  }, [selected]);
+  useEffect(() => {
+    if (selected && pendingEventLogChat.current === selected) {
+      pendingEventLogChat.current = '';
+      setEventLogOpen(true);
+    }
+  }, [selected, setEventLogOpen]);
   useEffect(() => {
     const unavailable = (owners?: any[]) => setProgressTaskData(old => {
       if (old.chat !== selected || old.tasks === null) return {chat: selected, tasks: null, ownerIds: []};
@@ -407,45 +461,56 @@ function App() {
     let busy = false;
     const read = async () => {
       if (busy || document.visibilityState !== "visible") return;
+      if (loadingMoreCompletedRef.current) {
+        taskRefreshDeferredRef.current = true;
+        return;
+      }
       busy = true;
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const readAbort = new AbortController();
+      taskRefreshAbortRef.current?.abort();
+      taskRefreshAbortRef.current = readAbort;
+      const reqGen = ++taskFetchGenRef.current;
+      const signal = AbortSignal.any([controller.signal, readAbort.signal, AbortSignal.timeout(15000)]);
       try {
         signal.throwIfAborted();
         scheduler.coverPending();
         const taskParams = new URLSearchParams();
-        if (!showAllCompletedTasks) {
-          taskParams.set("completedLimit", "40");
-          if (includedTaskQuery) taskParams.set("include", includedTaskQuery);
-        }
+        const reqLimit = Math.min(MAX_COMPLETED_LIMIT, Math.max(INITIAL_COMPLETED_LIMIT, completedLimitRef.current));
+        taskParams.set("completedLimit", String(reqLimit));
+        if (includeTaskParam) taskParams.set("include", includeTaskParam);
         const taskQs = taskParams.toString();
         const data = await api(`/conversations/${selected}/tasks${taskQs ? "?" + taskQs : ""}`, {signal});
         if (!Array.isArray(data.tasks)) throw Error(t('main.invalidTaskList'));
-        if (!controller.signal.aborted) {
-          const tasks = Array.isArray(data.progressTasks) && data.progressTasks.every((task: any) =>
-            task && typeof task.id === 'string' && !!task.id.trim() && typeof task.status === 'string' &&
-            typeof task.createdAt === 'number' && Number.isFinite(task.createdAt) &&
-            typeof task.updatedAt === 'number' && Number.isFinite(task.updatedAt)) &&
-            new Set(data.progressTasks.map((task: any) => task.id)).size === data.progressTasks.length ? data.progressTasks : null;
-          if (tasks === null) unavailable(data.tasks);
-          else setProgressTaskData(old => {
-            const next = {chat: selected, tasks, ownerIds: data.tasks.map((task: any) => task.id)};
-            return JSON.stringify(old) === JSON.stringify(next) ? old : next;
-          });
-        }
-        if (!controller.signal.aborted) setTaskData((old: any) => {
+        if (controller.signal.aborted || readAbort.signal.aborted || reqGen !== taskFetchGenRef.current || selectedRef.current !== selected) return;
+        const tasks = Array.isArray(data.progressTasks) && data.progressTasks.every((task: any) =>
+          task && typeof task.id === 'string' && !!task.id.trim() && typeof task.status === 'string' &&
+          typeof task.createdAt === 'number' && Number.isFinite(task.createdAt) &&
+          typeof task.updatedAt === 'number' && Number.isFinite(task.updatedAt)) &&
+          new Set(data.progressTasks.map((task: any) => task.id)).size === data.progressTasks.length ? data.progressTasks : null;
+        if (tasks === null) unavailable(data.tasks);
+        else setProgressTaskData(old => {
+          const next = {chat: selected, tasks, ownerIds: data.tasks.map((task: any) => task.id)};
+          return JSON.stringify(old) === JSON.stringify(next) ? old : next;
+        });
+        setTaskData((old: any) => {
           const projection = readUserTasks(data.userTasks);
+          if (completedLimitRef.current > MAX_COMPLETED_LIMIT && old.chat === selected && Array.isArray(old.tasks)) {
+            const next = mergeCappedTasksRefresh(selected, old, data, projection);
+            return JSON.stringify(old) === JSON.stringify(next) ? old : next;
+          }
           const userTasks = projection?.items.every(item => data.tasks.some((task: any) => task.id === item.workId))
             ? projection : null;
           const next = { ...data, userTasks, userTasksFresh: userTasks !== null, chat: selected, ready: true };
           return JSON.stringify(old) === JSON.stringify(next) ? old : next;
         });
       } catch {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && !readAbort.signal.aborted && reqGen === taskFetchGenRef.current && selectedRef.current === selected) {
           unavailable();
           setTaskData((old: any) => old.chat === selected && old.userTasksFresh
             ? {...old, userTasksFresh: false} : old);
         }
       } finally {
+        if (taskRefreshAbortRef.current === readAbort) taskRefreshAbortRef.current = null;
         busy = false;
       }
     };
@@ -458,29 +523,174 @@ function App() {
     window.addEventListener("focus", catchUp);
     return () => {
       controller.abort();
+      taskRefreshAbortRef.current?.abort();
+      taskRefreshAbortRef.current = null;
       scheduler.dispose();
       if (taskRefresh.current === scheduler) taskRefresh.current = null;
       document.removeEventListener("visibilitychange", catchUp);
       window.removeEventListener("focus", catchUp);
     };
-  }, [selected, needsTaskData, showAllCompletedTasks, includedTaskQuery]);
+  }, [selected, needsTaskData, includeTaskParam]);
   useEffect(() => {
     if (needsTaskData) taskRefresh.current?.request();
   }, [taskRevision, taskChangeKey, needsTaskData]);
-  function selectTask(value: string) {
+  async function loadMoreCompletedTasks() {
+    const id = selectedRef.current;
+    if (!id || loadingMoreCompletedRef.current || taskData.chat !== id || !taskData.hasMoreCompleted) return;
+    taskRefreshAbortRef.current?.abort();
+    taskRefreshAbortRef.current = null;
+    const controller = new AbortController();
+    taskPageControllerRef.current?.abort();
+    taskPageControllerRef.current = controller;
+    const reqId = ++taskPageReqIdRef.current;
+    const reqGen = ++taskFetchGenRef.current;
+    loadingMoreCompletedRef.current = true;
+    setLoadingMoreCompleted(true);
+    const offset = completedLimitRef.current;
+    try {
+      const params = new URLSearchParams({
+        completedLimit: String(INITIAL_COMPLETED_LIMIT),
+        completedOffset: String(offset),
+      });
+      if (includeTaskParam) params.set("include", includeTaskParam);
+      const page = await api(`/conversations/${id}/tasks?${params.toString()}`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+      });
+      if (
+        controller.signal.aborted ||
+        selectedRef.current !== id ||
+        reqId !== taskPageReqIdRef.current ||
+        reqGen !== taskFetchGenRef.current ||
+        !Array.isArray(page.tasks)
+      ) return;
+      // Advance generation so no overlapping refresh can supersede this merged page.
+      taskFetchGenRef.current++;
+      completedLimitRef.current = offset + INITIAL_COMPLETED_LIMIT;
+      setTaskData((old: any) => {
+        if (old.chat !== id) return old;
+        const isTerminal = (w: any) => w.status === 'completed' || w.status === 'cancelled';
+        const mergedMap = new Map<string, any>();
+        for (const row of old.tasks || []) mergedMap.set(row.id, row);
+        for (const row of page.tasks) mergedMap.set(row.id, row);
+        const mergedTasks = [...mergedMap.values()];
+        const pageProjection = readUserTasks(page.userTasks);
+        let mergedUserTasks = old.userTasks;
+        if (pageProjection) {
+          if (old.userTasks?.items) {
+            const itemMap = new Map<string, any>();
+            for (const item of old.userTasks.items) itemMap.set(item.id, item);
+            for (const item of pageProjection.items) itemMap.set(item.id, item);
+            const items = [...itemMap.values()];
+            mergedUserTasks = items.every(item => mergedMap.has(item.workId))
+              ? {...pageProjection, items}
+              : old.userTasks;
+          } else {
+            mergedUserTasks = pageProjection.items.every(item => mergedMap.has(item.workId))
+              ? pageProjection : null;
+          }
+        }
+        return {
+          ...old,
+          ...page,
+          tasks: mergedTasks,
+          userTasks: mergedUserTasks,
+          userTasksFresh: mergedUserTasks !== null,
+          returnedCompletedCount: mergedTasks.filter(isTerminal).length,
+          chat: id,
+          ready: true,
+        };
+      });
+    } catch (e: any) {
+      if (!controller.signal.aborted && selectedRef.current === id && reqId === taskPageReqIdRef.current) {
+        setError(captureServerError(e, 'proxy'));
+      }
+    } finally {
+      if (taskPageReqIdRef.current === reqId) {
+        if (taskPageControllerRef.current === controller) taskPageControllerRef.current = null;
+        loadingMoreCompletedRef.current = false;
+        if (selectedRef.current === id) {
+          setLoadingMoreCompleted(false);
+          if (taskRefreshDeferredRef.current) {
+            taskRefreshDeferredRef.current = false;
+            taskRefresh.current?.request();
+          }
+        }
+      }
+    }
+  }
+  function dismissOverlayDrawerAfterNav(focusFilterNotice: boolean) {
+    setSplitMobilePane('primary');
+    const isOverlay = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 1100px)').matches;
+    if (isOverlay && filesOpen) {
+      setRightPanel(null);
+    }
+    if (focusFilterNotice) {
+      requestAnimationFrame(() => {
+        if (scroller.current) scroller.current.scrollTop = 0;
+        const notice = document.querySelector<HTMLElement>('.task-filter-notice');
+        if (notice) {
+          if (typeof notice.scrollIntoView === 'function') notice.scrollIntoView({block: 'nearest'});
+          notice.focus({preventScroll: true});
+        } else {
+          scroller.current?.focus({preventScroll: true});
+        }
+      });
+    }
+  }
+  async function filterChatByTask(nextTaskId: string): Promise<boolean> {
+    const id = selectedRef.current;
+    if (!id) return false;
     rememberReading();
-    setTaskSelection(value);
+    const nextWindow: ChatWindow = nextTaskId ? {direction: 'task', taskId: nextTaskId} : tailWindow();
+    const version = ++refreshVersion.current;
+    activeFetch.current?.abort();
+    clearTimeout(retryRefresh.current.detail);
+    setLoadingHistory(true);
+    try {
+      const page = await api(messageWindowRoute(id, nextWindow));
+      if (selectedRef.current !== id || version !== refreshVersion.current) return false;
+      const accepted = acceptWorkspaceDetail(detailRef.current, page, performance.now(), {navigation: true});
+      const expectedKey = messageWindowKey(nextWindow);
+      if (expectedKey && accepted?.messageWindow !== expectedKey) {
+        throw Error(t('main.reconcileChatFailed'));
+      }
+      refreshVersion.current++;
+      taskHistoryEpochRef.current++;
+      pendingOlderBridgeRef.current = null;
+      activeFetch.current?.abort();
+      historyWindow.current = nextWindow;
+      scrollFollow.current = !nextTaskId;
+      scrollAnchor.current = null;
+      readingRestore.current = id + ':' + nextTaskId;
+      if (nextTaskId && scroller.current) scroller.current.scrollTop = 0;
+      setTailTransitionPending(false);
+      setTaskOlder(null);
+      setPendingJump(null);
+      setTaskSelection(nextTaskId);
+      setDetail(accepted);
+      setDetailError('');
+      dismissOverlayDrawerAfterNav(Boolean(nextTaskId));
+      return true;
+    } catch (e: any) {
+      if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
+      return false;
+    } finally {
+      if (selectedRef.current === id) setLoadingHistory(false);
+    }
+  }
+  function selectTask(value: string) {
+    void filterChatByTask(value);
   }
   async function newTask() {
     try {
-      const value = await post(`/conversations/${selected}/tasks`, {
+      await post(`/conversations/${selected}/tasks`, {
         action: "new",
         key: newId(),
         title: "New task",
       });
-      selectTask(value.task.id);
       refreshTasks();
-      openResults("task");
+      openResults();
     } catch (e: any) {
       setError(captureServerError(e, 'command'));
     }
@@ -554,7 +764,7 @@ function App() {
   }, []);
   const readReceipts = useChatReadReceipts({chatId:selected,items:insights.items,loadedThrough,scroller,post,
     recoveryEpoch: readRecoveryEpoch,
-    enabled:detail?.conversation?.id===selected && !taskSelection && !settings && !toolsOpen && !globalHarnessOpen && !laneHarnessTarget && !creating && !monitorOpen && !quickSwitch && !historySearch && !historyContext && !savedHistoryView && !activityOpen && networkState.phase==='ready'});
+    enabled:detail?.conversation?.id===selected && !taskSelection && !detail?.taskFilterId && !tailTransitionPending && !settings && !toolsOpen && !globalHarnessOpen && !laneHarnessTarget && !creating && !monitorOpen && !quickSwitch && !historySearch && !historyContext && !savedHistoryView && !activityOpen && !eventLogOpen && !limitsDialogOpen && networkState.phase==='ready'});
   const refreshVersion = useRef(0);
   const historyWindow = useRef<ChatWindow>(tailWindow());
   const scrollFollow = useRef(true);
@@ -624,6 +834,22 @@ function App() {
     getContext: () => composerContextRef.current,
     historyWindow,
     scrollFollow,
+    onNavigateTail: () => {
+      const wasFiltered = Boolean(taskSelection || detailRef.current?.taskFilterId);
+      refreshVersion.current++;
+      taskHistoryEpochRef.current++;
+      pendingOlderBridgeRef.current = null;
+      activeFetch.current?.abort();
+      clearTimeout(retryRefresh.current.detail);
+      scrollAnchor.current = null;
+      setTaskSelection('');
+      setTaskOlder(null);
+      setPendingJump(null);
+      if (wasFiltered) {
+        setTailTransitionPending(true);
+        refreshQueue.current?.request({detail: true}, true);
+      }
+    },
     refreshQueue,
     api,
     post,
@@ -703,7 +929,7 @@ function App() {
                 selectedRef.current === id &&
                 version === refreshVersion.current
               ) {
-                if(historyWindow.current.anchorId&&data.windowAnchor)
+                if(historyWindow.current.direction!=='task' && (historyWindow.current.anchorId || historyWindow.current.anchorTaskId) && data.windowAnchor)
                   historyWindow.current={direction:'around',anchor:data.windowAnchor};
                 if(!scrollFollow.current&&scroller.current&&detailRef.current?.conversation?.id===id)
                   scrollAnchor.current={id,...captureReadingAnchor(scroller.current)};
@@ -724,7 +950,22 @@ function App() {
                   const base = detailEpochChanged ? old.map((x) => ({...x, currentSession: null})) : old;
                   return currentChatSnapshots(base, data.conversation);
                 });
-                setDetail((old: any) => acceptWorkspaceDetail(old, data, receivedAt));
+                const prevDetail = detailRef.current;
+                const nextDetail = acceptWorkspaceDetail(prevDetail, data, receivedAt);
+                if (!nextDetail?.taskFilterId) setTailTransitionPending(false);
+                if (nextDetail !== prevDetail) {
+                  const bridgeBroken = recordLiveTailIntoPendingBridge(prevDetail, nextDetail, pendingOlderBridgeRef.current);
+                  if (bridgeBroken) {
+                    taskHistoryEpochRef.current++;
+                    pendingOlderBridgeRef.current = null;
+                  }
+                  setTaskOlder((prevOlder) => {
+                    const next = reconcileTaskOlderOnLiveUpdate(prevDetail, nextDetail, prevOlder);
+                    if (prevOlder && next === null) taskHistoryEpochRef.current++;
+                    return next;
+                  });
+                  setDetail(nextDetail);
+                }
               }
             }).catch((error: any) => {
               if (error?.staleEpoch === true) {
@@ -966,7 +1207,7 @@ function App() {
         top: scroller.current.scrollHeight,
         behavior: "instant",
       });
-  }, [detail, progressRows, pendingInputs, contentReady]);
+  }, [detail, taskOlder, progressRows, pendingInputs, contentReady]);
   const primarySession = useBoundConversationSession<Chat>({
     chatId: selected,
     chats,
@@ -1051,17 +1292,67 @@ function App() {
   const resumeReady=!!continuation && !resumeFailure?.review;
   const resumeExecutable=resumeReady && (continuation?.kind==='step'?sendCapability.allowed:continuation?.kind==='resume' && scopedCapability('resume').allowed);
   const resuming=resumingChats.includes(selected);
-  const earliest = detail?.messages?.[0]?.createdAt || "";
+  const activeTaskOlder =
+    taskOlder &&
+    taskOlder.chat === selected &&
+    taskSelection &&
+    taskOlder.taskId === taskSelection &&
+    detail?.taskFilterId === taskSelection
+      ? taskOlder
+      : null;
+  const effectiveDetail = useMemo(() => {
+    if (!detail || !activeTaskOlder) return detail;
+    const byId = new Map<string, any>();
+    for (const m of activeTaskOlder.messages) byId.set(m.id, m);
+    for (const m of detail.messages || []) byId.set(m.id, m);
+    const messages = [...byId.values()].sort((a, b) => (a.position || 0) - (b.position || 0));
+    return {
+      ...detail,
+      messages,
+      attachments: {...activeTaskOlder.attachments, ...(detail.attachments || {})},
+      oldestCursor: activeTaskOlder.oldestCursor,
+      hasMore: activeTaskOlder.hasMore,
+    };
+  }, [detail, activeTaskOlder]);
+  const earliest = effectiveDetail?.messages?.[0]?.createdAt || "";
+  const progressChatId = c?.id || '';
+  const receiveProgressFeedRows = useCallback((rows: any[]) => {
+    if (!progressChatId || progressChatId !== selectedRef.current) return;
+    receiveProgressRows(rows);
+  }, [progressChatId, receiveProgressRows]);
+  const receiveProgressFeedSummary = useCallback((summary: any) => {
+    if (!progressChatId || summary?.chat !== progressChatId) return;
+    setProgressSummary(summary);
+  }, [progressChatId]);
+  const progressFeed = useProgressFeed({
+    chatId: progressChatId,
+    api,
+    revision: detail,
+    signal: progressSignal,
+    visible: eventLogOpen,
+    live: isLiveProgressStatus(c?.status),
+    timelineFrom: effectiveDetail?.hasMore ? earliest : c?.createdAt,
+    initialPage: c && progressPrefetch?.chatId === c.id ? progressPrefetch : undefined,
+    onEntries: receiveProgressFeedRows,
+    onSummary: receiveProgressFeedSummary,
+  });
   const timeline = useMemo(
-    () => buildChatTimeline(progressRows, detail, taskSelection),
-    [progressRows, detail, taskSelection],
+    () => buildChatTimeline(progressRows, effectiveDetail, taskSelection),
+    [progressRows, effectiveDetail, taskSelection],
   );
   const readingRestore = useRef("");
   const progressTasks = progressTaskData.chat === selected && c?.id === selected ? progressTaskData.tasks : null;
-  const foldedProgress = useMemo(() => completedProgress(timeline, collapseProgress,
-    progressTasks,
-    new Set(progressRows.map(entry=>entry.id))),
-    [timeline, collapseProgress, progressTasks, progressRows]);
+  const foldGroups = useMemo(
+    () => completedProgressGroups(
+      timeline,
+      collapseProgress,
+      progressTasks,
+      new Set(progressRows.map(entry => entry.id)),
+      expandedFoldIds,
+    ),
+    [timeline, collapseProgress, progressTasks, progressRows, expandedFoldIds],
+  );
+  const foldedProgress = foldGroups.folds;
   function rememberReading() {
     saveReadingPosition(scroller.current, selectedRef.current, detail, taskSelection, readingRestore.current, scrollFollow.current);
   }
@@ -1099,16 +1390,26 @@ function App() {
   function visitBatch({conversationId, batchId, cardMessageId}: NonNullable<typeof batchJump>) {
     setMonitorOpen(false);
     setSplitMobilePane('primary');
-    setTaskSelection('');
     setHistoryContext(null);
     setSavedHistoryView(null);
-    if (conversationId !== selected) choose(conversationId);
+    if (conversationId !== selected) {
+      setTaskSelection('');
+      choose(conversationId);
+      setBatchJump({conversationId, batchId, cardMessageId});
+      return;
+    }
     setBatchJump({conversationId, batchId, cardMessageId});
+    const currentlyTaskFiltered = Boolean(
+      taskSelection || detailRef.current?.taskFilterId || historyWindow.current.direction === 'task',
+    );
+    if (currentlyTaskFiltered) {
+      void (cardMessageId ? jumpToMessage(cardMessageId) : filterChatByTask(''));
+    }
   }
   useEffect(() => {
     if (!batchJump) return;
     if (batchJump.conversationId !== selected) {setBatchJump(null); return;}
-    if (!c || !scroller.current || taskSelection || contentReady !== selected) return;
+    if (!c || !scroller.current || taskSelection || detail?.taskFilterId || historyWindow.current.direction === 'task' || contentReady !== selected) return;
     const {batchId, cardMessageId, requested} = batchJump;
     readingRestore.current = selected + ':';
     scrollFollow.current = false;
@@ -1233,10 +1534,47 @@ function App() {
     };
   }, [creating, entity, engine]);
   async function moveHistory(direction:'before'|'after'|'tail') {
-    if (loadingHistory || (direction==='before'&&!detail?.hasMore) || (direction==='after'&&!detail?.hasNewer)) return;
+    if (loadingHistory) return;
+    const id = selectedRef.current;
+    if (direction === 'before' && historyWindow.current.direction === 'task') {
+      const taskId = historyWindow.current.taskId;
+      const prior = taskOlder && taskOlder.chat === id && taskOlder.taskId === taskId ? taskOlder : null;
+      const cursor = prior ? prior.oldestCursor : detail?.oldestCursor;
+      const canLoadMore = prior ? prior.hasMore : detail?.hasMore;
+      if (!cursor || !canLoadMore) return;
+      const version = refreshVersion.current;
+      const startEpoch = taskHistoryEpochRef.current;
+      const bridge: PendingOlderTaskBridge | null = prior
+        ? null
+        : {chat: id, taskId, epoch: startEpoch, evicted: new Map(), attachments: {}, broken: false};
+      if (bridge) pendingOlderBridgeRef.current = bridge;
+      setLoadingHistory(true);
+      try {
+        const page = await api(messageWindowRoute(id, {direction: 'task', taskId, before: cursor}));
+        if (
+          selectedRef.current !== id ||
+          version !== refreshVersion.current ||
+          startEpoch !== taskHistoryEpochRef.current ||
+          bridge?.broken
+        ) return;
+        if (scroller.current) scrollAnchor.current = {id, ...captureReadingAnchor(scroller.current)};
+        else scrollAnchor.current = null;
+        scrollFollow.current = false;
+        setTaskOlder((old) =>
+          mergeOlderTaskPageWithBridge(id, taskId, page, old, bridge, detailRef.current),
+        );
+      } catch (e: any) {
+        if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
+      } finally {
+        if (bridge && pendingOlderBridgeRef.current === bridge) pendingOlderBridgeRef.current = null;
+        if (selectedRef.current === id) setLoadingHistory(false);
+      }
+      return;
+    }
+    if ((direction==='before'&&!detail?.hasMore) || (direction==='after'&&!detail?.hasNewer)) return;
     const window=direction==='tail'?tailWindow():adjacentMessageWindow(detail?.messages||[],direction);
     if(!window)return;
-    const id=selectedRef.current,version=++refreshVersion.current;
+    const version=++refreshVersion.current;
     activeFetch.current?.abort();
     clearTimeout(retryRefresh.current.detail);
     setLoadingHistory(true);
@@ -1252,7 +1590,7 @@ function App() {
       else scrollAnchor.current=null;
       historyWindow.current=window;
       scrollFollow.current=direction==='tail';
-      setDetail((current:any)=>acceptWorkspaceDetail(current,page,performance.now()));
+      setDetail((current:any)=>acceptWorkspaceDetail(current,page,performance.now(),{navigation:true}));
       setDetailError('');
     } catch (e: any) {
       if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
@@ -1349,8 +1687,8 @@ function App() {
         compose:()=>document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus(),
         profile:()=>openChatSettings('model'),
         project:()=>openProject(c!.project),
-        inspect:()=>setRightPanel('progress'),
-        tasks:()=>openResults('task'),
+        inspect:()=>setEventLogOpen(true),
+        tasks:()=>openResults(),
         work:blocker=>setWorkInspection({conversationId:id,nativeSessionId:c!.nativeId!,blocker}),
       }))return;
       if(resumeInFlight.current.has(id))return;
@@ -1621,23 +1959,152 @@ function App() {
       openProject(item.project, item.entity);
     if (item.text) setFocusEntry(item);
   };
-  function scrollToMessageId(messageId: string, smooth = true) {
+  function scrollToMessageId(messageId: string, smooth = true, focusTarget = false): boolean {
     const box = scroller.current;
-    if (!box || !messageId) return;
+    if (!box || !messageId) return false;
     const target = [
       ...box.querySelectorAll<HTMLElement>("[data-message-id]"),
     ].find((el) => el.dataset.messageId === messageId);
-    if (target) {
+    if (!target) return false;
+    scrollFollow.current = false;
+    // This scroll is programmatic even immediately after a wheel or drag.
+    scrollInputAt.current = 0;
+    const top = box.scrollTop + target.getBoundingClientRect().top -
+      box.getBoundingClientRect().top - box.clientTop - 16;
+    box.scrollTo({top: Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight)), behavior: smooth ? 'smooth' : 'instant'});
+    if (focusTarget) {
+      if (target.tabIndex < 0) target.tabIndex = -1;
+      target.focus({preventScroll: true});
+    }
+    target.classList.remove("history-jump", "message-jump-highlight");
+    void target.offsetWidth;
+    target.classList.add("history-jump", "message-jump-highlight");
+    setTimeout(() => target.classList.remove("history-jump", "message-jump-highlight"), 2500);
+    return true;
+  }
+  function isAcceptedJumpWindow(accepted: any, page: any, chatId: string, targetMessageId?: string) {
+    if (!accepted || accepted.conversation?.id !== chatId) return false;
+    if (accepted.taskFilterId) return false;
+    if (page?.messageWindow && accepted.messageWindow !== page.messageWindow) return false;
+    if (targetMessageId) {
+      return Array.isArray(accepted.messages) && accepted.messages.some((m: any) => m.id === targetMessageId);
+    }
+    return true;
+  }
+  async function jumpToMessage(messageId: string) {
+    const id = selectedRef.current;
+    if (!id || !messageId) return;
+    if (!taskSelection && !detailRef.current?.taskFilterId && historyWindow.current.direction !== 'task' && scrollToMessageId(messageId, true, true)) {
+      dismissOverlayDrawerAfterNav(false);
+      return;
+    }
+    const version = ++refreshVersion.current;
+    activeFetch.current?.abort();
+    clearTimeout(retryRefresh.current.detail);
+    setLoadingHistory(true);
+    try {
+      const route = messageWindowRoute(id, {direction: 'around', anchorId: messageId});
+      let page = await api(route);
+      if (selectedRef.current !== id || version !== refreshVersion.current) return;
+      let accepted = acceptWorkspaceDetail(detailRef.current, page, performance.now(), {navigation: true});
+      if (!isAcceptedJumpWindow(accepted, page, id, messageId)) {
+        page = await api(route);
+        if (selectedRef.current !== id || version !== refreshVersion.current) return;
+        accepted = acceptWorkspaceDetail(detailRef.current, page, performance.now(), {navigation: true});
+      }
+      if (!isAcceptedJumpWindow(accepted, page, id, messageId)) {
+        throw Error(t('main.reconcileChatFailed'));
+      }
+      refreshVersion.current++;
+      taskHistoryEpochRef.current++;
+      pendingOlderBridgeRef.current = null;
+      activeFetch.current?.abort();
+      historyWindow.current = page.windowAnchor ? {direction: 'around', anchor: page.windowAnchor} : {direction: 'around', anchorId: messageId};
       scrollFollow.current = false;
-      // This scroll is programmatic even immediately after a wheel or drag.
-      scrollInputAt.current = 0;
-      const top = box.scrollTop + target.getBoundingClientRect().top -
-        box.getBoundingClientRect().top - box.clientTop - 16;
-      box.scrollTo({top: Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight)), behavior: smooth ? 'smooth' : 'instant'});
-      target.classList.add("history-jump");
-      setTimeout(() => target.classList.remove("history-jump"), 2000);
+      scrollAnchor.current = null;
+      readingRestore.current = id + ':';
+      setTailTransitionPending(false);
+      setTaskSelection('');
+      setTaskOlder(null);
+      setFocusEntry(null);
+      setHistoryContext(null);
+      setSavedHistoryView(null);
+      setDetail(accepted);
+      setDetailError('');
+      dismissOverlayDrawerAfterNav(false);
+      setPendingJump({chat: id, messageId});
+    } catch (e: any) {
+      if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
+    } finally {
+      if (selectedRef.current === id) setLoadingHistory(false);
     }
   }
+  async function jumpToTask(taskId: string, originMessageId?: string) {
+    const id = selectedRef.current;
+    if (!id || !taskId) return;
+    if (!taskSelection && !detailRef.current?.taskFilterId && historyWindow.current.direction !== 'task' && originMessageId && scrollToMessageId(originMessageId, true, true)) {
+      dismissOverlayDrawerAfterNav(false);
+      return;
+    }
+    const version = ++refreshVersion.current;
+    activeFetch.current?.abort();
+    clearTimeout(retryRefresh.current.detail);
+    setLoadingHistory(true);
+    try {
+      const route = messageWindowRoute(id, {direction: 'around', anchorTaskId: taskId});
+      let page = await api(route);
+      if (selectedRef.current !== id || version !== refreshVersion.current) return;
+      let targetId = page.resolvedAnchorId || originMessageId || '';
+      let accepted = acceptWorkspaceDetail(detailRef.current, page, performance.now(), {navigation: true});
+      if (!isAcceptedJumpWindow(accepted, page, id, targetId || undefined)) {
+        page = await api(route);
+        if (selectedRef.current !== id || version !== refreshVersion.current) return;
+        targetId = page.resolvedAnchorId || originMessageId || '';
+        accepted = acceptWorkspaceDetail(detailRef.current, page, performance.now(), {navigation: true});
+      }
+      if (!isAcceptedJumpWindow(accepted, page, id, targetId || undefined)) {
+        throw Error(t('main.reconcileChatFailed'));
+      }
+      refreshVersion.current++;
+      taskHistoryEpochRef.current++;
+      pendingOlderBridgeRef.current = null;
+      activeFetch.current?.abort();
+      historyWindow.current = page.windowAnchor ? {direction: 'around', anchor: page.windowAnchor} : tailWindow();
+      scrollFollow.current = false;
+      scrollAnchor.current = null;
+      readingRestore.current = id + ':';
+      setTailTransitionPending(false);
+      setTaskSelection('');
+      setTaskOlder(null);
+      setFocusEntry(null);
+      setHistoryContext(null);
+      setSavedHistoryView(null);
+      setDetail(accepted);
+      setDetailError('');
+      dismissOverlayDrawerAfterNav(false);
+      if (targetId) setPendingJump({chat: id, messageId: targetId});
+    } catch (e: any) {
+      if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
+    } finally {
+      if (selectedRef.current === id) setLoadingHistory(false);
+    }
+  }
+  useEffect(() => {
+    if (!pendingJump) return;
+    if (pendingJump.chat !== selected) {
+      setPendingJump(null);
+      return;
+    }
+    if (!c || !scroller.current || taskSelection) return;
+    if (scrollToMessageId(pendingJump.messageId, true, true)) {
+      setPendingJump(null);
+    }
+  }, [pendingJump, selected, c, effectiveDetail, taskSelection, contentReady]);
+  useEffect(() => {
+    if (!pendingJump) return;
+    const timer = window.setTimeout(() => setPendingJump(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [pendingJump]);
   function jump(kind: string) {
     const nativeAnswer=kind==='result' && nativeReady && nativeHistoryState.readerKey===nativeReaderKey(c)
       ?nativeHistoryState.latestAnswerId:undefined;
@@ -1674,7 +2141,7 @@ function App() {
   // Handlers below use stable setters/refs; row dependencies cover their content.
   const renderedTimeline = useMemo(() => {
     if (!c) return null;
-    const sqlPositions=new Map((detail?.messages||[]).map((m:any)=>[m.id,m.position]));
+    const sqlPositions=new Map((effectiveDetail?.messages||[]).map((m:any)=>[m.id,m.position]));
     const projects = catalog.projects || [];
     const directory = catalog.directory || [];
     const lanePres = resolveLanePresentation(c, projects, directory, engineLabel(c.engine));
@@ -1717,7 +2184,22 @@ function App() {
         />
       </article>;
     }
-    if (foldedProgress.has(m.id)) return foldedProgress.get(m.id) ? <React.Fragment key={m.id}>{turnAnchor && <DeferredTurnDivider anchor={turnAnchor} onJump={(mid) => scrollToMessageId(mid, true)} />}<button className="folded-progress" data-message-id={m.id} data-message-position={sqlPositions.get(m.id) as number||undefined} onClick={()=>{setProgressFocus(previous=>({chat:selected,id:m.id,revision:(previous?.revision || 0)+1}));setRightPanel("progress");}}>☷ {t('main.foldedMessages', { title: completedStage(m,progressTasks)?.title || t('header.progress'), count: foldedProgress.get(m.id) || 0 })} · <ProgressTime value={m.createdAt}/></button></React.Fragment> : null;
+    if (foldedProgress.has(m.id)) return foldedProgress.get(m.id) ? (
+      <React.Fragment key={m.id}>
+        {turnAnchor && <DeferredTurnDivider anchor={turnAnchor} onJump={(mid) => scrollToMessageId(mid, true)} />}
+        <button
+          type="button"
+          className="folded-progress"
+          aria-expanded={false}
+          data-message-id={m.id}
+          data-message-position={sqlPositions.get(m.id) as number || undefined}
+          onClick={() => toggleFoldGroup(m.id)}
+        >
+          ☷ {t('main.foldedMessages', { title: completedStage(m, progressTasks)?.title || t('header.progress'), count: foldedProgress.get(m.id) || 0 })} · <ProgressTime value={m.createdAt} />
+        </button>
+      </React.Fragment>
+    ) : null;
+    const expandedFoldCount = expandedFoldIds.has(m.id) ? foldGroups.countByHead.get(m.id) : undefined;
     const presentation = messagePresentation(
       m,
       assistantLabel,
@@ -1733,14 +2215,14 @@ function App() {
             post={post}
           />);
     const liveClockSince = m.turnProgress && c.status === "running"
-      ? (detail.messages || []).findLast((x: any) => x.role !== "assistant" && "gemini-" + x.id === m.nativeTurnId)?.createdAt || m.createdAt
+      ? (effectiveDetail?.messages || []).findLast((x: any) => x.role !== "assistant" && "gemini-" + x.id === m.nativeTurnId)?.createdAt || m.createdAt
       : undefined;
-    return (
+    const itemNode = (
       <ChatMessageItem
-        key={m.id}
+        key={expandedFoldCount ? undefined : m.id}
         message={m}
-        allMessages={detail?.messages || []}
-        attachmentsMap={detail?.attachments}
+        allMessages={effectiveDetail?.messages || []}
+        attachmentsMap={effectiveDetail?.attachments}
         presentation={presentation}
         recipientSlug={recipientSlug}
         recipientAliases={recipientAliases}
@@ -1767,9 +2249,25 @@ function App() {
         onJumpToMessage={(mid) => scrollToMessageId(mid, true)}
       />
     );
+    if (expandedFoldCount) {
+      return (
+        <React.Fragment key={m.id}>
+          <button
+            type="button"
+            className="folded-progress folded-progress-expanded"
+            aria-expanded={true}
+            onClick={() => toggleFoldGroup(m.id)}
+          >
+            ▾ {t('eventLog.collapseInline')} ({fmt.number(expandedFoldCount)})
+          </button>
+          {itemNode}
+        </React.Fragment>
+      );
+    }
+    return itemNode;
   });
-  }, [timeline, foldedProgress, progressTasks, context, resultInsightsByMessage, linkedTaskResults,
-      detail?.attachments, catalog.projects, catalog.directory, c?.project, c?.entity, c?.entityId, c?.engine, c?.title, c?.status, selected, returning, t, locale]);
+  }, [timeline, foldedProgress, expandedFoldIds, foldGroups.countByHead, toggleFoldGroup, progressTasks, context, resultInsightsByMessage, linkedTaskResults,
+      effectiveDetail?.attachments, effectiveDetail?.messages, catalog.projects, catalog.directory, c?.project, c?.entity, c?.entityId, c?.engine, c?.title, c?.status, selected, returning, t, fmt, locale]);
   return (
     <ActivityProvider chats={chats}>
     {monitorOpen && <ActiveWorkersModal api={api} post={post} onClose={()=>setMonitorOpen(false)} onOpenChat={visitBatch}/>}
@@ -2158,25 +2656,9 @@ function App() {
               )}
               {c && (
                 <button
-                  className="progress-toggle"
-                  title={t('header.progress')}
-                  aria-label={t('header.progress')}
-                  aria-expanded={progressOpen}
-                  onClick={() => {
-                    setRightPanel(progressOpen ? null : "progress");
-                  }}
-                >
-                  <span className="progress-icon" aria-hidden="true">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg>
-                  </span>
-                  <span className="progress-label">{t('header.progress')}</span>
-                </button>
-              )}
-              {c && (
-                <button
                   className="results-toggle" aria-label={t('header.tasks')} title={t('header.tasks')}
                   aria-expanded={filesOpen}
-                  onClick={() => openResults("task")}
+                  onClick={() => (filesOpen ? setRightPanel(null) : openResults())}
                 >
                   <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="m8 9 1.5 1.5L12 8m1 2h4M8 15h9"/></svg><span className="results-label">{t('header.tasks')}</span>
                 </button>
@@ -2219,8 +2701,7 @@ function App() {
                     {c && !c.executionHostId && <button aria-haspopup="dialog" onClick={e=>{
                       e.currentTarget.closest('details')?.removeAttribute('open'); setAuditChat(c.id);
                     }}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="m8 11 2 2 4-4"/></svg><span>{t('main.menuSidecarAudit')}</span></button>}
-                    <button className="header-overflow-action" onClick={() => openResults('task')}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="m8 9 1.5 1.5L12 8m1 2h4M8 15h9"/></svg><span>{t('main.menuTasksAndResults')}</span></button>
-                    <button className="header-overflow-action" onClick={() => {setRightPanel('progress');document.querySelector('.chat-actions-menu[open]')?.removeAttribute('open');}}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>{t('header.progress')}</span></button>
+                    <button className="header-overflow-action" onClick={() => openResults()}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="m8 9 1.5 1.5L12 8m1 2h4M8 15h9"/></svg><span>{t('header.tasks')}</span></button>
                     {chats.length > 1 && <button className="header-overflow-split" onClick={() => {toggleSplit();document.querySelector('.chat-actions-menu[open]')?.removeAttribute('open');}}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg><span>{splitActive ? t('main.menuCloseSplit') : t('main.menuOpenSplit')}</span></button>}
                   </section>}
                   {c && <section className="chat-menu-section" aria-label={t('main.menuSectionChat')}>
@@ -2238,7 +2719,8 @@ function App() {
                       <span>{readReceipts.unreadCount?t('main.menuMarkCountRead', { count: readReceipts.unreadCount }):t('main.menuAllRead')}</span></button>
                     {!!readReceipts.heldCount && <button disabled={readReceipts.busy} onClick={()=>{if(window.confirm(t('main.menuClearRemindersConfirm', { count: readReceipts.heldCount })))void readReceipts.markAllRead(true);}}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>{t('main.menuClearReminders', { count: readReceipts.heldCount })}</span></button>}
                     {readReceipts.error && <small className="menu-read-note" role="status">{readReceipts.error}</small>}
-                    <button onClick={()=>{document.querySelector('.chat-actions-menu[open]')?.removeAttribute('open');openResults('files');}}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span>{t('main.menuFilesAndResults')}</span></button>
+                    <button aria-haspopup="dialog" onClick={()=>{document.querySelector('.chat-actions-menu[open]')?.removeAttribute('open');setEventLogOpen(true);}}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>{t('eventLog.menuLabel')}</span></button>
+                    <button aria-haspopup="dialog" onClick={()=>{document.querySelector('.chat-actions-menu[open]')?.removeAttribute('open');setLimitsDialogOpen(true);}}><svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>{t('taskLimitsDialog.menuLabel')}</span></button>
                     <button aria-label={c.pinned?t('main.menuUnpinChat'):t('main.menuPinChat')} aria-pressed={!!c.pinned}
                       onClick={()=>void post('/conversations/'+c.id+'/presentation',{pinned:!c.pinned}).then(refresh).catch(e=>setError(e.message))}>
                       <svg className="menu-icon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill={c.pinned?'currentColor':'none'} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
@@ -2279,7 +2761,7 @@ function App() {
             profiles={catalog.profiles || []} get={api} post={post}
             onStarted={() => void refresh()}
             onClose={()=>setAuditChat(id=>id===c.id?'':id)}/>}
-        {c && !activeEntity && <SessionStatus key={'session-status:'+c.id} chat={c} api={api} post={post} openRequest={sessionOpenRequest} bannerVisible={statusBannerVisible} onDismissBanner={headerStatusBanner?.hasBanner ? () => dismissStatusBanner(c.id, headerStatusBanner.key) : undefined} onObservation={acceptCurrentObservation} onResume={()=>void action('resume')} onRunScheduledNow={runScheduledNow} runningScheduledNow={runningScheduledNow} onStop={()=>void action('stop')} onChanged={refresh} onOpenChat={choose} resumeAllowed={!!resumeExecutable} resumeReason={continuation?.description || scopedCapability('resume').reason} resuming={resuming} onTasks={()=>openResults('task')} onQuestion={()=>{setRightPanel('progress');}}/>}
+        {c && !activeEntity && <SessionStatus key={'session-status:'+c.id} chat={c} api={api} post={post} openRequest={sessionOpenRequest} bannerVisible={statusBannerVisible} onDismissBanner={headerStatusBanner?.hasBanner ? () => dismissStatusBanner(c.id, headerStatusBanner.key) : undefined} onObservation={acceptCurrentObservation} onResume={()=>void action('resume')} onRunScheduledNow={runScheduledNow} runningScheduledNow={runningScheduledNow} onStop={()=>void action('stop')} onChanged={refresh} onOpenChat={choose} resumeAllowed={!!resumeExecutable} resumeReason={continuation?.description || scopedCapability('resume').reason} resuming={resuming} onTasks={()=>openResults()} onQuestion={()=>{setEventLogOpen(true);}}/>}
         {storageUnavailable && <div role="status" className="alert storage-warning">{t('app.storageWarning')}</div>}
         {error && (
           <div role="alert" className="alert">
@@ -2299,7 +2781,7 @@ function App() {
               <div role={detailError ? 'alert' : 'status'}>
                 <p>{detailError ? <ConnectionErrorText message={detailError}/> : t('main.loadingMessages')}</p>
                 {detailError && <button onClick={() => {setDetailError(''); refreshQueue.current?.request({detail:true}, true);}}>{t('main.retryLoad')}</button>}
-                {detailError&&historyWindow.current.anchorId&&<button onClick={()=>{
+                {detailError&&historyWindow.current.direction!=='task'&&(historyWindow.current.anchorId||historyWindow.current.anchorTaskId)&&<button onClick={()=>{
                   historyWindow.current=tailWindow();scrollFollow.current=true;readingRestore.current=selected+':'+taskSelection;
                   setDetailError('');refreshQueue.current?.request({detail:true},true);
                 }}>{t('main.openLatestMessages')}</button>}
@@ -2436,7 +2918,7 @@ function App() {
                       void moveHistory(detail.hasNewer?'after':'tail');
                       return;
                     }
-                    if(top && detail.hasMore && !loadingHistory && !taskSelection && !focusEntry && !historyContext && !savedHistoryView) {
+                    if(top && effectiveDetail?.hasMore && !loadingHistory && !focusEntry && !historyContext && !savedHistoryView) {
                       void moveHistory('before');
                       return;
                     }
@@ -2449,7 +2931,7 @@ function App() {
                 }}
               >
                 <div className="message-inner">
-                  {taskSelection && <div className="task-filter-notice" role="status">
+                  {taskSelection && <div className="task-filter-notice" role="status" tabIndex={-1}>
                     <span>{t('messages.taskFilterNotice', { title: headerTaskOptions.find((task: any) => task.id === taskSelection)?.title || t('messages.taskFilterFallback') })}</span>
                     <button onClick={() => selectTask("")}>{t('messages.showAllConversation')}</button>
                   </div>}
@@ -2462,7 +2944,7 @@ function App() {
                       <ChatMarkdown text={focusEntry.text} userText={focusEntry.role === 'user'} />
                     </article>
                   )}
-                  {detail.hasMore && (
+                  {effectiveDetail?.hasMore && (
                     <button
                       className="older-messages"
                       disabled={loadingHistory}
@@ -2495,7 +2977,7 @@ function App() {
                   )}
                   {taskSelection && !timeline.length && (
                     <p className="muted">
-                      {t('main.noMessagesForTask')}
+                      {loadingHistory ? t('common.loading') : t('main.noMessagesForTask')}
                     </p>
                   )}
                   {context.partial && <details className="muted"><summary>{t('main.partialIndexSummary')}</summary>{t('main.partialIndexBody')}</details>}
@@ -2571,16 +3053,25 @@ function App() {
                 enableHotkey
                 onScrollToBottom={scrollChatToBottom}
               />
-              <WorkElapsed key={c.id} chat={c} activity={currentActivity} phase={networkState.phase}
-                messages={detail.messages || []} authors={context.messages} execution={detail.execution} serverNow={detail.serverNow} clock={executionClock}
-                onProgress={()=>setRightPanel('progress')}/>
               <div className="composer-aux-stack">
-                <PendingDelivery key={'pending:'+c.id} chatId={c.id}
-                  revision={JSON.stringify([detail.messageRevision,c.updatedAt,detail.pendingRequests])}
-                  snapshotData={detail.pendingInputs}
+                <ActiveRequestBar
+                  key={'reqbar:' + c.id}
+                  chat={c}
+                  activity={currentActivity}
+                  phase={networkState.phase}
+                  execution={detail.execution}
+                  serverNow={detail.serverNow}
+                  clock={executionClock}
+                  messages={detail.messages || []}
+                  authors={context.messages}
+                  activeOwnerRequest={detail.activeOwnerRequest ?? null}
+                  onJumpToMessage={(mid) => void jumpToMessage(mid)}
+                  pendingSnapshot={detail.pendingInputs}
+                  revision={JSON.stringify([detail.messageRevision, c.updatedAt, detail.pendingRequests])}
                   api={api}
                   post={post}
-                  onCancelled={()=>refreshQueue.current?.request({list:true,detail:true},true)}/>
+                  onCancelled={() => refreshQueue.current?.request({list: true, detail: true}, true)}
+                />
                 {readReceipts.error && readReceipts.unreadCount > 0 && (
                   <div className="read-receipt-banner" role="status">
                     <span>{readReceipts.error}</span>
@@ -2657,62 +3148,29 @@ function App() {
                 onSelectSecond={handleSplitSelectSecond}
                 onPromoteToPrimary={swapSplitPanes}
                 onOpenProgress={(id: string) => {
+                  pendingEventLogChat.current = id;
                   swapSplitPanes(id);
-                  setRightPanel('progress');
                 }}
                 onClose={handleSplitClose}
               />
               </ChatErrorBoundary>
             )}
-            {(progressOpen || filesOpen) && <RightPanelResize />}
-            <aside
-              ref={progressPanel}
-              className="progress-panel"
-              hidden={!progressOpen}
-              aria-label={t('main.progressPanelAria')}
-            >
-              <div className="progress-panel-heading">
-                <strong>{t('header.progress')}</strong>
-                <button
-                  aria-label={t('main.closeProgressAria')}
-                  onClick={() => setRightPanel(null)}
-                >
-                  ×
-                </button>
-              </div>
-              <ChatProgress
-                key={"progress:" + c.id}
-                chatId={c.id}
-                api={api}
-                revision={detail}
-                signal={progressSignal}
-                initialPage={progressPrefetch?.chatId === c.id ? progressPrefetch : undefined}
-                context={context}
-                onSummary={setProgressSummary}
-                onEntries={receiveProgressRows}
-                timelineFrom={detail.hasMore ? earliest : c.createdAt}
-                visible={progressOpen}
-                live={isLiveProgressStatus(c.status)}
-                focusRequest={progressFocus?.chat===c.id ? progressFocus : null}
-              />
-            </aside>
+            {filesOpen && <RightPanelResize />}
             {filesOpen && c && (
               <TasksDrawer
                 docked
                 taskId={taskSelection || ""}
+                activeFilterTaskId={taskSelection || ""}
                 taskSnapshot={taskData.chat === c.id ? taskData : null}
                 chatSnapshot={c}
-                onSelectTask={selectTask}
-                onShowAllCompleted={() => setShowAllCompletedTasks(true)}
+                onJumpToTask={(tid: string, originMessageId?: string) => void jumpToTask(tid, originMessageId)}
+                onFilterTask={(tid: string) => void filterChatByTask(tid)}
+                onDetailTaskChange={setDetailTaskId}
+                onLoadMoreCompleted={() => void loadMoreCompletedTasks()}
+                loadingMoreCompleted={loadingMoreCompleted}
                 onTaskRefresh={refreshTasks}
-                requestKey={resultRequest}
                 key={c.id}
                 scope={{ chat: c.id }}
-                initialTab={resultTab}
-                onTabChange={(tab: string) => {
-                  setResultTab(tab);
-                  setRightPanel("results", tab);
-                }}
                 api={api}
                 post={post}
                 insights={insights}
@@ -2720,12 +3178,46 @@ function App() {
                   setRightPanel(null);
                   document.querySelector<HTMLElement>(".results-toggle")?.focus({preventScroll:true});
                 }}
-                onContext={appendContext}
               />
             )}
           </div>
         )}
         </div>
+        {eventLogOpen && c && (
+          <ChatEventLogDialog
+            {...progressFeed}
+            chatId={c.id}
+            context={context}
+            onClose={() => setEventLogOpen(false)}
+          />
+        )}
+        {limitsDialogOpen && c && (() => {
+          const liveActiveId = typeof c.activeTaskId === 'string' && c.activeTaskId ? c.activeTaskId : null;
+          const snapshotReady = taskData.chat === c.id && taskData.ready;
+          const snapshotActiveId = snapshotReady
+            ? (typeof taskData.active === 'string' && taskData.active ? taskData.active : null)
+            : undefined;
+          const hasConflict = snapshotActiveId !== undefined && snapshotActiveId !== liveActiveId;
+          const confirmedActiveId = hasConflict ? null : liveActiveId;
+          const activeTaskForLimits = confirmedActiveId
+            ? (detail?.activeTask?.id === confirmedActiveId ? detail.activeTask : null) ||
+              (snapshotReady ? taskData.tasks.find((item: any) => item.id === confirmedActiveId) || null : null)
+            : null;
+          return (
+            <TaskLimitsDialog
+              chatId={c.id}
+              activeTaskId={confirmedActiveId}
+              task={activeTaskForLimits}
+              api={api}
+              post={post}
+              onSaved={() => {
+                refreshTasks();
+                refresh();
+              }}
+              onClose={() => setLimitsDialogOpen(false)}
+            />
+          );
+        })()}
         {historyContext && <SearchContext key={historyContext.searchDocumentId} item={historyContext} api={api} projects={catalog.projects || []} onReturn={()=>{setHistoryContext(null);setHistorySearch(true);}} onConversation={()=>{setHistoryContext(null);setHistorySearch(false);}}/>}
         {savedHistoryView && c && <section className="history-context-shell" aria-label={t('main.savedHistoryShellAria')}>
           <header><h1>{t('main.savedHistoryHeading', { title: c.title })}</h1><button onClick={()=>setSavedHistoryView(null)}>{t('main.backToConversation')}</button></header>

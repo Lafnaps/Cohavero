@@ -27,6 +27,7 @@ export type CommandRejectCode =
   | 'REVISION_CHANGED'
   | 'CONFIRM_RECONCILE_DENIED'
   | 'RECONCILE_MESSAGES_CHANGED'
+  | 'TASK_LIMITS_NOT_ACTIVE'
   | 'SQLITE_BUSY';
 
 export interface CommandRejectDetails {

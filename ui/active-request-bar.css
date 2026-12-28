@@ -1,0 +1,76 @@
+.active-request-bar {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding: 3px 12px;
+  color: var(--ink, #e3eaf4);
+  font-size: .83rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.active-request-bar button {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: 28px;
+  padding: 3px 7px;
+  font: inherit;
+  color: var(--accent, #90b8e9);
+  border-radius: 7px;
+}
+.request-bar-row, .request-queue-meta, .request-bar-clock {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+.request-bar-row > :is(.request-bar-clock, .request-bar-preview) {
+  background: transparent;
+  border-color: transparent;
+}
+.request-bar-clock > span, .request-bar-preview {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.request-bar-clock time { flex: none; }
+.active-request-bar time { font-variant-numeric: tabular-nums; }
+.request-bar-row .request-bar-preview {
+  flex: 1 1 0;
+  text-align: start;
+  color: var(--ink, #e3eaf4);
+}
+.request-bar-row .request-bar-preview:hover { text-decoration: underline; }
+.request-bar-toggle {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  white-space: normal;
+}
+.request-bar-row .request-bar-toggle { max-inline-size: 46%; }
+.request-bar-tray {
+  margin-block-start: 4px;
+  padding: 8px 12px;
+  max-block-size: min(20rem, calc(var(--visible-height, 100dvh) * .32));
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--edge, #34516b);
+  border-radius: 10px;
+  background: var(--surface, #0e1b2e);
+}
+.request-bar-tray h4 { margin: 0 0 5px; font-size: .88rem; }
+.request-bar-tray :is(ol, li) { list-style: none; margin: 0; padding: 0; }
+.request-bar-tray :is(section + section, li + li) {
+  margin-block-start: 8px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--line, #8ab6e024);
+}
+.active-request-bar p { margin: 4px 0; white-space: pre-wrap; }
+.active-request-bar > p { color: var(--danger, #f3aab9); }
+.request-queue-meta { flex-wrap: wrap; color: var(--muted, #a6b7ca); }
+.request-queue-meta bdi { color: var(--accent, #90b8e9); font-weight: 600; }
+.request-queue-meta button { margin-inline-start: auto; }
+@media (max-width: 480px), (pointer: coarse) {
+  .active-request-bar { padding-inline: 6px; }
+  .active-request-bar button { min-block-size: 36px; padding-inline: 4px; }
+  .request-bar-row, .request-bar-clock { gap: 3px; }
+}

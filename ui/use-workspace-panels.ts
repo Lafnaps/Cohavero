@@ -62,6 +62,8 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
   const [quickSwitch, setQuickSwitch] = useState(false);
   const [historySearch, setHistorySearch] = useState(false);
   const historySearchTrigger = useRef<HTMLElement | null>(null);
+  const [eventLogOpen, setEventLogOpen] = useState(false);
+  const [limitsDialogOpen, setLimitsDialogOpen] = useState(false);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
   const [chatExtraOpen, setChatExtraOpen] = useState(false);
 
@@ -78,16 +80,12 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
   const [splitChatId, setSplitChatId] = usePreference('aw-split-chat', '');
   const [splitMobilePane, setSplitMobilePane] = useState<'primary' | 'secondary'>('primary');
 
-  // Right panel (Tasks / Results / Progress)
+  // Right panel (Tasks drawer)
   const [rightPanel, setRightPanelState] = useState<RightPanel>(() => readRightPanel(selected));
   const filesOpen = rightPanel === 'results';
-  const progressOpen = rightPanel === 'progress';
-  const progressPanel = useRef<HTMLElement>(null);
-  const [resultTab, setResultTab] = useState(() => readLocal('aw-pane-' + selected, {}).tab || 'task');
-  const [resultRequest, setResultRequest] = useState(0);
 
   const setRightPanel = useCallback(
-    (panel: RightPanel, tab?: string) => {
+    (panel: RightPanel) => {
       const id = selectedRef.current;
       if (id) {
         const saved = readLocal('aw-pane-' + id, {});
@@ -98,7 +96,6 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
               ...saved,
               panel,
               open: panel === 'results',
-              ...(tab === undefined ? {} : {tab}),
             }),
           );
         } catch {
@@ -110,25 +107,19 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
     [selectedRef],
   );
 
-  const openResults = useCallback(
-    (tab = 'task') => {
-      const normalized = tab === 'files' ? 'files' : 'task';
-      setResultTab(normalized);
-      setResultRequest((n) => n + 1);
-      setRightPanel('results', normalized);
-      document
-        .querySelectorAll<HTMLDetailsElement>('.composer-options[open], .chat-actions-menu[open]')
-        .forEach((menu) => {
-          menu.open = false;
-        });
-    },
-    [setRightPanel],
-  );
+  const openResults = useCallback(() => {
+    setRightPanel('results');
+    document
+      .querySelectorAll<HTMLDetailsElement>('.composer-options[open], .chat-actions-menu[open]')
+      .forEach((menu) => {
+        menu.open = false;
+      });
+  }, [setRightPanel]);
 
   const syncRightPanelForChat = useCallback((chatId: string) => {
-    const pane = readLocal('aw-pane-' + chatId, {});
     setRightPanelState(readRightPanel(chatId));
-    setResultTab(pane.tab || 'task');
+    setEventLogOpen(false);
+    setLimitsDialogOpen(false);
   }, []);
 
   // Dismissed status banners
@@ -150,43 +141,11 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
     });
   }, []);
 
-  // Mobile progress panel focus trap & Escape handler
+  // Close chat-scoped modals when switching chats
   useEffect(() => {
-    if (!progressOpen) return;
-    const previous = document.activeElement as HTMLElement;
-    const movesFocus = window.matchMedia('(max-width:1100px)').matches;
-    if (movesFocus) {
-      progressPanel.current?.querySelector<HTMLButtonElement>('button')?.focus({preventScroll: true});
-    }
-    const key = (e: KeyboardEvent) => {
-      if (!window.matchMedia('(max-width:1100px)').matches) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setRightPanel(null);
-      }
-      if (e.key === 'Tab') {
-        const nodes = [
-          ...(progressPanel.current?.querySelectorAll<HTMLElement>(
-            "button:not([disabled]),select,[tabindex='0']",
-          ) || []),
-        ].filter((n) => n.getClientRects().length);
-        const first = nodes[0];
-        const last = nodes.at(-1);
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last?.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first?.focus();
-        }
-      }
-    };
-    document.addEventListener('keydown', key);
-    return () => {
-      document.removeEventListener('keydown', key);
-      if (movesFocus && previous?.isConnected) previous.focus({preventScroll: true});
-    };
-  }, [progressOpen, selected, hasDetail, setRightPanel]);
+    setEventLogOpen(false);
+    setLimitsDialogOpen(false);
+  }, [selected]);
 
   // Global Ctrl/Cmd+K quick switcher
   useEffect(() => {
@@ -214,9 +173,9 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
         e.preventDefault();
         menu.open = false;
         menu.querySelector<HTMLElement>(':scope > summary')?.focus();
-      } else if (filesOpen || progressOpen) {
+      } else if (filesOpen) {
         setRightPanel(null);
-        document.querySelector<HTMLElement>(filesOpen ? '.results-toggle' : '.progress-toggle')?.focus();
+        document.querySelector<HTMLElement>('.results-toggle')?.focus();
       } else if (sidebar) {
         setSidebar(false);
         document.querySelector<HTMLElement>('.mobile-menu')?.focus();
@@ -234,7 +193,7 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
       document.removeEventListener('keydown', close);
       document.removeEventListener('pointerdown', outside);
     };
-  }, [filesOpen, progressOpen, sidebar, setRightPanel]);
+  }, [filesOpen, sidebar, setRightPanel]);
 
   return {
     foldersModalOpen,
@@ -265,6 +224,10 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
     historySearch,
     setHistorySearch,
     historySearchTrigger,
+    eventLogOpen,
+    setEventLogOpen,
+    limitsDialogOpen,
+    setLimitsDialogOpen,
     chatMenuOpen,
     setChatMenuOpen,
     chatExtraOpen,
@@ -289,11 +252,6 @@ export function useWorkspacePanels(opts: UseWorkspacePanelsOptions) {
     setRightPanel,
     setRightPanelState,
     filesOpen,
-    progressOpen,
-    progressPanel,
-    resultTab,
-    setResultTab,
-    resultRequest,
     openResults,
     syncRightPanelForChat,
     dismissedStatusBanners,

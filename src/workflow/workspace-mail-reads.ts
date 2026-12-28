@@ -11,6 +11,7 @@ const terminal = (w: Work) => ['completed', 'cancelled'].includes(w.status);
 const bad = (message: string, status = 409) => Object.assign(Error(message), {status});
 
 export interface WorkUsage {
+  depth: number;
   openTasks: number;
   createdLastMinute: number;
   dispatches: number;
@@ -157,7 +158,7 @@ export function readWorkUsage(store: Store, w: Work): WorkUsage {
 export function readWorkUsageBatch(store: Store, works: readonly Work[]): WorkUsage[] {
   if (!works.length) return [];
   const roots = new Map(
-    works.map((w) => [w.root, {openTasks: 0, createdLastMinute: 0, mailDispatches: 0, ownerDispatches: 0}]),
+    works.map((w) => [w.root, {maxDepth: 0, openTasks: 0, createdLastMinute: 0, mailDispatches: 0, ownerDispatches: 0}]),
   );
   // Fail closed if any workspace_work record has invalid JSON or a missing/empty/non-string root.
   const corruptWork = store.db
@@ -222,6 +223,9 @@ export function readWorkUsageBatch(store: Store, works: readonly Work[]): WorkUs
   for (const work of matchedWorks) {
     const usage = roots.get(work.root);
     if (!usage) continue;
+    if (typeof work.depth === 'number' && Number.isFinite(work.depth) && work.depth > usage.maxDepth) {
+      usage.maxDepth = work.depth;
+    }
     if (work.kind === 'task' && !terminal(work)) usage.openTasks++;
     if (work.kind !== 'reply' && work.createdAt > since) usage.createdLastMinute++;
     usage.ownerDispatches += work.taskDisposition?.dispatches || 0;
@@ -229,6 +233,7 @@ export function readWorkUsageBatch(store: Store, works: readonly Work[]): WorkUs
   return works.map((w) => {
     const usage = roots.get(w.root)!;
     return {
+      depth: usage.maxDepth,
       openTasks: usage.openTasks,
       createdLastMinute: usage.createdLastMinute,
       dispatches: usage.mailDispatches + usage.ownerDispatches,

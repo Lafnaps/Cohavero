@@ -28,6 +28,7 @@ export const enServer = {
   'command.REVISION_CHANGED': "The state changed. Refresh and check it again.",
   'command.CONFIRM_RECONCILE_DENIED': "You cannot confirm the history check now.",
   'command.RECONCILE_MESSAGES_CHANGED': "The list of unconfirmed messages changed. Check it again.",
+  'command.TASK_LIMITS_NOT_ACTIVE': "Loop protection limits can only be edited for the active unfinished task.",
   'command.SQLITE_BUSY': "The database is busy.",
   'task.reason.natural_event_not_observed': "The saved state was checked. Waiting for a quota or dependency event. No action needed.",
   'task.reason.natural_event_review_ready': "A quota or dependency update is ready for review.",

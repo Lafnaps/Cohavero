@@ -599,9 +599,9 @@ test('Stage 0 2A: readWorkUsageBatch preserves multi-root aggregation, strict ro
 
   const out = readWorkUsageBatch(f.store, [r2, r1, r1ChildDone]);
   assert.deepEqual(out, [
-    {openTasks: 0, createdLastMinute: 0, dispatches: 0, stages: 0, repeated: 0, failures: 0},
-    {openTasks: 2, createdLastMinute: 2, dispatches: 7, stages: 1, repeated: 1, failures: 2},
-    {openTasks: 2, createdLastMinute: 2, dispatches: 7, stages: 0, repeated: 0, failures: 0},
+    {depth: 0, openTasks: 0, createdLastMinute: 0, dispatches: 0, stages: 0, repeated: 0, failures: 0},
+    {depth: 0, openTasks: 2, createdLastMinute: 2, dispatches: 7, stages: 1, repeated: 1, failures: 2},
+    {depth: 0, openTasks: 2, createdLastMinute: 2, dispatches: 7, stages: 0, repeated: 0, failures: 0},
   ]);
 });
 

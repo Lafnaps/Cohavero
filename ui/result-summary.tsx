@@ -1,7 +1,8 @@
-import React from "react";
+import React, {useEffect, useEffectEvent, useRef} from "react";
 import {ProgressTime} from "./chat-progress";
 import {ChatMarkdown} from "./chat-markdown";
 import {LazyDetails} from "./lazy-details";
+import {formatTaskTimeWindow} from "./task-time";
 import {
   getActiveI18n,
   useI18n,
@@ -30,7 +31,7 @@ type UserTask = {
   id: string; workId: string; title: string; number?: number;
   status: UserTaskStatus; reason: string; reasonCode?: string; authoredReason?: string;
   stepProgress?: { completed: number; total: number };
-  nextStep?: string; updatedAt: number;
+  nextStep?: string; updatedAt: number; createdAt?: number; completedAt?: number; originMessageId?: string;
   section?: "unfinished" | "deferred" | "history";
   steps?: Omit<UserTask, "steps">[];
 };
@@ -42,6 +43,7 @@ type UserTasks = {
 // Optional server projection. Never infer execution eligibility from plan/stages.
 export function readUserTasks(value: any, works: any[] = [], chatId?: string): UserTasks | null {
   const text = (v: any): v is string => typeof v === "string" && !!v.trim();
+  const timestamp = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   if (!value || value.version !== 1 || !text(value.revision) ||
     (value.chatId !== undefined && (!text(value.chatId) || chatId !== undefined && value.chatId !== chatId)) ||
     (value.activeId !== undefined && !text(value.activeId)) || !Array.isArray(value.items)) return null;
@@ -50,7 +52,9 @@ export function readUserTasks(value: any, works: any[] = [], chatId?: string): U
     (item.nextStep === undefined || typeof item.nextStep === "string") &&
     (item.number === undefined || (Number.isSafeInteger(item.number) && item.number > 0)) &&
     (item.section === undefined || ["unfinished", "deferred", "history"].includes(item.section)) &&
-    typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) && item.updatedAt >= 0;
+    timestamp(item.updatedAt) && (item.createdAt === undefined || timestamp(item.createdAt)) &&
+    (item.completedAt === undefined || timestamp(item.completedAt)) &&
+    (item.originMessageId === undefined || text(item.originMessageId));
   if (!value.items.every((item: any) => validItem(item) && (item.steps === undefined ||
     Array.isArray(item.steps) && item.steps.every((step: any) => validItem(step) &&
       step.workId === item.workId && step.steps === undefined)))) return null;
@@ -94,11 +98,43 @@ function userTaskPaused(item: Pick<UserTask, "status" | "reason" | "reasonCode">
 
 const userTaskClass = (item: Pick<UserTask, "status" | "reason" | "reasonCode">) => userTaskPaused(item) ? "paused" : item.status;
 
-/** Viewing a goal or expanding its steps never issues an execution command. */
-export function UserTaskGroups({ tasks, selectedId, onSelect, current = true }: {
-  tasks: UserTasks; selectedId?: string; onSelect?: (item: UserTask) => void; current?: boolean;
+function CompletedPagination({loaded, total, loading, onLoadMore}: {
+  loaded: number; total: number; loading: boolean; onLoadMore: () => void;
 }) {
-  const { locale, t, fmt } = useI18n();
+  const {t, fmt} = useI18n();
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const loadVisible = useEffectEvent(() => {
+    if (!loading) onLoadMore();
+  });
+  // Recheck visibility after appending a page, even if it still fits in the drawer.
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting && sentinel.isConnected) loadVisible();
+    });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [loaded]);
+  return <>
+    <div ref={sentinelRef} className="tasks-load-sentinel" aria-hidden="true" />
+    <button type="button" className="tasks-load-more" disabled={loading} onClick={() => onLoadMore()}>
+      {loading ? t("tasksDrawer.loadingMore") :
+        t("tasksDrawer.loadMoreCompleted", {remaining: fmt.number(Math.max(1, total - loaded))})}
+    </button>
+  </>;
+}
+
+/** Viewing a goal or expanding its steps never issues an execution command. */
+export function UserTaskGroups({
+  tasks, selectedId, onSelect, current = true, totalCompletedCount, hasMoreCompleted = false,
+  loadingMoreCompleted = false, onLoadMoreCompleted, hideCurrentBanner = true,
+}: {
+  tasks: UserTasks; selectedId?: string; onSelect?: (item: UserTask) => void; current?: boolean;
+  totalCompletedCount?: number; hasMoreCompleted?: boolean; loadingMoreCompleted?: boolean;
+  onLoadMoreCompleted?: () => void; hideCurrentBanner?: boolean;
+}) {
+  const { locale, t, fmt, dir } = useI18n();
   const userTaskLabel = (item: Pick<UserTask, "status" | "reason" | "reasonCode">) =>
     userTaskPaused(item) ? t("taskState.paused") : t(userTaskStateKeys[item.status]);
   const sectionOf = (item: UserTask) => item.status === "completed" || item.status === "cancelled"
@@ -107,24 +143,39 @@ export function UserTaskGroups({ tasks, selectedId, onSelect, current = true }: 
   const deferred = tasks.items.filter(item => sectionOf(item) === "deferred");
   const history = tasks.items.filter(item => sectionOf(item) === "history")
     .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+  const completedCount = Math.max(history.length, totalCompletedCount ?? history.length);
+  const remainingCompleted = totalCompletedCount !== undefined
+    ? Math.max(0, totalCompletedCount - history.length)
+    : hasMoreCompleted ? 1 : 0;
+  const rowReason = (item: UserTask) => {
+    if (sectionOf(item) !== "history") return translateTaskReason(item, locale);
+    if (item.reasonCode === "owner_task_completed" || item.reasonCode === "owner_task_cancelled") return "";
+    const reason = translateTaskReason(item, locale);
+    return reason === "Task completed." || reason === "Task cancelled." ? "" : reason;
+  };
   const title = (item: Pick<UserTask, "number" | "title">) => <>
     {item.number !== undefined && <span className="user-task-number">#{fmt.number(item.number)} </span>}
     {userTaskTitle(item)}
   </>;
   const rows = (items: UserTask[]) => <ul className="user-task-list">
     {items.map(item => {
-      const reasonText = translateTaskReason(item, locale);
+      const reasonText = rowReason(item);
+      const terminal = sectionOf(item) === "history";
+      const time = formatTaskTimeWindow(item.createdAt, terminal ? item.completedAt : undefined,
+        {fmt, t, dir, terminal}) ||
+        (terminal ? formatTaskTimeWindow(item.createdAt, undefined, {fmt, t, dir, terminal: false}) : "");
       return <li key={item.id} className={"user-task " + userTaskClass(item)}>
       <button type="button" className="user-task-select" aria-pressed={selectedId === item.id}
         disabled={!onSelect} onClick={() => onSelect?.(item)}>
         <span className="user-task-title">{title(item)}</span>
         <span className="user-task-status">{userTaskLabel(item)}</span>
       </button>
+      {time && <p className="user-task-time">{time}</p>}
       {reasonText && <p className="user-task-reason">{reasonText}</p>}
       {item.nextStep && <p className="user-task-next"><strong>{t("taskGroup.nextPrefix")}</strong>{item.nextStep}</p>}
       {!!item.steps?.length && <LazyDetails className="user-task-steps" summary={<>{t("taskGroup.stepsHeading", {count: fmt.number(item.steps.length)})}</>}>
         {() => <ul>{item.steps!.map(step => {
-          const stepReason = translateTaskReason(step, locale);
+          const stepReason = rowReason(step);
           return <li key={step.id} className={"user-task-step " + userTaskClass(step)}>
           <div className="user-task-step-heading"><strong>{title(step)}</strong>
             <span className="user-task-status">{userTaskLabel(step)}</span></div>
@@ -134,11 +185,11 @@ export function UserTaskGroups({ tasks, selectedId, onSelect, current = true }: 
       </LazyDetails>}
     </li>;})}
   </ul>;
-  const currentReason = tasks.current ? translateTaskReason(tasks.current, locale) : "";
+  const banner = current && (!hideCurrentBanner || !unfinished.length) ? tasks.current : undefined;
   return <>
-    {current && tasks.current && <section className="user-task-current" aria-label={t("taskGroup.now")}>
-      <h4>{t("taskGroup.now")}</h4><strong>{tasks.current.title}</strong>
-      <p>{currentReason || t("taskGroup.currentFallback")}</p>
+    {banner && <section className="user-task-current" aria-label={t("taskGroup.now")}>
+      <h4>{t("taskGroup.now")}</h4><strong>{banner.title}</strong>
+      <p>{translateTaskReason(banner, locale) || t("taskGroup.currentFallback")}</p>
     </section>}
     <section className="user-task-group" aria-label={t("taskGroup.unfinishedAria")}>
       <h4>{t("taskGroup.unfinishedHeading", {count: fmt.number(unfinished.length)})}</h4>
@@ -146,8 +197,16 @@ export function UserTaskGroups({ tasks, selectedId, onSelect, current = true }: 
     </section>
     {!!deferred.length && <LazyDetails className="user-task-group user-task-deferred"
       summary={<>{t("taskGroup.deferredHeading", {count: fmt.number(deferred.length)})}</>}>{() => rows(deferred)}</LazyDetails>}
-    {!!history.length && <LazyDetails className="user-task-group user-task-history"
-      summary={<>{t("taskGroup.completedHeading", {count: fmt.number(history.length)})}</>}>{() => rows(history)}</LazyDetails>}
+    {(completedCount > 0 || history.length > 0 || hasMoreCompleted) &&
+      <LazyDetails className="user-task-group user-task-history"
+        summary={t("taskGroup.completedHeading", {count: fmt.number(completedCount)})}>
+        {() => <>
+          {rows(history)}
+          {hasMoreCompleted && onLoadMoreCompleted && remainingCompleted > 0 &&
+            <CompletedPagination loaded={history.length} total={completedCount}
+              loading={loadingMoreCompleted} onLoadMore={onLoadMoreCompleted} />}
+        </>}
+      </LazyDetails>}
   </>;
 }
 

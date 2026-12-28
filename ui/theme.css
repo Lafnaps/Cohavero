@@ -3914,6 +3914,29 @@ pre {
 [dir="rtl"] .rtl-flip {
   transform: scaleX(-1);
 }
+.folded-progress-expanded {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  border: 1px solid #8cb6e030;
+  background: rgba(138, 182, 224, 0.1);
+  color: var(--ink);
+  cursor: pointer;
+}
+.folded-progress-expanded:hover {
+  background: rgba(138, 182, 224, 0.18);
+}
+.message-jump-highlight {
+  outline: 2px solid var(--accent, #83bccc);
+  outline-offset: 2px;
+  border-radius: 10px;
+  box-shadow: 0 0 0 4px rgba(131, 188, 204, 0.2);
+  transition: outline-color 400ms ease, box-shadow 400ms ease;
+}
 .i18n-switcher {
   display: inline-flex;
   align-items: center;

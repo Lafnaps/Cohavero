@@ -16,7 +16,7 @@ const source = (name: string) => fs.readFileSync(new URL('../src/' + name + '.ts
 test('code registry covers source contracts, not only total counts', () => {
   const commands = source('command-errors').split('export type CommandRejectCode')[1].split(';')[0];
   const codes = [...commands.matchAll(/['"](\w+)['"]/g)].map(m => m[1]);
-  assert.equal(new Set(codes).size, 27);
+  assert.equal(new Set(codes).size, 28);
   for (const code of codes) assert.ok(isServerMessageKey('command.' + code), code);
   const reasons = source('owner-task-list').split('const reasonText')[1].split('};')[0];
   const values = [...reasons.matchAll(/^\s*(\w+)\s*:\s*['"]/gm)].map(m => m[1]);
