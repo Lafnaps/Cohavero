@@ -1086,6 +1086,9 @@ export async function handleManagerInternalRoute(
                   label: data.label,
                   goal: data.goal,
                   prompt: data.prompt,
+                  role: data.role,
+                  env: data.env,
+                  checkWhitespace: data.checkWhitespace,
                   engine: data.engine,
                   profile: data.profile,
                   model: data.model,
@@ -1102,6 +1105,7 @@ export async function handleManagerInternalRoute(
                   kbRefs: data.kbRefs,
                   timeoutSeconds: data.timeoutSeconds,
                   idleTimeoutSeconds: data.idleTimeoutSeconds,
+                  toolIdleTimeoutSeconds: data.toolIdleTimeoutSeconds,
                 },
               ],
             }

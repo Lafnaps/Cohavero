@@ -3,6 +3,13 @@ import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import type {Engine} from './types.ts';
 import {redactAuditSecrets} from './sidecar-audit-schema.ts';
+import type {HostWhitespaceCheckResult} from './worker-pool-git.ts';
+import {
+  validateWorkerEnvMap,
+  validateWorkerRole,
+  type ResolvedWorkerConfigSnapshot,
+  type WorkerRole,
+} from './worker-pool-defaults.ts';
 
 export const DEFAULT_WSL_CODEX_PATH = '/usr/local/bin/codex';
 
@@ -79,7 +86,13 @@ export interface WorkerLiveTelemetry {
   tokens: number | null;
 }
 
-export interface StartWorkerItemRequest extends WorkerContextInput {
+interface WorkerRequestDefaults {
+  role?: WorkerRole;
+  env?: Record<string, string>;
+  checkWhitespace?: boolean;
+}
+
+export interface StartWorkerItemRequest extends WorkerContextInput, WorkerRequestDefaults {
   linkIgnoredDirs?: string[];
   wslDistro?: string;
   verifyTimeoutSeconds?: number;
@@ -97,9 +110,10 @@ export interface StartWorkerItemRequest extends WorkerContextInput {
   verifyCommand?: string;
   timeoutSeconds?: number;
   idleTimeoutSeconds?: number;
+  toolIdleTimeoutSeconds?: number;
 }
 
-export interface StartWorkersBatchRequest {
+export interface StartWorkersBatchRequest extends WorkerRequestDefaults {
   linkIgnoredDirs?: string[];
   wslDistro?: string;
   key?: string;
@@ -120,7 +134,18 @@ export interface WorkerVerifyResult {
   stderr: string;
 }
 
+export interface WorkerRevisionVerification {
+  requestedRef: string;
+  resolvedSha: string;
+  actualSha: string | null;
+  verified: boolean;
+}
+
 export interface WorkerRunRecord {
+  role?: WorkerRole | null;
+  revision?: WorkerRevisionVerification | null;
+  resolvedConfig?: ResolvedWorkerConfigSnapshot | null;
+  whitespaceCheck?: HostWhitespaceCheckResult | null;
   id: string;
   batchId: string;
   conversationId: string;
@@ -176,6 +201,11 @@ export interface WorkerBatchRecord {
 }
 
 export interface WorkerCardItemSummary {
+  role?: WorkerRole | null;
+  revision?: WorkerRevisionVerification | null;
+  resolvedConfig?: Pick<ResolvedWorkerConfigSnapshot,
+    'role' | 'wslDistro' | 'checkWhitespace' | 'timeoutSeconds' | 'idleTimeoutSeconds' | 'toolIdleTimeoutSeconds' | 'envKeys'> | null;
+  whitespaceOk?: boolean | null;
   telemetry?: WorkerLiveTelemetry | null;
   workerId: string;
   label: string;
@@ -409,9 +439,22 @@ export function installWorkerPoolSchema(db: DatabaseSync): void {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name = 'learned_pitfalls_json'").get()) {
     db.exec("ALTER TABLE worker_runs ADD COLUMN learned_pitfalls_json TEXT NOT NULL DEFAULT '[]'");
   }
+  for (const column of ['revision_json', 'resolved_config_json', 'whitespace_check_json']) {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name = ?").get(column)) {
+      db.exec(`ALTER TABLE worker_runs ADD COLUMN ${column} TEXT`);
+    }
+  }
 }
 
-export interface NormalizedWorkerItemRequest extends WorkerContextInput {
+export interface NormalizedWorkerItemRequest extends WorkerContextInput, WorkerRequestDefaults {
+  baseRefExplicit: boolean;
+  linkIgnoredDirsExplicit: boolean;
+  wslDistroExplicit: boolean;
+  engineExplicit: boolean;
+  profileExplicit: boolean;
+  modelExplicit: boolean;
+  effortExplicit: boolean;
+  idleTimeoutSecondsExplicit: boolean;
   linkIgnoredDirs?: string[];
   wslDistro?: string;
   verifyTimeoutSeconds?: number;
@@ -430,9 +473,12 @@ export interface NormalizedWorkerItemRequest extends WorkerContextInput {
   timeoutSeconds: number;
   timeoutSecondsExplicit: boolean;
   idleTimeoutSeconds?: number;
+  toolIdleTimeoutSeconds?: number;
 }
 
-export interface NormalizedWorkersBatchRequest {
+export interface NormalizedWorkersBatchRequest extends WorkerRequestDefaults {
+  baseRefExplicit: boolean;
+  linkIgnoredDirsExplicit: boolean;
   linkIgnoredDirs?: string[];
   wslDistro?: string;
   intentKey: string;
@@ -441,6 +487,22 @@ export interface NormalizedWorkersBatchRequest {
   workdir: string;
   baseRef: string;
   workers: NormalizedWorkerItemRequest[];
+}
+
+// Defaults also uses the schema constants. Only invoke its validators at request time.
+function normalizeRequestDefaults(raw: WorkerRequestDefaults, label: string): WorkerRequestDefaults {
+  const role = validateWorkerRole(raw.role, label + '.role');
+  const env = validateWorkerEnvMap(raw.env, label + '.env');
+  const {checkWhitespace} = raw;
+  if (checkWhitespace !== undefined && typeof checkWhitespace !== 'boolean') {
+    throw Object.assign(new Error(label + '.checkWhitespace must be boolean'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+  }
+  return {
+    ...(role !== undefined && {role}),
+    // Key order in an environment map has no effect on a retry.
+    ...(env !== undefined && {env: Object.fromEntries(Object.keys(env).sort().map(key => [key, env[key]]))}),
+    ...(checkWhitespace !== undefined && {checkWhitespace}),
+  };
 }
 
 function sanitizeLabel(raw: unknown, index: number): string {
@@ -501,6 +563,7 @@ export function normalizeStartWorkersRequest(
       {status: 400, code: 'WORKER_REQUEST_INVALID'},
     );
   }
+  const batchDefaults = normalizeRequestDefaults(raw, 'batch');
   const batchLinks = parseWorktreeLinkDirs(raw.linkIgnoredDirs);
   const batchDistro = parseDistro(raw.wslDistro);
   const wakeOn: WorkerWakeMode = raw.wakeOn === undefined ? 'all' : raw.wakeOn;
@@ -628,6 +691,15 @@ export function normalizeStartWorkersRequest(
       });
     }
 
+    const toolIdleTimeout = item.toolIdleTimeoutSeconds;
+    if (toolIdleTimeout !== undefined && (!Number.isSafeInteger(toolIdleTimeout) ||
+        toolIdleTimeout < MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS || toolIdleTimeout > MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS)) {
+      const range = `${MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS} and ${MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS}`;
+      throw Object.assign(new Error(`workers[${idx}].toolIdleTimeoutSeconds must be an integer between ${range}`), {
+        status: 400, code: 'WORKER_REQUEST_INVALID',
+      });
+    }
+
     let timeoutSeconds = defaultTimeoutSeconds;
     let timeoutSecondsExplicit = false;
     if (item.timeoutSeconds !== undefined) {
@@ -650,6 +722,15 @@ export function normalizeStartWorkersRequest(
 
     return {
       ...normalizeWorkerContext(item),
+      ...normalizeRequestDefaults(item, `workers[${idx}]`),
+      baseRefExplicit: item.baseRef !== undefined || raw.baseRef !== undefined,
+      linkIgnoredDirsExplicit: item.linkIgnoredDirs !== undefined,
+      wslDistroExplicit: item.wslDistro !== undefined,
+      engineExplicit: item.engine !== undefined,
+      profileExplicit: item.profile !== undefined,
+      modelExplicit: item.model !== undefined,
+      effortExplicit: item.effort !== undefined,
+      idleTimeoutSecondsExplicit: idleTimeout !== undefined,
       label: sanitizeLabel(item.label, idx),
       goal,
       prompt,
@@ -662,10 +743,11 @@ export function normalizeStartWorkersRequest(
       baseRef,
       allowedPaths,
       verifyCommand,
-      ...(linkIgnoredDirs.length && {linkIgnoredDirs}),
+      ...((linkIgnoredDirs.length || item.linkIgnoredDirs !== undefined) && {linkIgnoredDirs}),
       ...(wslDistro && {wslDistro}),
       ...(verifyTimeout !== undefined && {verifyTimeoutSeconds: verifyTimeout}),
       ...(idleTimeout !== undefined && {idleTimeoutSeconds: idleTimeout}),
+      ...(toolIdleTimeout !== undefined && {toolIdleTimeoutSeconds: toolIdleTimeout}),
       timeoutSeconds,
       timeoutSecondsExplicit,
     };
@@ -686,6 +768,7 @@ export function normalizeStartWorkersRequest(
     wakeOn,
     workdir: batchWorkdir,
     baseRef: batchBaseRef,
+    ...batchDefaults,
     workers: workers.map((w) => ({
       label: w.label,
       goal: w.goal,
@@ -705,6 +788,10 @@ export function normalizeStartWorkersRequest(
       idleTimeoutSeconds: w.idleTimeoutSeconds,
       ...normalizeWorkerContext(w),
       timeoutSeconds: w.timeoutSecondsExplicit ? w.timeoutSeconds : null,
+      ...(w.role !== undefined && {role: w.role}),
+      ...(w.env !== undefined && {env: w.env}),
+      ...(w.checkWhitespace !== undefined && {checkWhitespace: w.checkWhitespace}),
+      ...(w.toolIdleTimeoutSeconds !== undefined && {toolIdleTimeoutSeconds: w.toolIdleTimeoutSeconds}),
     })),
   };
   const requestHash = createHash('sha256').update(JSON.stringify(hashPayload), 'utf8').digest('hex');
@@ -712,7 +799,10 @@ export function normalizeStartWorkersRequest(
   return {
     intentKey,
     requestHash,
-    ...(batchLinks.length && {linkIgnoredDirs: batchLinks}),
+    ...batchDefaults,
+    baseRefExplicit: raw.baseRef !== undefined,
+    linkIgnoredDirsExplicit: raw.linkIgnoredDirs !== undefined,
+    ...(raw.linkIgnoredDirs !== undefined && {linkIgnoredDirs: batchLinks}),
     ...(batchDistro && {wslDistro: batchDistro}),
     wakeOn,
     workdir: batchWorkdir,
@@ -729,8 +819,10 @@ export function computeLegacyWorkerBatchHash(
   normalized: NormalizedWorkersBatchRequest,
   storedTimeouts: readonly number[],
 ): string | null {
-  if (normalized.workers.some(w => w.linkIgnoredDirs?.length || w.wslDistro ||
-      w.verifyTimeoutSeconds !== undefined || w.idleTimeoutSeconds !== undefined)) return null;
+  const hasDefaults = (w: WorkerRequestDefaults) =>
+    w.role !== undefined || w.env !== undefined || w.checkWhitespace !== undefined;
+  if (hasDefaults(normalized) || normalized.workers.some(w => hasDefaults(w) || w.linkIgnoredDirs?.length || w.wslDistro ||
+      w.verifyTimeoutSeconds !== undefined || w.idleTimeoutSeconds !== undefined || w.toolIdleTimeoutSeconds !== undefined)) return null;
   if (storedTimeouts.length !== normalized.workers.length) return null;
   const legacyWorkers = normalized.workers.map((w, idx) => ({
     label: w.label,
@@ -819,6 +911,18 @@ export function buildWorkerBatchCardSummary(
     cancelled: counts.cancelled,
     workers: workers.map((w) => ({
       workerId: w.id,
+      role: w.role ?? null,
+      revision: w.revision ?? null,
+      resolvedConfig: w.resolvedConfig ? {
+        role: w.resolvedConfig.role,
+        wslDistro: w.resolvedConfig.wslDistro,
+        checkWhitespace: w.resolvedConfig.checkWhitespace,
+        timeoutSeconds: w.resolvedConfig.timeoutSeconds,
+        idleTimeoutSeconds: w.resolvedConfig.idleTimeoutSeconds,
+        toolIdleTimeoutSeconds: w.resolvedConfig.toolIdleTimeoutSeconds,
+        envKeys: w.resolvedConfig.envKeys,
+      } : null,
+      whitespaceOk: w.whitespaceCheck?.ok ?? null,
       label: w.label,
       workspace: w.workspaceMode,
       status: w.status,

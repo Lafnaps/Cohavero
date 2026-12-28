@@ -24,6 +24,15 @@ const checkItemSchema = {
   required: ["text", "status"],
   additionalProperties: false,
 };
+const workerDefaults = {
+  role: { type: "string", enum: ["code", "audit", "arch"], description: "Select the worker role and its configured defaults." },
+  env: { type: "object", additionalProperties: { type: "string" }, description: "Non-sensitive environment variables for the worker and verification command." },
+  checkWhitespace: { type: "boolean", description: "Run the host whitespace and line-ending check before committing worktree changes." },
+};
+const workerOptions = {
+  ...workerDefaults,
+  toolIdleTimeoutSeconds: { type: "integer", minimum: 60, maximum: 1800, description: "Inactivity timeout while a worker tool is running." },
+};
 const tools = [
   {
     name: "update_task",
@@ -220,10 +229,11 @@ const tools = [
       properties: {
         key: { type: "string", minLength: 3, maxLength: 128, description: "Required stable idempotency key (3-128 chars, e.g. 'wave-1'); reuse the same key on retry within the same task." },
         wakeOn: { type: "string", enum: ["all", "each"], description: "Wake policy: 'all' (default, one consolidated wake after all workers finish) or 'each' (incremental wake per worker)." },
+        ...workerDefaults,
         linkIgnoredDirs: { type: "array", maxItems: 8, uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$" }, description: "Host-approved ignored dependency directories for native worktrees. Read only. Set this to [] on a worker to clear the batch default." },
         wslDistro: { type: "string", pattern: "^[A-Za-z0-9._-]{1,64}$", description: "Default allowed WSL distribution for Codex workers on Windows." },
         workdir: { type: "string", description: "Optional default absolute path to the repository directory for all workers in the batch." },
-        baseRef: { type: "string", description: "Optional default git base ref (default 'HEAD') for worktree workers." },
+        baseRef: { type: "string", description: "Git revision for worker checkouts, including detached read-only checkouts. Defaults to HEAD in Git repositories." },
         workers: {
           type: "array",
           minItems: 1,
@@ -233,6 +243,7 @@ const tools = [
             properties: {
               label: { type: "string", description: "Short human label for this worker (e.g. 'parser-fix')." },
               goal: { type: "string", description: "Clear task goal for this worker." },
+              ...workerOptions,
               prompt: { type: "string", description: "Optional detailed implementation instructions." },
               engine: { type: "string", enum: ["auto", "codex", "gemini", "claude"], description: "Optional target engine (default 'auto')." },
               profile: { type: "string", description: "Optional allowlisted profile ID or 'auto' (default 'auto')." },
@@ -270,6 +281,7 @@ const tools = [
         key: { type: "string", minLength: 3, maxLength: 128, description: "Required stable idempotency key (3-128 chars); reuse on retry within the same task." },
         label: { type: "string", description: "Short human label for this worker." },
         goal: { type: "string", description: "Clear task goal for this worker." },
+        ...workerOptions,
         prompt: { type: "string", description: "Optional detailed instructions." },
         engine: { type: "string", enum: ["auto", "codex", "gemini", "claude"] },
         profile: { type: "string" },

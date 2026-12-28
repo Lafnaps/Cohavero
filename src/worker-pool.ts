@@ -1,4 +1,5 @@
 import {assertWslAllowed} from './worker-pool-wsl.ts';
+import {resolveInheritedWorkerConfig, type ResolvedWorkerConfigSnapshot} from './worker-pool-defaults.ts';
 import {workerScratchBases, trackChildScratch} from './ephemeral-scratch.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
 import fs from 'node:fs';
@@ -32,8 +33,6 @@ import {assertNoReparseInChain, isWithinStorageRoot} from './storage-routing.ts'
 import {
   buildWorkerBatchCardSummary,
   DEFAULT_WORKER_TIMEOUT_SECONDS,
-  DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
-  DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   deriveBatchStatus,
   installWorkerPoolSchema,
   isTerminalWorkerStatus,
@@ -52,6 +51,7 @@ import {
   type WorkerBatchRecord,
   type WorkerBatchStatus,
   type WorkerLiveTelemetry,
+  type WorkerRevisionVerification,
   type WorkerRunRecord,
   type WorkerRunStatus,
   type WorkerVerifyResult,
@@ -68,6 +68,7 @@ import {
 } from './worker-pool-scheduler.ts';
 import {
   commitVerifiedWorktreeChanges,
+  createReadOnlyDetachedWorktree,
   createWorkerWorktree,
   inspectWorktreeChanges,
   killWorkerProcessTree,
@@ -75,7 +76,10 @@ import {
   removeWorkerWorktree,
   resolveGitBaseCommit,
   resolveGitRepoRoot,
+  runHostWhitespaceCheck,
   runWorkerVerifyCommand,
+  verifyReadOnlyWorktreeIntegrity,
+  type HostWhitespaceCheckResult,
   type RemoveWorkerWorktreeResult,
 } from './worker-pool-git.ts';
 import {
@@ -120,6 +124,9 @@ export interface WorkerPoolDeps {
   platform?: NodeJS.Platform;
   execWorker?: WorkerEngineExecutor;
   verifyRunner?: typeof runWorkerVerifyCommand;
+  createReadOnlyWorktree?: typeof createReadOnlyDetachedWorktree;
+  verifyReadOnlyIntegrity?: typeof verifyReadOnlyWorktreeIntegrity;
+  hostWhitespaceCheck?: typeof runHostWhitespaceCheck;
   createWorktree?: typeof createWorkerWorktree;
   removeWorktree?: typeof removeWorkerWorktree;
   timeoutMs?: number;
@@ -127,6 +134,7 @@ export interface WorkerPoolDeps {
 }
 
 interface ActiveWorkerRuntime {
+  readOnlyCheckout?: ReturnType<typeof createReadOnlyDetachedWorktree>;
   telemetry: WorkerLiveTelemetry | null;
   lastTelemetryNotifyAt: number;
   workerId: string;
@@ -148,18 +156,24 @@ interface ActiveWorkerRuntime {
   promise: Promise<void>;
 }
 
-interface QueuedWorkerItem {
+interface PreparedWorkerItem {
+  baseWorkdir: string;
+  repoRoot: string | null;
+  baseSha: string | null;
+  revision: WorkerRevisionVerification | null;
+  resolvedConfig: ResolvedWorkerConfigSnapshot;
+  resolvedEnv: Record<string, string>;
+  normalized: Omit<NormalizedWorkerItemRequest, 'env'>;
+  contextEngines?: ReadonlySet<Engine>;
+}
+
+interface QueuedWorkerItem extends PreparedWorkerItem {
   workerId: string;
   batchId: string;
   conversationId: string;
   taskId: string;
   stopRevision: string | null;
-  baseWorkdir: string;
   branchName: string | null;
-  repoRoot: string | null;
-  baseSha: string | null;
-  normalized: NormalizedWorkerItemRequest;
-  contextEngines?: ReadonlySet<Engine>;
 }
 
 interface PendingWorkerFinalization {
@@ -179,6 +193,8 @@ interface PendingWorkerFinalization {
   scopeViolations: string[];
   diffStat: string;
   verifyResult: WorkerVerifyResult | null;
+  revision: WorkerRevisionVerification | null;
+  whitespaceCheck: HostWhitespaceCheckResult | null;
   summary: string;
   learnedPitfalls: string[];
   errorMessage: string | null;
@@ -236,12 +252,14 @@ function rowToWorker(row: any): WorkerRunRecord {
       return [];
     }
   };
-  let verifyResult: WorkerVerifyResult | null = null;
-  if (row.verify_result_json) {
+  const parseResult = <T>(raw: string | null): T | null => {
     try {
-      verifyResult = JSON.parse(row.verify_result_json);
-    } catch {}
-  }
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  };
+  const resolvedConfig = parseResult<ResolvedWorkerConfigSnapshot>(row.resolved_config_json);
   let request: StartWorkerItemRequest = {goal: ''};
   try {
     request = JSON.parse(row.request_json);
@@ -269,7 +287,11 @@ function rowToWorker(row: any): WorkerRunRecord {
     scopeViolations: parseArr(row.scope_violations_json),
     diffStat: String(row.diff_stat || ''),
     verifyCommand: row.verify_command ?? null,
-    verifyResult,
+    verifyResult: parseResult<WorkerVerifyResult>(row.verify_result_json),
+    role: resolvedConfig?.role ?? null,
+    resolvedConfig,
+    revision: parseResult<WorkerRevisionVerification>(row.revision_json),
+    whitespaceCheck: parseResult<HostWhitespaceCheckResult>(row.whitespace_check_json),
     summary: String(row.summary || ''),
     learnedPitfalls: JSON.parse(String(row.learned_pitfalls_json || '[]')),
     errorMessage: row.error_message ?? null,
@@ -283,6 +305,14 @@ function rowToWorker(row: any): WorkerRunRecord {
 
 function cardFallbackText(card: WorkerBatchCardSummary): string {
   return `Worker batch (${card.completed}/${card.total} completed, status=${card.status})`;
+}
+
+// Workers and verification tools can echo their environment in otherwise ordinary diagnostics.
+function workerOutputRedactor(env: Record<string, string>) {
+  const values = [...new Set(Object.values(env).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!values.length) return (text: string) => text;
+  const pattern = new RegExp(values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+  return (text: string) => text.replace(pattern, '[REDACTED]');
 }
 
 function buildWorkerPrompt(item: NormalizedWorkerItemRequest, workspaceMode: WorkerWorkspaceMode): string {
@@ -332,6 +362,10 @@ function serializePublicWorker(w: WorkerRunRecord) {
     workerId: w.id,
     batchId: w.batchId,
     label: w.label,
+    role: w.role ?? null,
+    revision: w.revision ?? null,
+    resolvedConfig: w.resolvedConfig ?? null,
+    whitespaceCheck: w.whitespaceCheck ?? null,
     workspace: w.workspaceMode,
     status: w.status,
     engine: w.engine,
@@ -378,6 +412,9 @@ function buildWakeText(batch: WorkerBatchRecord, workers: readonly WorkerRunReco
     const profilePart = [w.engine, w.profile, w.model].filter(Boolean).join('/');
     lines.push(
       `- [${w.status}] ${w.label} (workerId=${w.id}${profilePart ? `, ${profilePart}` : ''})`,
+      ...(w.role ? [`  role: ${w.role}`] : []),
+      ...(w.revision ? [`  revision: ${w.revision.requestedRef} -> ${w.revision.resolvedSha} (verified=${w.revision.verified})`] : []),
+      ...(w.whitespaceCheck ? [`  host whitespace: ${w.whitespaceCheck.ok ? 'passed' : 'failed'} (${w.whitespaceCheck.durationMs}ms)`] : []),
       ...(w.branchName ? [`  branch: ${w.branchName}${w.commitSha ? ` (${w.commitSha.slice(0, 12)})` : ''}`] : []),
       ...(w.changedFiles.length ? [`  changedFiles (${w.changedFiles.length}): ${w.changedFiles.slice(0, 20).join(', ')}`] : []),
       ...(w.scopeViolations.length ? [`  scopeViolations: ${w.scopeViolations.join(', ')}`] : []),
@@ -843,27 +880,62 @@ export class WorkerPoolService {
     }
 
     const stopRevisionBeforeAsync = this.getStopRevision(chat);
+    const projectId = chat.project || `personal:${chat.id}`;
     const allProfiles = this.deps.allProfiles();
     const sameProjectCwds = this.deps.store
       .conversations()
       .filter((c) => c.project && c.project === chat.project && c.cwd)
       .map((c) => c.cwd);
 
-    // Validate EVERY worker upfront (profile allowlist + scoped workdir + git repo/baseRef for worktree mode)
-    const preparedWorkers: Array<{
-      normalized: NormalizedWorkerItemRequest;
-      contextEngines?: ReadonlySet<Engine>;
-      effectiveWorkdir: string;
-      repoRoot: string | null;
-      baseSha: string | null;
-    }> = [];
+    // Validate the effective settings for the entire batch before reserving its key.
+    const preparedWorkers: PreparedWorkerItem[] = [];
 
     for (const item of normalized.workers) {
+      const {env, ...request} = item;
+      const {snapshot, env: resolvedEnv, role, ...effective} = resolveInheritedWorkerConfig({
+        poolCfg,
+        projectId,
+        batch: {
+          role: normalized.role,
+          wslDistro: normalized.wslDistro,
+          linkIgnoredDirs: normalized.linkIgnoredDirsExplicit ? normalized.linkIgnoredDirs : undefined,
+          checkWhitespace: normalized.checkWhitespace,
+          env: normalized.env,
+        },
+        task: {
+          workspace: item.workspace,
+          role: item.role,
+          engine: item.engineExplicit ? item.engine : undefined,
+          profile: item.profileExplicit ? item.profile : undefined,
+          model: item.modelExplicit ? item.model : undefined,
+          effort: item.effortExplicit ? item.effort : undefined,
+          wslDistro: item.wslDistroExplicit ? item.wslDistro : undefined,
+          linkIgnoredDirs: item.linkIgnoredDirsExplicit ? item.linkIgnoredDirs : undefined,
+          checkWhitespace: item.checkWhitespace,
+          timeoutSeconds: item.timeoutSecondsExplicit ? item.timeoutSeconds : undefined,
+          idleTimeoutSeconds: item.idleTimeoutSecondsExplicit ? item.idleTimeoutSeconds : undefined,
+          toolIdleTimeoutSeconds: item.toolIdleTimeoutSeconds,
+          env,
+        },
+      });
+      if (effective.linkIgnoredDirs.length && item.workspace !== 'worktree') {
+        throw Object.assign(new Error('linkIgnoredDirs requires a worktree'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+      }
+      if (effective.linkIgnoredDirs.length && effective.wslDistro) {
+        throw Object.assign(new Error('linkIgnoredDirs cannot be combined with wslDistro'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+      }
+      assertLinksAllowed(effective.linkIgnoredDirs, poolCfg.allowedWorktreeLinkDirs, this.deps.platform);
+      if (effective.wslDistro) {
+        checkWsl(effective.wslDistro);
+        if (effective.engine !== 'auto' && effective.engine !== 'codex') {
+          throw Object.assign(new Error('WSL workers require Codex'), {status: 400, code: 'WORKER_REQUEST_INVALID'});
+        }
+      }
       const elig = validateWorkerPoolRequestEligibility({
         cfg: this.deps.cfg,
         allProfiles,
-        requestedEngine: item.wslDistro ? 'codex' : item.engine,
-        requestedProfile: item.profile,
+        requestedEngine: effective.wslDistro ? 'codex' : effective.engine,
+        requestedProfile: effective.profile,
       });
       if (!elig.ok) {
         throw Object.assign(new Error(elig.reason), {status: elig.status, code: elig.code});
@@ -877,7 +949,7 @@ export class WorkerPoolService {
         let rejection: unknown;
         for (const engine of elig.engines) {
           try {
-            collectWorkerContext(this.deps.cfg, chat, engine, item);
+            collectWorkerContext(this.deps.cfg, chat, engine, request);
             contextEngines.add(engine);
           } catch (error: any) {
             if (error?.code !== 'INVALID_WORKER_CONTEXT') throw error;
@@ -898,13 +970,21 @@ export class WorkerPoolService {
       });
 
       let repoRoot: string | null = null;
-      let baseSha: string | null = null;
-      if (item.workspace === 'worktree') {
+      try {
         repoRoot = await resolveGitRepoRoot(effectiveWorkdir);
-        baseSha = await resolveGitBaseCommit(repoRoot, item.baseRef);
+      } catch (error: any) {
+        if (item.workspace !== 'read_only' || item.baseRefExplicit || error?.code !== 'WORKER_GIT_REPO_REQUIRED') throw error;
       }
-
-      preparedWorkers.push({normalized: item, effectiveWorkdir, repoRoot, baseSha, contextEngines});
+      // Once Git is detected, even an implicit HEAD must resolve to a commit.
+      const baseSha = repoRoot ? await resolveGitBaseCommit(repoRoot, item.baseRef) : null;
+      preparedWorkers.push({
+        normalized: {...request, ...effective, role: role ?? undefined},
+        baseWorkdir: effectiveWorkdir, repoRoot, baseSha, contextEngines,
+        resolvedConfig: snapshot, resolvedEnv,
+        revision: item.workspace === 'read_only' && baseSha
+          ? {requestedRef: item.baseRef, resolvedSha: baseSha, actualSha: null, verified: false}
+          : null,
+      });
     }
 
     const batchId = randomUUID();
@@ -954,7 +1034,11 @@ export class WorkerPoolService {
       }
 
       const ownerInputId = latestOwnerInstructionId(this.deps.store, freshChat.id, initialTaskId);
-      const projectId = freshChat.project || `personal:${freshChat.id}`;
+      if ((freshChat.project || `personal:${freshChat.id}`) !== projectId) {
+        throw Object.assign(new Error('Project changed before worker batch could be committed.'), {
+          status: 409, code: 'STALE_CALLER_TURN',
+        });
+      }
       const workerRecords: WorkerRunRecord[] = preparedWorkers.map((pw) => {
         const workerId = randomUUID();
         // P1-07: Longer 16-hex-char identifier reduces branch collision risk to negligible levels.
@@ -967,7 +1051,11 @@ export class WorkerPoolService {
           taskId: initialTaskId,
           label: pw.normalized.label,
           workspaceMode: pw.normalized.workspace,
-          baseWorkdir: pw.effectiveWorkdir,
+          baseWorkdir: pw.baseWorkdir,
+          role: pw.resolvedConfig.role,
+          resolvedConfig: pw.resolvedConfig,
+          revision: pw.revision,
+          whitespaceCheck: null,
           worktreePath: null,
           branchName: pw.normalized.workspace === 'worktree' ? `worker/${branchSlug}` : null,
           baseRef: pw.baseSha || pw.normalized.baseRef,
@@ -989,6 +1077,7 @@ export class WorkerPoolService {
           request: {
             label: pw.normalized.label,
             goal: pw.normalized.goal,
+            ...(pw.normalized.role && {role: pw.normalized.role}),
             ...(pw.normalized.skills ? {skills: pw.normalized.skills} : {}),
             ...(pw.normalized.kbRefs ? {kbRefs: pw.normalized.kbRefs} : {}),
             ...(pw.normalized.prompt ? {prompt: pw.normalized.prompt} : {}),
@@ -1001,10 +1090,12 @@ export class WorkerPoolService {
             baseRef: pw.normalized.baseRef,
             ...(pw.normalized.allowedPaths.length ? {allowedPaths: pw.normalized.allowedPaths} : {}),
             ...(pw.normalized.verifyCommand ? {verifyCommand: pw.normalized.verifyCommand} : {}),
-            ...(pw.normalized.linkIgnoredDirs && {linkIgnoredDirs: pw.normalized.linkIgnoredDirs}),
+            ...(pw.normalized.linkIgnoredDirs?.length && {linkIgnoredDirs: pw.normalized.linkIgnoredDirs}),
             ...(pw.normalized.wslDistro && {wslDistro: pw.normalized.wslDistro}),
             ...(pw.normalized.verifyTimeoutSeconds && {verifyTimeoutSeconds: pw.normalized.verifyTimeoutSeconds}),
-            ...(pw.normalized.idleTimeoutSeconds !== undefined && {idleTimeoutSeconds: pw.normalized.idleTimeoutSeconds}),
+            checkWhitespace: pw.normalized.checkWhitespace,
+            idleTimeoutSeconds: pw.normalized.idleTimeoutSeconds,
+            toolIdleTimeoutSeconds: pw.normalized.toolIdleTimeoutSeconds,
             timeoutSeconds: pw.normalized.timeoutSeconds,
           },
           createdAt,
@@ -1087,8 +1178,8 @@ export class WorkerPoolService {
             engine, profile, model, effort, status,
             allowed_paths_json, changed_files_json, scope_violations_json, diff_stat,
             verify_command, verify_result_json, summary, error_message, transcript_attachment_id,
-            request_json, created_at, started_at, finished_at
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            request_json, created_at, started_at, finished_at, resolved_config_json, revision_json
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         );
 
         for (const w of workerRecords) {
@@ -1123,6 +1214,8 @@ export class WorkerPoolService {
             w.createdAt,
             null,
             null,
+            JSON.stringify(w.resolvedConfig),
+            w.revision ? JSON.stringify(w.revision) : null,
           );
         }
 
@@ -1158,17 +1251,13 @@ export class WorkerPoolService {
     const batchRecord = committedBatch!;
     for (let i = 0; i < committedWorkers.length; i++) {
       this.queue.push({
+        ...preparedWorkers[i],
         workerId: committedWorkers[i].id,
         batchId: batchRecord.id,
         conversationId: chat.id,
         taskId: initialTaskId,
         stopRevision: batchRecord.stopRevision,
-        baseWorkdir: committedWorkers[i].baseWorkdir,
         branchName: committedWorkers[i].branchName,
-        repoRoot: preparedWorkers[i].repoRoot,
-        baseSha: preparedWorkers[i].baseSha,
-        normalized: preparedWorkers[i].normalized,
-        contextEngines: preparedWorkers[i].contextEngines,
       });
     }
 
@@ -1179,6 +1268,12 @@ export class WorkerPoolService {
     });
     this.drainQueue();
     this.deps.notify(chat.id, true);
+
+    // Keep the existing read-only launch boundary: immediately dispatched readers
+    // have a working directory when startBatch returns. Never wait for queued
+    // workers, spawn jitter, or execution. Checkout errors finalize in executeWorker.
+    const checkouts = committedWorkers.map(w => this.active.get(w.id)?.readOnlyCheckout).filter(Boolean);
+    if (checkouts.length) await Promise.allSettled(checkouts);
 
     return {
       batch: this.getBatch(batchRecord.id, chat.id) ?? batchRecord,
@@ -1413,7 +1508,11 @@ export class WorkerPoolService {
     return true;
   }
 
-  private async execWithTelemetry(runtime: ActiveWorkerRuntime, input: Omit<WorkerEngineExecInput, 'onTelemetry'>) {
+  private async execWithTelemetry(
+    runtime: ActiveWorkerRuntime,
+    input: Omit<WorkerEngineExecInput, 'onTelemetry'>,
+    redactEnv: (text: string) => string,
+  ) {
     let telemetryTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     const stopTelemetry = () => {
@@ -1429,8 +1528,11 @@ export class WorkerPoolService {
         else this.deps.notify(runtime.conversationId, false);
       } catch { /* A disconnected listener must not interrupt the worker stream. */ }
     };
-    const onTelemetry = (telemetry: WorkerLiveTelemetry) => {
+    const safeTelemetry = (data: WorkerLiveTelemetry) =>
+      data.lastTool ? {...data, lastTool: redactEnv(data.lastTool)} : data;
+    const onTelemetry = (data: WorkerLiveTelemetry) => {
       if (closed) return;
+      const telemetry = safeTelemetry(data);
       const previous = runtime.telemetry;
       runtime.telemetry = telemetry;
       const elapsed = Date.now() - runtime.lastTelemetryNotifyAt;
@@ -1446,7 +1548,9 @@ export class WorkerPoolService {
 
     input.signal.addEventListener('abort', stopTelemetry, {once: true});
     try {
-      return await this.execWorker({...input, onTelemetry});
+      const output = await this.execWorker({...input, onTelemetry});
+      if (output.telemetry) runtime.telemetry = safeTelemetry(output.telemetry);
+      return output;
     } finally {
       stopTelemetry();
       input.signal.removeEventListener('abort', stopTelemetry);
@@ -1460,6 +1564,9 @@ export class WorkerPoolService {
   ): Promise<void> {
     const poolCfg = getWorkerPoolConfig(this.deps.cfg);
     const {minMs, maxMs} = poolCfg ? getSpawnJitterRange(poolCfg) : {minMs: 0, maxMs: 0};
+    const redactEnv = workerOutputRedactor(item.resolvedEnv);
+    let revision = item.revision;
+    let whitespaceCheck: HostWhitespaceCheckResult | null = null;
 
     let finalStatus: WorkerRunStatus = 'failed';
     let summary = '';
@@ -1534,11 +1641,11 @@ export class WorkerPoolService {
         runtime.scratchRoot, runtime.workerId, 'worker-pool');
       // Prepare git worktree BEFORE spawn jitter so jitter regulates actual provider CLI launches (P2-01).
       let execCwd = item.baseWorkdir || item.normalized.workdir || '';
+      const scratchBase = path.dirname(path.dirname(runtime.scratchRoot));
       if (item.normalized.workspace === 'worktree') {
         if (!runtime.repoRoot || !runtime.baseSha || !runtime.branchName) {
           throw new Error('Missing Git repository context for worktree worker.');
         }
-        const scratchBase = path.dirname(path.dirname(runtime.scratchRoot));
         const wtPath = path.join(runtime.scratchRoot, 'wt');
         const created = await this.createWorktreeFn({
           repoRoot: runtime.repoRoot,
@@ -1551,11 +1658,22 @@ export class WorkerPoolService {
         runtime.branchCreatedByRun = true;
         runtime.ownedBranchShas.push(created.baseSha);
         runtime.worktreePath = created.worktreePath;
-        execCwd = created.worktreePath;
+      } else if (runtime.repoRoot && runtime.baseSha) {
+        const createDetached = this.deps.createReadOnlyWorktree ?? createReadOnlyDetachedWorktree;
+        runtime.readOnlyCheckout = createDetached({
+          repoRoot: runtime.repoRoot,
+          worktreeRootBase: scratchBase,
+          worktreePath: path.join(runtime.scratchRoot, 'ro-wt'),
+          baseSha: runtime.baseSha,
+        });
+        runtime.worktreePath = (await runtime.readOnlyCheckout).worktreePath;
+      }
+      if (runtime.worktreePath && runtime.repoRoot) {
+        execCwd = runtime.worktreePath;
         try {
           this.deps.store.db
             .prepare('UPDATE worker_runs SET worktree_path = ? WHERE id = ?')
-            .run(created.worktreePath, runtime.workerId);
+            .run(execCwd, runtime.workerId);
         } catch (error) {
           if (item.normalized.linkIgnoredDirs?.length) throw error;
         }
@@ -1587,16 +1705,15 @@ export class WorkerPoolService {
         return;
       }
 
-      const timeoutMs = this.explicitTimeoutMs ?? item.normalized.timeoutSeconds * 1000;
-      const idleSec = item.normalized.idleTimeoutSeconds ?? poolCfg?.idleTimeoutSeconds ?? DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS;
-      const toolIdleSec = Math.max(idleSec, poolCfg?.toolIdleTimeoutSeconds ?? DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS);
-      const idleTimeoutMs = Math.min(timeoutMs, idleSec * 1000);
-      const toolIdleTimeoutMs = Math.min(timeoutMs, toolIdleSec * 1000);
+      const timeoutMs = this.explicitTimeoutMs ?? item.resolvedConfig.timeoutSeconds * 1000;
+      const idleTimeoutMs = Math.min(timeoutMs, item.resolvedConfig.idleTimeoutSeconds * 1000);
+      const toolIdleTimeoutMs = Math.min(timeoutMs, item.resolvedConfig.toolIdleTimeoutSeconds * 1000);
       const prompt = buildWorkerPrompt(item.normalized, item.normalized.workspace) +
         collectWorkerContext(this.deps.cfg, this.deps.store.get(item.conversationId), target.engine, item.normalized, runtime.scratchRoot);
       const execRes = await this.execWithTelemetry(runtime, {
         batchId: runtime.batchId,
         workerId: runtime.workerId,
+        extraEnv: item.resolvedEnv,
         linkIgnoredDirs: item.normalized.linkIgnoredDirs,
         wslDistro: item.normalized.wslDistro,
         label: item.normalized.label,
@@ -1613,13 +1730,12 @@ export class WorkerPoolService {
         toolIdleTimeoutMs,
         signal: runtime.controller.signal,
         onChild: bindChild,
-      });
+      }, redactEnv);
 
-      rawOutput = execRes.rawOutput;
-      rawStdout = execRes.streaming ? '' : execRes.stdout;
-      rawStderr = execRes.stderr;
-      activityLog = execRes.activityLog ?? '';
-      runtime.telemetry = execRes.telemetry ?? runtime.telemetry;
+      rawOutput = redactEnv(execRes.rawOutput);
+      rawStdout = execRes.streaming ? '' : redactEnv(execRes.stdout);
+      rawStderr = redactEnv(execRes.stderr);
+      activityLog = redactEnv(execRes.activityLog ?? '');
       exitCode = execRes.exitCode;
       exitSignal = execRes.exitSignal;
       const report = parseWorkerReport(rawOutput);
@@ -1655,6 +1771,20 @@ export class WorkerPoolService {
         return;
       }
 
+      if (revision) {
+        if (!runtime.worktreePath) throw new Error('Missing detached read-only worktree.');
+        const verifyIntegrity = this.deps.verifyReadOnlyIntegrity ?? verifyReadOnlyWorktreeIntegrity;
+        const integrity = await verifyIntegrity({worktreePath: runtime.worktreePath, expectedSha: revision.resolvedSha});
+        revision = {...revision, actualSha: integrity.actualSha, verified: integrity.ok};
+        if (!integrity.ok) {
+          finalStatus = 'failed';
+          errorMessage = !integrity.shaMatches
+            ? `Read-only worktree SHA mismatch: expected ${revision.resolvedSha}, got ${integrity.actualSha}.`
+            : `Unexpected read-only worktree mutations: ${integrity.mutatedFiles.map(redactEnv).join(', ')}`;
+          return;
+        }
+      }
+
       if (item.normalized.workspace === 'worktree' && runtime.worktreePath && runtime.baseSha) {
         const inspection = await inspectWorktreeChanges({
           verifiedLinks: attached?.links.map(link => link.relPath),
@@ -1678,7 +1808,7 @@ export class WorkerPoolService {
 
         if (scopeViolations.length > 0) {
           finalStatus = 'scope_violation';
-          errorMessage = `Worker modified files outside allowedPaths: ${scopeViolations.join(', ')}`;
+          errorMessage = `Worker modified files outside allowedPaths: ${scopeViolations.map(redactEnv).join(', ')}`;
           keepBranch = false;
           return;
         }
@@ -1702,10 +1832,12 @@ export class WorkerPoolService {
             command: item.normalized.verifyCommand,
             cwd: runtime.worktreePath,
             env: verifyEnv,
+            extraEnv: item.resolvedEnv,
             timeoutMs: Math.min(timeoutMs, (item.normalized.verifyTimeoutSeconds ?? 300) * 1000),
             signal: runtime.controller.signal,
             onChild: bindChild,
           });
+          verifyResult = {...verifyResult, stdout: redactEnv(verifyResult.stdout), stderr: redactEnv(verifyResult.stderr)};
 
           if (!linksIntact()) return;
           detachLinks();
@@ -1735,10 +1867,16 @@ export class WorkerPoolService {
           if (postVerify.scopeViolations.length > 0) {
             scopeViolations = postVerify.scopeViolations;
             finalStatus = 'scope_violation';
-            errorMessage = `Verification produced files outside allowedPaths: ${scopeViolations.join(', ')}`;
+            errorMessage = `Verification produced files outside allowedPaths: ${scopeViolations.map(redactEnv).join(', ')}`;
             keepBranch = false;
             return;
           }
+        }
+
+        if (item.resolvedConfig.checkWhitespace) {
+          const checkWhitespace = this.deps.hostWhitespaceCheck ?? runHostWhitespaceCheck;
+          const result = await checkWhitespace({worktreePath: runtime.worktreePath, baseSha: runtime.baseSha});
+          whitespaceCheck = {...result, output: redactEnv(result.output)};
         }
 
         // P1-06: Final cancellation check immediately before creating the git commit
@@ -1776,6 +1914,11 @@ export class WorkerPoolService {
             : `verifyCommand exited with code ${verifyResult.exitCode ?? 'null'}.`;
           return;
         }
+        if (whitespaceCheck && !whitespaceCheck.ok) {
+          finalStatus = 'verify_failed';
+          errorMessage = `Host whitespace/CRLF check failed: ${whitespaceCheck.output || 'No diagnostics returned.'}`.slice(0, 600);
+          return;
+        }
       }
 
       if (isCancelled()) {
@@ -1789,7 +1932,7 @@ export class WorkerPoolService {
         markCancelled();
       } else {
         finalStatus = 'failed';
-        errorMessage = redactWorkerSecrets(String(err?.message || err || 'Worker execution failed')).slice(0, 600);
+        errorMessage = redactWorkerSecrets(redactEnv(String(err?.message || err || 'Worker execution failed'))).slice(0, 600);
         keepBranch = false;
       }
     } finally {
@@ -1865,6 +2008,9 @@ export class WorkerPoolService {
       } catch {}
 
       closeScratch?.();
+      changedFiles = changedFiles.map(redactEnv);
+      scopeViolations = scopeViolations.map(redactEnv);
+      diffStat = redactEnv(diffStat);
       // Publish full transcript attachment (secrets redacted, bounded)
       let transcriptAttachmentId: string | null = null;
       try {
@@ -1875,6 +2021,10 @@ export class WorkerPoolService {
             `Worker ID: ${runtime.workerId} (${item.normalized.label})`,
             `Engine / Profile / Model: ${target.engine} / ${target.profileId} / ${target.model} (effort=${target.effort || 'default'})`,
             `Workspace: ${item.normalized.workspace}`,
+            `Role: ${item.resolvedConfig.role ?? '(none)'}`,
+            `Resolved config: ${JSON.stringify(item.resolvedConfig)}`,
+            ...(revision ? [`Revision: ${JSON.stringify(revision)}`] : []),
+            ...(whitespaceCheck ? [`Host whitespace/CRLF check: ${JSON.stringify(whitespaceCheck)}`] : []),
             `Branch: ${keepBranch ? runtime.branchName || '(none)' : '(discarded)'}`,
             `Commit: ${commitSha || '(none)'}`,
             `Status: ${finalStatus}`,
@@ -1966,6 +2116,8 @@ export class WorkerPoolService {
         scopeViolations,
         diffStat,
         verifyResult,
+        revision,
+        whitespaceCheck,
         summary, learnedPitfalls,
         errorMessage: isCancelled() ? runtime.cancelReason || 'Cancelled' : errorMessage,
         transcriptAttachmentId,
@@ -2042,6 +2194,7 @@ export class WorkerPoolService {
              SET status = ?, worktree_path = NULL, branch_name = ?, commit_sha = ?,
                  changed_files_json = ?, scope_violations_json = ?, diff_stat = ?,
                  verify_result_json = ?, summary = ?, learned_pitfalls_json = ?, error_message = ?,
+                 revision_json = ?, whitespace_check_json = ?,
                  transcript_attachment_id = ?, finished_at = ?
              WHERE id = ?`,
           )
@@ -2055,6 +2208,8 @@ export class WorkerPoolService {
             pf.verifyResult ? JSON.stringify(pf.verifyResult) : null,
             pf.summary, JSON.stringify(pf.learnedPitfalls),
             committedAsCancelled ? pf.errorMessage || 'Cancelled' : pf.errorMessage,
+            pf.revision ? JSON.stringify(pf.revision) : null,
+            pf.whitespaceCheck ? JSON.stringify(pf.whitespaceCheck) : null,
             pf.transcriptAttachmentId,
             pf.finishedAt,
             pf.workerId,

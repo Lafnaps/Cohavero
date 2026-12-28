@@ -1,0 +1,325 @@
+import {createHash, randomUUID} from 'node:crypto';
+import type {DatabaseSync, SQLOutputValue} from 'node:sqlite';
+import {redactAuditSecrets} from './sidecar-audit-schema.ts';
+import {containsSensitiveText} from './worker-context-input.ts';
+
+// OD-617: this inbox only records moderation decisions. A KB reference is
+// metadata for a manual promotion and is never resolved on the filesystem.
+export const PITFALL_STATUSES = ['pending', 'promoted', 'dismissed'] as const;
+export type PitfallStatus = (typeof PITFALL_STATUSES)[number];
+export type PitfallSourceKind = 'worker' | 'audit';
+export const MAX_PITFALL_TEXT_CHARS = 240;
+
+export interface PitfallInboxRecord {
+  id: string;
+  fingerprint: string;
+  projectId: string;
+  conversationId: string;
+  taskId: string | null;
+  sourceKind: PitfallSourceKind;
+  sourceId: string;
+  sourceLabel: string;
+  text: string;
+  occurrencesCount: number;
+  status: PitfallStatus;
+  kbTargetRef: string | null;
+  createdAt: string;
+  lastSeenAt: string;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+}
+
+export interface PitfallsInboxCounts {
+  pending: number;
+  promoted: number;
+  dismissed: number;
+  total: number;
+}
+
+export interface PitfallsInboxListResult {
+  items: PitfallInboxRecord[];
+  counts: PitfallsInboxCounts;
+}
+
+export function installPitfallsInboxSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pitfalls_inbox (
+      id TEXT PRIMARY KEY,
+      fingerprint TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      task_id TEXT,
+      source_kind TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      source_label TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL,
+      occurrences_count INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'pending',
+      kb_target_ref TEXT,
+      created_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      reviewed_at TEXT,
+      reviewed_by TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_pitfalls_inbox_proj_fp
+      ON pitfalls_inbox(project_id, fingerprint);
+    CREATE INDEX IF NOT EXISTS idx_pitfalls_inbox_status_seen
+      ON pitfalls_inbox(status, project_id, last_seen_at DESC);
+
+    -- The inbox keeps only the latest source, so it cannot tell us which
+    -- earlier worker reports have already contributed to occurrence counts.
+    CREATE TABLE IF NOT EXISTS pitfalls_inbox_worker_runs (
+      project_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      PRIMARY KEY (project_id, source_id)
+    ) WITHOUT ROWID;
+  `);
+}
+
+const hostPath = /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root)\/|%USERPROFILE%)/i;
+
+function screenedText(raw: unknown, limit: number): string | null {
+  if (typeof raw !== 'string') return null;
+  const text = raw.replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, '').trim().replace(/\s+/g, ' ');
+  if (!text || containsSensitiveText(text) || hostPath.test(text)) return null;
+  return redactAuditSecrets(text).slice(0, limit).replace(/[\uD800-\uDBFF]$/, '').trimEnd() || null;
+}
+
+export function sanitizePitfallText(raw: string): string | null {
+  const text = screenedText(raw, MAX_PITFALL_TEXT_CHARS);
+  return text && text.length >= 8 ? text : null;
+}
+
+export function computePitfallFingerprint(projectId: string, text: string): string {
+  const normalized = text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[.!;]+$/, '').trimEnd();
+  return createHash('sha256').update(projectId).update('\0').update(normalized).digest('hex');
+}
+
+export function validateKbTargetRef(raw: unknown): string | null {
+  if (raw == null || raw === '') return null;
+  if (
+    typeof raw !== 'string' || raw.length > 256 ||
+    !/^(?:KB\/|@shared\/[A-Za-z0-9._-]+\/)?[A-Za-z0-9._/-]+\.md$/.test(raw) ||
+    raw.split('/').some(part => !part || part === '..' || part.toLowerCase() === 'private') ||
+    containsSensitiveText(raw)
+  ) {
+    throw Object.assign(new Error('Invalid KB target reference'), {status: 400, code: 'PITFALL_INVALID_KB_REF'});
+  }
+  return raw;
+}
+
+function toRecord(row: Record<string, SQLOutputValue>): PitfallInboxRecord {
+  return {
+    id: String(row.id),
+    fingerprint: String(row.fingerprint),
+    projectId: String(row.project_id),
+    conversationId: String(row.conversation_id),
+    taskId: row.task_id as string | null,
+    sourceKind: row.source_kind as PitfallSourceKind,
+    sourceId: String(row.source_id),
+    sourceLabel: String(row.source_label),
+    text: String(row.text),
+    occurrencesCount: Number(row.occurrences_count),
+    status: row.status as PitfallStatus,
+    kbTargetRef: row.kb_target_ref as string | null,
+    createdAt: String(row.created_at),
+    lastSeenAt: String(row.last_seen_at),
+    reviewedAt: row.reviewed_at as string | null,
+    reviewedBy: row.reviewed_by as string | null,
+  };
+}
+
+function inSavepoint<T>(db: DatabaseSync, run: () => T): T {
+  db.exec('SAVEPOINT pitfalls_inbox_write');
+  try {
+    const result = run();
+    db.exec('RELEASE pitfalls_inbox_write');
+    return result;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK TO pitfalls_inbox_write; RELEASE pitfalls_inbox_write');
+    throw error;
+  }
+}
+
+interface IngestParams {
+  projectId: string;
+  conversationId: string;
+  taskId: string | null;
+  sourceKind: PitfallSourceKind;
+  sourceId: string;
+  sourceLabel?: string;
+  pitfalls: readonly string[];
+  nowIso?: string;
+}
+
+const MAX_BATCH_SIZE = 10;
+
+function prepareIngest(db: DatabaseSync) {
+  // Historical occurrences count too, but cannot replace more recent source
+  // details. Keep the original text, creation time and review decision.
+  const upsert = db.prepare(`
+    INSERT INTO pitfalls_inbox (
+      id, fingerprint, project_id, conversation_id, task_id, source_kind, source_id,
+      source_label, text, created_at, last_seen_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(project_id, fingerprint) DO UPDATE SET
+      occurrences_count = occurrences_count + 1,
+      last_seen_at = max(last_seen_at, excluded.last_seen_at),
+      conversation_id = iif(excluded.last_seen_at >= last_seen_at, excluded.conversation_id, conversation_id),
+      task_id = iif(excluded.last_seen_at >= last_seen_at, excluded.task_id, task_id),
+      source_kind = iif(excluded.last_seen_at >= last_seen_at, excluded.source_kind, source_kind),
+      source_id = iif(excluded.last_seen_at >= last_seen_at, excluded.source_id, source_id),
+      source_label = iif(excluded.last_seen_at >= last_seen_at, excluded.source_label, source_label)
+    RETURNING *
+  `);
+  const markWorker = db.prepare(`
+    INSERT INTO pitfalls_inbox_worker_runs (project_id, source_id) VALUES (?, ?)
+    ON CONFLICT DO NOTHING
+  `);
+
+  return (params: IngestParams) => {
+    const now = params.nowIso ?? new Date().toISOString();
+    const label = screenedText(params.sourceLabel, 120) ?? '';
+    const items = new Map<string, PitfallInboxRecord>();
+    let inserted = 0;
+    let deduplicated = 0;
+    let skipped = Math.max(0, params.pitfalls.length - MAX_BATCH_SIZE);
+    for (const raw of params.pitfalls.slice(0, MAX_BATCH_SIZE)) {
+      const text = sanitizePitfallText(raw);
+      if (!text) {
+        skipped++;
+        continue;
+      }
+      const fingerprint = computePitfallFingerprint(params.projectId, text);
+      const row = upsert.get(
+        randomUUID(), fingerprint, params.projectId, params.conversationId, params.taskId,
+        params.sourceKind, params.sourceId, label, text, now, now,
+      )!;
+      const item = toRecord(row);
+      if (item.occurrencesCount === 1) inserted++;
+      else deduplicated++;
+      items.set(fingerprint, item);
+    }
+    if (params.sourceKind === 'worker' && params.pitfalls.length) {
+      markWorker.run(params.projectId, params.sourceId);
+    }
+    return {inserted, deduplicated, skipped, items: [...items.values()]};
+  };
+}
+
+export function ingestPitfalls(db: DatabaseSync, params: IngestParams) {
+  const ingest = prepareIngest(db);
+  return inSavepoint(db, () => ingest(params));
+}
+
+export function listPitfallsInbox(db: DatabaseSync, filter: {
+  projectId?: string | null;
+  status?: PitfallStatus | 'all';
+  taskId?: string | null;
+  limit?: number;
+} = {}): PitfallsInboxListResult {
+  const conditions: string[] = [];
+  const values: string[] = [];
+  if (filter.projectId != null) {
+    conditions.push('project_id = ?');
+    values.push(filter.projectId);
+  }
+  // Only the project filter applies to counts, including on an empty page.
+  const where = () => conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
+  const counts: PitfallsInboxCounts = {pending: 0, promoted: 0, dismissed: 0, total: 0};
+  const grouped = db.prepare(`
+    SELECT status, count(*) AS n FROM pitfalls_inbox
+    ${where()}
+    GROUP BY status
+  `).all(...values);
+  for (const row of grouped) {
+    counts[row.status as PitfallStatus] = Number(row.n);
+    counts.total += Number(row.n);
+  }
+
+  if (filter.status != null && filter.status !== 'all') {
+    conditions.push('status = ?');
+    values.push(filter.status);
+  }
+  if (filter.taskId != null) {
+    conditions.push('task_id = ?');
+    values.push(filter.taskId);
+  }
+  const limit = Math.min(200, Math.max(1, Math.trunc(filter.limit ?? 50))) || 50;
+  const rows = db.prepare(`
+    SELECT * FROM pitfalls_inbox
+    ${where()}
+    ORDER BY last_seen_at DESC, rowid DESC
+    LIMIT ?
+  `).all(...values, limit);
+  return {items: rows.map(toRecord), counts};
+}
+
+export function resolvePitfallInboxItem(db: DatabaseSync, params: {
+  id: string;
+  status: PitfallStatus;
+  kbTargetRef?: string | null;
+  reviewedBy?: string | null;
+  nowIso?: string;
+}): PitfallInboxRecord {
+  if (!PITFALL_STATUSES.includes(params.status)) {
+    throw Object.assign(new Error('Invalid pitfall status'), {status: 400, code: 'PITFALL_INVALID_STATUS'});
+  }
+  const kbTargetRef = validateKbTargetRef(params.kbTargetRef);
+  const pending = params.status === 'pending';
+  const row = db.prepare(`
+    UPDATE pitfalls_inbox SET status = ?, kb_target_ref = ?, reviewed_at = ?, reviewed_by = ?
+    WHERE id = ? RETURNING *
+  `).get(
+    params.status,
+    params.status === 'promoted' ? kbTargetRef : null,
+    pending ? null : params.nowIso ?? new Date().toISOString(),
+    pending ? null : screenedText(params.reviewedBy, 120),
+    params.id,
+  );
+  if (!row) {
+    throw Object.assign(new Error('Pitfall not found'), {status: 404, code: 'PITFALL_NOT_FOUND'});
+  }
+  return toRecord(row);
+}
+
+export function backfillPitfallsFromWorkerRuns(db: DatabaseSync, limit?: number) {
+  const totals = {scanned: 0, inserted: 0, deduplicated: 0};
+  const columns = new Set(db.prepare("SELECT name FROM pragma_table_info('worker_runs')").all().map(row => row.name));
+  if (!columns.has('learned_pitfalls_json')) return totals;
+
+  const optional = (name: string) => columns.has(name) ? 'r.' + name : 'NULL';
+  const maxRuns = limit == null ? -1 : Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(limit))) || 0;
+  const reports = db.prepare(`
+    SELECT r.id, r.project_id, r.conversation_id, ${optional('task_id')} AS task_id,
+           ${optional('label')} AS label, r.learned_pitfalls_json,
+           coalesce(${optional('finished_at')}, ${optional('created_at')}) AS seen_at
+    FROM worker_runs r
+    WHERE CASE WHEN json_valid(r.learned_pitfalls_json) THEN json_array_length(r.learned_pitfalls_json) > 0 END
+      AND NOT EXISTS (
+        SELECT 1 FROM pitfalls_inbox_worker_runs w
+        WHERE w.project_id = r.project_id AND w.source_id = r.id
+      )
+    ORDER BY seen_at, r.rowid
+    LIMIT ?
+  `);
+  const ingest = prepareIngest(db);
+  return inSavepoint(db, () => {
+    for (const row of reports.iterate(maxRuns)) {
+      totals.scanned++;
+      const result = ingest({
+        projectId: String(row.project_id),
+        conversationId: String(row.conversation_id),
+        taskId: row.task_id as string | null,
+        sourceKind: 'worker',
+        sourceId: String(row.id),
+        sourceLabel: String(row.label ?? ''),
+        pitfalls: JSON.parse(String(row.learned_pitfalls_json)),
+        nowIso: row.seen_at == null ? undefined : String(row.seen_at),
+      });
+      totals.inserted += result.inserted;
+      totals.deduplicated += result.deduplicated;
+    }
+    return totals;
+  });
+}
