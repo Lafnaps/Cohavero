@@ -2,6 +2,7 @@ import React, {useEffect, useState} from 'react';
 import type {
   ActiveWorkerPoolSummary,
   WorkerBatchCardSummary,
+  WorkerCardItemSummary,
   WorkerLiveTelemetry,
   WorkerRunStatus,
 } from '../src/worker-pool-schema';
@@ -225,6 +226,52 @@ export function ActiveWorkersHeaderChip({
   );
 }
 
+export function WorkerIdentityBadges({worker: {role, revision}, pending}: {
+  worker: Pick<WorkerCardItemSummary, 'role' | 'revision'>;
+  pending: boolean;
+}) {
+  const {t} = useI18n();
+  const sha = revision && (revision.actualSha || revision.resolvedSha);
+  const tone = revision?.verified ? 'completed' : pending ? 'queued' : 'failed';
+  return <>
+    {role && <span className="worker-pool-badge worker-pool-role">{t(`workers.role.${role}`)}</span>}
+    {revision && sha && (
+      <span className={`worker-pool-badge worker-pool-revision status-${tone}`} title={`${revision.requestedRef} · ${sha}`}>
+        <bdi dir="ltr">{sha.slice(0, 8)}</bdi>
+        {tone === 'failed' && <span>{t('workers.revisionMismatch')}</span>}
+      </span>
+    )}
+  </>;
+}
+
+function WorkerChecksBadge({checks}: {checks: NonNullable<WorkerCardItemSummary['checksSummary']>}) {
+  const {t, fmt} = useI18n();
+  if (checks.schemaError) {
+    return <span className="worker-pool-badge status-failed" title={checks.schemaError}>{t('workers.checksSchemaError')}</span>;
+  }
+  if (!checks.revisionVerified) {
+    return <span className="worker-pool-badge status-failed">{t('workers.checksRevisionMismatch')}</span>;
+  }
+  const tone = checks.failed > 0 ? 'verify_failed' : checks.warned > 0 ? 'partial' : 'completed';
+  return <span className={`worker-pool-badge status-${tone}`}>
+    <bdi dir="ltr">{t('workers.checksSummary', {passed: fmt.number(checks.passed), total: fmt.number(checks.total)})}</bdi>
+  </span>;
+}
+
+function WorkerConfigMeta({config}: {config: NonNullable<WorkerCardItemSummary['resolvedConfig']>}) {
+  const {t, fmt} = useI18n();
+  const limit = (seconds: number) => seconds > 0 && seconds % 60 === 0
+    ? t('taskTime.minutesOnly', {minutes: fmt.number(seconds / 60)})
+    : t('workers.telemetry.sec', {s: fmt.number(seconds)});
+  return <div className="worker-pool-config-meta">
+    {config.wslDistro && <bdi dir="ltr">WSL: {config.wslDistro}</bdi>}
+    <span>{t('workers.configTimeout')} <bdi dir="ltr">{limit(config.timeoutSeconds)}</bdi></span>
+    <span>{t('workers.configIdle')} <bdi dir="ltr">{limit(config.idleTimeoutSeconds)}</bdi></span>
+    <span>{t('workers.configToolIdle')} <bdi dir="ltr">{limit(config.toolIdleTimeoutSeconds)}</bdi></span>
+    {config.envKeys.length > 0 && <bdi dir="ltr">{t('workers.configEnvCount', {count: config.envKeys.length})}</bdi>}
+  </div>;
+}
+
 export function WorkerBatchCard({
   value,
   chatId,
@@ -384,6 +431,7 @@ export function WorkerBatchCard({
                     <span className={`worker-pool-badge status-${w.status}`}>
                       {workerStatusLabel(w.status, t)}
                     </span>
+                    <WorkerIdentityBadges worker={w} pending={pending} />
                     {(w.profile || w.model) && (
                       <span className="worker-pool-code">
                         <bdi>{[w.profile, w.model].filter(Boolean).join(' · ')}</bdi>
@@ -404,6 +452,12 @@ export function WorkerBatchCard({
                         {w.verifyOk ? t('workers.verifyPass') : t('workers.verifyFail')}
                       </span>
                     )}
+                    {w.whitespaceOk != null && (
+                      <span className={`worker-pool-badge ${w.whitespaceOk ? 'status-completed' : 'status-verify_failed'}`}>
+                        {w.whitespaceOk ? t('workers.whitespacePass') : t('workers.whitespaceFail')}
+                      </span>
+                    )}
+                    {w.checksSummary && <WorkerChecksBadge checks={w.checksSummary} />}
                   </div>
                   <div className="worker-pool-actions">
                     {w.transcriptAttachmentId && (
@@ -428,6 +482,7 @@ export function WorkerBatchCard({
                     )}
                   </div>
                 </div>
+                {w.resolvedConfig && <WorkerConfigMeta config={w.resolvedConfig} />}
                 {wLive && w.telemetry && <WorkerTelemetryLine telemetry={w.telemetry} nowMs={nowMs} />}
                 {w.errorMessage && <div className="worker-pool-error">{w.errorMessage}</div>}
                 {w.summary && !pending && <div className="worker-pool-summary">{w.summary}</div>}

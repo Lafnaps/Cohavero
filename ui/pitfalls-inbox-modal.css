@@ -1,0 +1,184 @@
+.modal-backdrop.pitfalls-inbox-backdrop {
+  z-index: 175;
+  padding: 14px;
+  background: #050b12b8;
+}
+.pitfalls-inbox-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(810px, 100%);
+  min-width: 0;
+  max-height: min(88dvh, 850px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  background: var(--panel, #101c2d);
+  color: var(--ink, #dce6ed);
+  border: 1px solid var(--line, #365065);
+  border-radius: 16px;
+  box-shadow: 0 20px 56px #0008;
+  outline: none;
+  text-align: start;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.pitfalls-inbox-dialog :is(button, input, select) {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.pitfalls-inbox-dialog button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pitfalls-inbox-head,
+.pitfalls-inbox-filters,
+.pitfalls-inbox-meta,
+.pitfalls-inbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pitfalls-inbox-head {
+  min-height: 0;
+  border: 0;
+  padding: 16px 18px 10px;
+}
+.pitfalls-inbox-head h2 {
+  flex: 1 1 140px;
+  margin: 0;
+  font-size: 19px;
+}
+.pitfalls-inbox-head .pitfalls-inbox-close {
+  font-size: 20px;
+  line-height: 1;
+}
+#pitfalls-inbox-notice {
+  margin: 0 18px;
+  padding: 8px 12px;
+  background: #4aa9c51a;
+  color: #b7e7ef;
+  border-inline-start: 3px solid #65c6ca;
+  border-radius: 6px;
+}
+.pitfalls-inbox-filters {
+  padding: 14px 18px;
+  border-block-end: 1px solid var(--line);
+}
+.pitfalls-inbox-segments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1 1 auto;
+}
+.pitfalls-inbox-segments button {
+  flex: 1 1 auto;
+  padding-inline: 8px;
+}
+.pitfalls-inbox-segments button[aria-pressed="true"] {
+  background: var(--selected-paint, #253b57);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.pitfalls-inbox-segments bdi {
+  margin-inline: 5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.pitfalls-inbox-filters select {
+  flex: 1 1 158px;
+  width: 158px;
+}
+.pitfalls-inbox-body {
+  min-height: 110px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px 18px 18px;
+  scrollbar-width: thin;
+}
+.pitfalls-inbox-body [role="status"] {
+  color: var(--muted);
+  text-align: center;
+  padding-block: 12px;
+}
+.pitfalls-inbox-body [role="alert"] {
+  color: #ffb3ae;
+}
+.pitfalls-inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.pitfalls-inbox-item {
+  border: 1px solid var(--line);
+  padding: 13px;
+  border-radius: 12px;
+  background: var(--card-paint, #132339);
+}
+.pitfalls-inbox-item + .pitfalls-inbox-item {
+  margin-block-start: 10px;
+}
+.pitfalls-inbox-item p {
+  white-space: pre-wrap;
+  font-size: 14px;
+  margin-block: 10px;
+}
+.pitfalls-inbox-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pitfalls-inbox-meta > * {
+  min-width: 0;
+}
+.pitfalls-inbox-status,
+.pitfalls-inbox-source,
+.pitfalls-inbox-occurrences,
+.pitfalls-inbox-meta code {
+  border-radius: 6px;
+  padding: 2px 6px;
+  background: #98bcdb18;
+}
+.pitfalls-inbox-meta code {
+  unicode-bidi: isolate;
+  white-space: normal;
+  color: var(--ink);
+}
+.pitfalls-inbox-source { color: #aad7fd; }
+.pitfalls-inbox-status { margin-inline-start: auto; }
+.pitfalls-inbox-status.status-pending { color: #f4c784; }
+.pitfalls-inbox-status.status-promoted { color: #9ed9b5; }
+.pitfalls-inbox-actions {
+  margin-block-start: 12px;
+  justify-content: flex-end;
+}
+.pitfalls-inbox-actions input {
+  flex: 1 1 230px;
+}
+.pitfalls-inbox-actions input::placeholder {
+  text-overflow: ellipsis;
+}
+[dir="rtl"] .pitfalls-inbox-actions input::placeholder {
+  direction: rtl;
+  text-align: start;
+}
+@media (max-width: 580px) {
+  .modal-backdrop.pitfalls-inbox-backdrop { padding: 8px; }
+  .pitfalls-inbox-dialog { max-height: calc(100dvh - 16px); }
+  .pitfalls-inbox-dialog :is(button, input, select) { min-height: 44px; padding-inline: 8px; }
+  .pitfalls-inbox-head, .pitfalls-inbox-filters, .pitfalls-inbox-body { padding: 10px; }
+  .pitfalls-inbox-head h2 { font-size: 16px; }
+  .pitfalls-inbox-head .pitfalls-inbox-close { min-width: 44px; }
+  #pitfalls-inbox-notice { margin-inline: 10px; font-size: 12px; }
+  .pitfalls-inbox-segments {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    flex-basis: 100%;
+  }
+  .pitfalls-inbox-item { padding: 10px; }
+  .pitfalls-inbox-actions input { flex-basis: 100%; }
+  .pitfalls-inbox-actions button { flex: 1 1 auto; }
+}

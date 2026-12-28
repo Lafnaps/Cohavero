@@ -79,6 +79,7 @@ import { WorkButton, ResumeBlockerFeedback } from "./work-controls";
 import { EngineButton } from "./engine-button";
 import { StorageUsageButton } from "./storage-usage-button";
 import { WorkerPoolSettingsButton } from "./worker-pool-settings-button";
+import { PitfallsInboxButton } from "./pitfalls-inbox-button";
 import { EntityDispatcher } from "./dispatcher";
 import { HelpButton, HelpProvider } from './help';
 import { useVisibleViewport } from './viewport';
@@ -2315,6 +2316,7 @@ function App() {
               projectName={catalog.projects?.find((p: any) => p.id === (c?.project || focusProject))?.name || ""}
             />
             <WorkButton api={api} post={post} projects={catalog.projects || []} entities={catalog.entities || []} onChat={choose} />
+            <PitfallsInboxButton api={api} post={post} projects={catalog.projects || []} defaultProjectId={c?.project || focusProject || ''} />
             <button type="button" onClick={() => {
               void post("/catalog/refresh")
                 .then(() => refreshQueue.current?.request({catalog:true}, true))

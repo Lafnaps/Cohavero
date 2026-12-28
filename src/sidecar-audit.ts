@@ -1,4 +1,5 @@
 import {normalizeWorkerContext} from './worker-context-input.ts';
+import {ingestPitfalls, installPitfallsInboxSchema} from './pitfalls-inbox.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
 import {resolveAuditScratchRoot, trackChildScratch} from './ephemeral-scratch.ts';
 import fs from 'node:fs';
@@ -983,6 +984,7 @@ export class SidecarAuditService {
   private shuttingDown = false;
 
   constructor(private readonly deps: SidecarAuditDeps) {
+    installPitfallsInboxSchema(deps.store.db);
     this.execEngine = deps.execEngine ?? createDefaultEngineExecutor(deps.cfg);
     this.explicitTimeoutMs = deps.timeoutMs;
     this.defaultMaxRounds = Math.max(1, Math.min(MAX_ALLOWED_AUDIT_ROUNDS, deps.defaultMaxRounds ?? DEFAULT_MAX_AUDIT_ROUNDS));
@@ -1280,6 +1282,20 @@ export class SidecarAuditService {
           pf.auditId,
         );
       const updated = this.get(pf.auditId);
+      if (status === 'completed' && updated?.verdict?.findings?.length) {
+        try {
+          const pitfalls = updated.verdict.findings
+            .filter(f => f.severity === 'P0' || f.severity === 'P1')
+            .map(f => `[${f.severity}] ${f.title}`);
+          if (pitfalls.length) {
+            ingestPitfalls(this.deps.store.db, {
+              projectId: updated.projectId, conversationId: updated.conversationId, taskId: updated.taskId,
+              sourceKind: 'audit', sourceId: updated.id, sourceLabel: `Audit R${updated.roundNumber} · ${updated.modelLabel}`,
+              pitfalls, nowIso: pf.finishedAt,
+            });
+          }
+        } catch { /* A moderation failure must not prevent audit finalization. */ }
+      }
       if (updated) {
         this.syncCardMessage(updated);
         // R5-P1-04: Emit terminal audit event INSIDE the already-acquired BEGIN IMMEDIATE

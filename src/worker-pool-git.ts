@@ -5,6 +5,7 @@ import path from 'node:path';
 import {execFile, spawn, type ChildProcess} from 'node:child_process';
 import {promisify} from 'node:util';
 import {applyNonInteractiveGitEnv, type Config} from './config.ts';
+import {CHECKS_V1_ENV_VAR, CHECKS_V1_MAX_BYTES} from './checks-v1.ts';
 import {guardPostExitPipeClose, killProcessTree} from './process-lifecycle.ts';
 import type {WorkerVerifyResult} from './worker-pool-schema.ts';
 import {redactWorkerSecrets} from './worker-pool-schema.ts';
@@ -606,14 +607,74 @@ function prepareVerifyPycache(cwd: string, env: NodeJS.ProcessEnv) {
     fs.mkdirSync(configured, {recursive: true});
     if (!isWithinStorageRoot(root, fs.realpathSync(configured))) return {dir: configured, temporary: false};
   }
+  return {dir: temporaryVerifyDirectory(cwd, env, 'worker-verify-pycache-'), temporary: true};
+}
+
+function temporaryVerifyDirectory(cwd: string, env: NodeJS.ProcessEnv, prefix: string) {
+  const root = fs.realpathSync(cwd);
   for (const dir of [env.TMPDIR, env.TEMP, env.TMP, os.tmpdir()]) {
     if (!dir || !path.isAbsolute(dir) || !fs.existsSync(dir)) continue;
     const base = fs.realpathSync(dir);
-    if (!isWithinStorageRoot(root, base)) {
-      return {dir: fs.mkdtempSync(path.join(base, 'worker-verify-pycache-')), temporary: true};
+    if (!isWithinStorageRoot(cwd, base) && !isWithinStorageRoot(root, base)) {
+      return fs.mkdtempSync(path.join(base, prefix));
     }
   }
   throw new Error('Verification requires a temporary directory outside the worktree');
+}
+
+export interface WorkerVerifyExecutionResult extends WorkerVerifyResult {
+  checksReportRaw?: string | null;
+  checksReportReadError?: string | null;
+}
+
+function prepareReportPath(cwd: string, file: string) {
+  if (!path.isAbsolute(file) || isWithinStorageRoot(cwd, file) || isWithinStorageRoot(fs.realpathSync(cwd), file)) {
+    throw new Error('Verification report path must be absolute and outside the worktree');
+  }
+  const reportPath = path.resolve(file);
+  const parent = path.dirname(reportPath);
+  assertNoReparseInChain(parent);
+  fs.mkdirSync(parent, {recursive: true});
+  assertNoReparseInChain(reportPath);
+  return reportPath;
+}
+
+// Standalone callers need the original UTF-8 payload to bind it to a revision later.
+function readStandaloneReport(file: string) {
+  const tooLarge = {checksReportReadError: 'Report exceeds the byte limit'};
+  try {
+    assertNoReparseInChain(path.dirname(file));
+    const info = fs.lstatSync(file, {bigint: true});
+    if (!info.isFile() || info.nlink !== 1n) {
+      return {checksReportReadError: 'Expected a regular report file without hard links'};
+    }
+    if (info.size > CHECKS_V1_MAX_BYTES) return tooLarge;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = fs.fstatSync(fd, {bigint: true});
+      if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== info.dev || opened.ino !== info.ino) {
+        return {checksReportReadError: 'Unsafe report file'};
+      }
+      const bytes = Buffer.allocUnsafe(CHECKS_V1_MAX_BYTES + 1);
+      let total = 0;
+      while (total < bytes.length) {
+        const n = fs.readSync(fd, bytes, total, bytes.length - total, null);
+        if (!n) break;
+        total += n;
+      }
+      if (total > CHECKS_V1_MAX_BYTES) return tooLarge;
+      if (BigInt(total) !== opened.size) return {checksReportReadError: 'Report size changed while reading'};
+      try {
+        return {checksReportRaw: new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes.subarray(0, total))};
+      } catch {
+        return {checksReportReadError: 'Invalid report JSON'};
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? {} : {checksReportReadError: 'Cannot read report file'};
+  }
 }
 
 /**
@@ -624,6 +685,7 @@ export async function runWorkerVerifyCommand(params: {
   cfg: Pick<Config, 'powershell' | 'workerPool'>;
   workerId?: string;
   wslDistro?: string;
+  reportPath?: string;
   command: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
@@ -631,7 +693,7 @@ export async function runWorkerVerifyCommand(params: {
   timeoutMs?: number;
   signal?: AbortSignal;
   onChild?: (child: ChildProcess | null) => void;
-}): Promise<WorkerVerifyResult> {
+}): Promise<WorkerVerifyExecutionResult> {
   const started = Date.now();
   const timeoutMs = Math.max(5_000, params.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS);
 
@@ -669,13 +731,20 @@ export async function runWorkerVerifyCommand(params: {
       ? ['-NoProfile', '-NonInteractive', '-Command', params.command]
       : ['-c', params.command];
 
+  const callerReport = params.reportPath === undefined ? undefined : prepareReportPath(params.cwd, params.reportPath);
   const cache = prepareVerifyPycache(params.cwd, normalizedVerifyEnv);
-  assignWorkerEnv(normalizedVerifyEnv, {
-    PYTHONDONTWRITEBYTECODE: '1',
-    PYTHONPYCACHEPREFIX: cache.dir,
-  });
-
-  return await new Promise<WorkerVerifyResult>((resolve, reject) => {
+  let reportDir: string | undefined;
+  return await new Promise<WorkerVerifyExecutionResult>((resolve, reject) => {
+    let reportFile = callerReport;
+    if (!reportFile) {
+      reportDir = temporaryVerifyDirectory(params.cwd, normalizedVerifyEnv, 'worker-verify-report-');
+      reportFile = path.join(reportDir, 'metrics.json');
+    }
+    assignWorkerEnv(normalizedVerifyEnv, {
+      PYTHONDONTWRITEBYTECODE: '1',
+      PYTHONPYCACHEPREFIX: cache.dir,
+      [CHECKS_V1_ENV_VAR]: reportFile,
+    });
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -706,6 +775,7 @@ export async function runWorkerVerifyCommand(params: {
         durationMs: Date.now() - started,
         stdout: redactWorkerSecrets(stdout),
         stderr: redactWorkerSecrets(stderr),
+        ...(reportDir ? readStandaloneReport(reportFile) : {}),
       });
     };
 
@@ -760,6 +830,7 @@ export async function runWorkerVerifyCommand(params: {
       finish(code, sig);
     });
   }).finally(() => {
+    if (reportDir) fs.rmSync(reportDir, {recursive: true, force: true});
     if (cache.temporary) fs.rmSync(cache.dir, {recursive: true, force: true});
   });
 }

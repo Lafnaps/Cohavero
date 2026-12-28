@@ -49,6 +49,9 @@ import { inspectRegisteredDrain } from "./service-lifecycle.ts";
 import { drainLoopback } from "./manager-shutdown.ts";
 import {getMaxConcurrentGlobal} from './worker-pool-scheduler.ts';
 import type {ActiveWorkersSnapshot} from './worker-pool-schema.ts';
+import {
+  installPitfallsInboxSchema, listPitfallsInbox, PITFALL_STATUSES, resolvePitfallInboxItem,
+} from "./pitfalls-inbox.ts";
 import { diagnosticStatus } from "./stall-diagnostics.ts";
 import { buildManagerHealthPayload, sanitizeExternalWorkIntent } from "./same-task-authority.ts";
 import {
@@ -792,6 +795,67 @@ export async function handleManagerWorkspaceRoute(
     );
     const { path: _discard, storage: _discardStorage, ...visible } = item;
     json(res, 201, visible);
+    return true;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/pitfalls-inbox") {
+    res.setHeader("Cache-Control", "no-store");
+    const params = url.searchParams;
+    const requested = params.get("status") ?? "pending";
+    const status = requested === "all" ? "all" : PITFALL_STATUSES.find(value => value === requested);
+    if (!status || params.getAll("status").length > 1) {
+      json(res, 400, {error: "Invalid pitfall status", code: "PITFALL_INVALID_STATUS"});
+      return true;
+    }
+    const projectId = params.get("projectId")?.trim();
+    const taskId = params.get("taskId")?.trim();
+    if (projectId === "" || taskId === "" || params.getAll("projectId").length > 1 || params.getAll("taskId").length > 1) {
+      json(res, 400, {error: "Expected a non-empty projectId or taskId", code: "PITFALL_INVALID_FILTER"});
+      return true;
+    }
+    const limits = params.getAll("limit");
+    const limit = limits.length ? Number(limits[0]) : 50;
+    if (limits.length > 1 || (limits.length && !/^\d+$/.test(limits[0])) || limit < 1 || limit > 200) {
+      json(res, 400, {error: "Invalid limit parameter", code: "PITFALL_INVALID_LIMIT"});
+      return true;
+    }
+    const projects = projectCatalog.value.projects.map(p => ({id: p.id, name: p.name}));
+    const exists = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pitfalls_inbox'").get();
+    const result = exists
+      ? listPitfallsInbox(store.db, {projectId, status, taskId, limit})
+      : {items: [], counts: {pending: 0, promoted: 0, dismissed: 0, total: 0}};
+    json(res, 200, {...result, projects});
+    return true;
+  }
+
+  if (req.method === "POST" && parts.length === 4 && parts[0] === "api" &&
+      parts[1] === "pitfalls-inbox" && parts[3] === "resolve") {
+    if (state.shuttingDown) {
+      json(res, 503, {error: "Manager is shutting down", code: "MANAGER_SHUTTING_DOWN"});
+      return true;
+    }
+    let id = "";
+    try { id = decodeURIComponent(parts[2]); } catch { /* Invalid percent encoding. */ }
+    if (!id.trim()) {
+      json(res, 400, {error: "Invalid pitfall ID", code: "PITFALL_INVALID_ID"});
+      return true;
+    }
+    const data = await body(req);
+    if (state.shuttingDown) {
+      json(res, 503, {error: "Manager is shutting down", code: "MANAGER_SHUTTING_DOWN"});
+      return true;
+    }
+    installPitfallsInboxSchema(store.db);
+    try {
+      const item = resolvePitfallInboxItem(store.db, {
+        id, status: data.status, kbTargetRef: data.kbTargetRef ?? null,
+        reviewedBy: typeof data.reviewedBy === "string" ? data.reviewedBy : "owner",
+      });
+      json(res, 200, {item});
+    } catch (error: any) {
+      if (error?.status !== 400 && error?.status !== 404) throw error;
+      json(res, error.status, {error: error.message, code: error.code});
+    }
     return true;
   }
 

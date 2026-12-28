@@ -1,8 +1,10 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {containsSensitiveText} from './worker-context-input.ts';
+import {WORKER_ROLES} from './worker-pool-defaults.ts';
 import {
   deriveBatchStatus, isWslDistro, redactWorkerSecrets,
   type ActiveWorker, type ActiveWorkerBatch, type ActiveWorkerPoolSummary, type WorkerLiveTelemetry,
+  type WorkerRevisionVerification,
 } from './worker-pool-schema.ts';
 
 // Both views use the same partial indexes, including runs awaiting a final batch update.
@@ -22,6 +24,7 @@ function activeRows(view: 'chat' | 'list' | 'monitor') {
     ${!details ? '' : `, b.project_id AS projectId, b.wake_on AS wakeOn,
       json_extract(c.data,'$.title') AS chatTitle, json_extract(c.data,'$.entity') AS entity,
       w.id AS workerId, w.label, w.workspace_mode AS workspace, w.engine, w.profile, w.model, w.effort,
+      w.resolved_config_json, w.revision_json,
       w.created_at AS workerCreated, w.started_at AS startedAt, w.finished_at AS finishedAt,
       w.error_message IS NOT NULL AS hasError,
       CASE WHEN json_valid(w.request_json) THEN json_extract(w.request_json,'$.wslDistro') END AS wslDistro`}
@@ -33,7 +36,9 @@ function activeRows(view: 'chat' | 'list' | 'monitor') {
 
 type StateRow = {conversationId: string; batchId: string; cardMessageId: string | null; batchStatus: string; createdAt: string; status: ActiveWorker['status'] | null};
 type BatchRow = StateRow & ActiveWorker & Pick<ActiveWorkerBatch,
-  'conversationId' | 'projectId' | 'wakeOn' | 'chatTitle' | 'entity'> & {workerCreated: string; hasError: number};
+  'conversationId' | 'projectId' | 'wakeOn' | 'chatTitle' | 'entity'> & {
+    workerCreated: string; hasError: number; resolved_config_json: string | null; revision_json: string | null;
+  };
 
 // Build the whole conversation list in one indexed read, including when idle.
 export function activeConversationSummaries(db: DatabaseSync, id?: string) {
@@ -72,6 +77,22 @@ function displayText(value: string | null) {
   return containsSensitiveText(safe) ? '[redacted]' : safe;
 }
 
+function monitorFields(raw: string | null): Record<string, unknown> {
+  try {
+    const value = raw && JSON.parse(raw);
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  } catch { /* Older or damaged rows may have no usable metadata. */ }
+  return {};
+}
+
+function monitorRevision(raw: string | null): WorkerRevisionVerification | null {
+  const {requestedRef, resolvedSha, actualSha, verified} = monitorFields(raw);
+  const isSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
+  if (typeof requestedRef !== 'string' || !isSha(resolvedSha) ||
+      !(actualSha === null || isSha(actualSha)) || typeof verified !== 'boolean') return null;
+  return {requestedRef: displayText(requestedRef), resolvedSha, actualSha, verified};
+}
+
 export function activeWorkerBatches(db: DatabaseSync, projects: ReadonlyMap<string, string>,
     liveTelemetry?: ReadonlyMap<string, WorkerLiveTelemetry>) {
   const rows = db.prepare(activeRows('monitor')).all() as unknown as BatchRow[];
@@ -89,8 +110,11 @@ export function activeWorkerBatches(db: DatabaseSync, projects: ReadonlyMap<stri
       batches.set(row.batchId, batch);
     }
     if (!row.workerId) continue;
+    const {role} = monitorFields(row.resolved_config_json);
     batch.workers.push({
       workerId: row.workerId, label: displayText(row.label), status: row.status,
+      role: WORKER_ROLES.find(candidate => candidate === role) ?? null,
+      revision: monitorRevision(row.revision_json),
       workspace: row.workspace, engine: row.engine, profile: displayText(row.profile) || null,
       model: displayText(row.model) || null, effort: displayText(row.effort),
       wslDistro: isWslDistro(row.wslDistro) ? displayText(row.wslDistro) : null,

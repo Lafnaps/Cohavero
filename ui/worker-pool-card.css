@@ -65,12 +65,29 @@
 .worker-pool-badge {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
   background: rgba(255, 255, 255, 0.08);
   color: var(--text, #e6edf3);
+}
+
+.worker-pool-role {
+  color: #b6dcff;
+  background: #355a804d;
+}
+
+.worker-pool-revision {
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.worker-pool-revision bdi {
+  font-family: var(--mono, ui-monospace, monospace);
 }
 
 .worker-pool-badge.status-running,
@@ -129,6 +146,7 @@
   flex-wrap: wrap;
 }
 
+.worker-pool-config-meta,
 .worker-telemetry-line {
   display: flex;
   flex-wrap: wrap;
@@ -143,6 +161,7 @@
   line-height: 1.45;
 }
 
+.worker-pool-config-meta > *,
 .worker-telemetry-line > * {
   min-width: 0;
 }

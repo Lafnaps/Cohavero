@@ -1,6 +1,7 @@
 import type http from 'node:http';
 import type {Store} from './store.ts';
 import {AttachmentMetadataError} from './store.ts';
+import {listTaskCheckReports, type StoredTaskCheckReport} from './checks-v1.ts';
 import {findNewerInFamily} from './live-model-catalog.ts';
 import {CodexAgent} from './codex.ts';
 import {geminiSettingsView} from './gemini-integration.ts';
@@ -38,6 +39,22 @@ function unsignedParam(params: URLSearchParams, name: string, max: number) {
     throw Object.assign(Error(`Invalid ${name} parameter`), {status: 400});
   }
   return value;
+}
+
+function readChecks(store: Store, filter: Parameters<typeof listTaskCheckReports>[1]) {
+  const exists = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_check_reports'").get();
+  return exists ? listTaskCheckReports(store.db, filter) : [];
+}
+
+function checksByTask(store: Store, conversationId: string) {
+  const grouped = new Map<string, StoredTaskCheckReport[]>();
+  for (const report of readChecks(store, {conversationId, limit: 200})) {
+    if (report.taskId === null) continue;
+    const group = grouped.get(report.taskId);
+    if (group) group.push(report);
+    else grouped.set(report.taskId, [report]);
+  }
+  return grouped;
 }
 
 function chatPage(store: Store, id: string, params: URLSearchParams, works: readonly Work[]) {
@@ -211,6 +228,23 @@ export async function handleConversationReadRoute(
     return true;
   }
 
+  if (parts.length === 4 && parts[3] === 'checks') {
+    res.setHeader('Cache-Control', 'no-store');
+    const limits = url.searchParams.getAll('limit');
+    const limit = limits.length ? Number(limits[0]) : 50;
+    if (limits.length > 1 || (limits.length && !/^\d+$/.test(limits[0])) || limit < 1 || limit > 200) {
+      json(res, 400, {error: 'Invalid limit parameter', code: 'CHECKS_INVALID_LIMIT'});
+      return true;
+    }
+    const checks = readChecks(store, {
+      conversationId: id, limit,
+      taskId: url.searchParams.get('taskId')?.trim() || undefined,
+      workerId: url.searchParams.get('workerId')?.trim() || undefined,
+    });
+    json(res, 200, {conversationId: id, checks});
+    return true;
+  }
+
   if (parts[3] === 'tasks') {
     const completedLimit = unsignedParam(url.searchParams, 'completedLimit', 1000) || null;
     const completedOffset = unsignedParam(url.searchParams, 'completedOffset', 100000);
@@ -249,9 +283,14 @@ export async function handleConversationReadRoute(
     const usage = workspaceMail.usageBatch(visibleWorks);
     const origins = readTaskOrigins(store.db, id, visibleWorks);
     const hasRollingMinuteUsage = usage.some((u) => u.createdLastMinute > 0);
-    const tasks = visibleWorks.map((w, index) =>
-      projectPublicTaskWork(w, workspaceMail.limits(w), usage[index], origins[index]),
-    );
+    const reports = checksByTask(store, id);
+    const tasks = visibleWorks.map((w, index) => {
+      const taskReports = reports.get(w.id);
+      return {
+        ...projectPublicTaskWork(w, workspaceMail.limits(w), usage[index], origins[index]),
+        ...(taskReports?.length ? {checkReports: taskReports} : {}),
+      };
+    });
     const originByWorkId = new Map(visibleWorks.map((w, index) => [w.id, origins[index]?.originMessageId]));
     const visibleUserTasks = ownerTasks.userTasks(id, visibleWorks, originByWorkId);
     const allUserTasks = visibleWorks.length < allWorks.length
@@ -342,13 +381,17 @@ export async function handleConversationReadRoute(
     );
     const progressTasks = progressTaskStates(store, current, ownerWorks);
     const activeWork = current.activeTaskId ? ownerWorks.find((w) => w.id === current.activeTaskId) || null : null;
+    const taskReports = activeWork && checksByTask(store, id).get(activeWork.id);
     const activeTask = activeWork
-      ? projectPublicTaskWork(
-          activeWork,
-          workspaceMail.limits(activeWork),
-          workspaceMail.usageBatch([activeWork])[0],
-          readTaskOrigins(store.db, id, [activeWork])[0],
-        )
+      ? {
+          ...projectPublicTaskWork(
+            activeWork,
+            workspaceMail.limits(activeWork),
+            workspaceMail.usageBatch([activeWork])[0],
+            readTaskOrigins(store.db, id, [activeWork])[0],
+          ),
+          ...(taskReports?.length ? {checkReports: taskReports} : {}),
+        }
       : null;
     const taskOptions = ownerWorks.map((w) => ({id: w.id, title: w.title || 'Task'}));
     // 112-V2-P2-02: Only include completed task evidence for currently unread, unheld

@@ -401,6 +401,108 @@
 .task-workspace-panel .task-checks-list .failed > :first-child {
   color: var(--danger, #ffadb5);
 }
+.task-checks,
+.task-check-reports,
+.task-check-report {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.task-check-reports {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-block-start: 8px;
+}
+.task-check-report {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--card-paint, #0e1b2e);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.task-check-header,
+.task-check-artifacts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 7px;
+}
+.task-check-header > *,
+.task-check-artifacts li {
+  min-width: 0;
+}
+.task-check-header {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+}
+.task-check-id,
+.task-check-sha {
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.task-check-id {
+  font-weight: 600;
+}
+.task-check-sha,
+.task-check-duration,
+.task-check-metrics-table thead {
+  color: var(--muted);
+}
+.task-check-duration {
+  margin-inline-start: auto;
+}
+.task-check-pill {
+  border-radius: 999px;
+  padding: 1px 7px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-weight: 600;
+}
+.task-check-report .status-pass { color: #9ed9b5; }
+.task-check-report .status-warn { color: #f4c784; }
+.task-check-report :is(.status-fail, .status-error) { color: #ffadb5; }
+.task-check-report .status-info { color: #b6dcff; }
+.task-check-report :is(.status-skipped, .status-inconclusive) { color: var(--muted); }
+.task-check-report p {
+  margin-block: 6px 0;
+  white-space: pre-wrap;
+}
+.task-check-metrics-scroll {
+  margin-block-start: 8px;
+  overflow-x: auto;
+  max-width: 100%;
+}
+.task-check-metrics-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.task-check-metrics-table :is(th, td) {
+  padding: 4px;
+  border-block-end: 1px solid var(--line);
+  text-align: end;
+}
+.task-check-metrics-table th:first-child {
+  text-align: start;
+}
+.task-check-metrics-table td {
+  white-space: nowrap;
+}
+.task-check-artifacts {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+}
+.task-check-artifacts li {
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--bg, #121d27);
+}
+.task-check-artifacts code {
+  color: var(--accent);
+  white-space: normal;
+  unicode-bidi: isolate;
+}
 .task-workspace-panel .task-edit {
   display: grid;
   gap: 7px;

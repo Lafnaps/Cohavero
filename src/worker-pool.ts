@@ -1,4 +1,9 @@
 import {assertWslAllowed} from './worker-pool-wsl.ts';
+import {
+  installChecksV1Schema, parseChecksV1Payload, readChecksV1ReportFile, recordTaskCheckReports,
+  summarizeChecksBundleForCard, type ValidatedChecksBundleV1,
+} from './checks-v1.ts';
+import {backfillPitfallsFromWorkerRuns, ingestPitfalls, installPitfallsInboxSchema} from './pitfalls-inbox.ts';
 import {resolveInheritedWorkerConfig, type ResolvedWorkerConfigSnapshot} from './worker-pool-defaults.ts';
 import {workerScratchBases, trackChildScratch} from './ephemeral-scratch.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
@@ -168,6 +173,7 @@ interface PreparedWorkerItem {
 }
 
 interface QueuedWorkerItem extends PreparedWorkerItem {
+  projectId: string;
   workerId: string;
   batchId: string;
   conversationId: string;
@@ -177,6 +183,8 @@ interface QueuedWorkerItem extends PreparedWorkerItem {
 }
 
 interface PendingWorkerFinalization {
+  projectId: string;
+  label: string;
   workerId: string;
   batchId: string;
   conversationId: string;
@@ -193,6 +201,8 @@ interface PendingWorkerFinalization {
   scopeViolations: string[];
   diffStat: string;
   verifyResult: WorkerVerifyResult | null;
+  checksReport: ValidatedChecksBundleV1 | null;
+  checksExpectedHeadSha: string | null;
   revision: WorkerRevisionVerification | null;
   whitespaceCheck: HostWhitespaceCheckResult | null;
   summary: string;
@@ -288,6 +298,7 @@ function rowToWorker(row: any): WorkerRunRecord {
     diffStat: String(row.diff_stat || ''),
     verifyCommand: row.verify_command ?? null,
     verifyResult: parseResult<WorkerVerifyResult>(row.verify_result_json),
+    checksReport: parseResult<ValidatedChecksBundleV1>(row.checks_report_json),
     role: resolvedConfig?.role ?? null,
     resolvedConfig,
     revision: parseResult<WorkerRevisionVerification>(row.revision_json),
@@ -313,6 +324,25 @@ function workerOutputRedactor(env: Record<string, string>) {
   if (!values.length) return (text: string) => text;
   const pattern = new RegExp(values.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
   return (text: string) => text.replace(pattern, '[REDACTED]');
+}
+
+// Scrub producer text before either SQLite projection. Never substitute into
+// serialized JSON, where a short environment value could change a SHA or verdict.
+function redactCheckDiagnostics(bundle: ValidatedChecksBundleV1, redactEnv: (value: string) => string) {
+  const redact = (value: string) => redactWorkerSecrets(redactEnv(value));
+  for (const check of bundle.checks) {
+    check.summary = redact(check.summary);
+    for (const metric of check.metrics) {
+      metric.name = redact(metric.name);
+      if (metric.unit) metric.unit = redact(metric.unit);
+    }
+    for (const ref of check.artifactRefs ?? []) {
+      ref.label = redact(ref.label);
+      ref.path = redact(ref.path);
+    }
+    check.checkId = redactWorkerSecrets(check.checkId);
+  }
+  bundle.revisionMismatches = bundle.revisionMismatches.map(redactWorkerSecrets);
 }
 
 function buildWorkerPrompt(item: NormalizedWorkerItemRequest, workspaceMode: WorkerWorkspaceMode): string {
@@ -379,6 +409,7 @@ function serializePublicWorker(w: WorkerRunRecord) {
     changedFiles: w.changedFiles,
     scopeViolations: w.scopeViolations,
     verifyCommand: w.verifyCommand,
+    checksReport: w.checksReport ?? null,
     verifyResult: w.verifyResult
       ? {
           command: w.verifyResult.command,
@@ -398,6 +429,12 @@ function serializePublicWorker(w: WorkerRunRecord) {
     startedAt: w.startedAt,
     finishedAt: w.finishedAt,
   };
+}
+
+function checksSummaryLine(report: ValidatedChecksBundleV1) {
+  if (report.schemaError !== null) return 'checks: schema error: ' + report.schemaError;
+  const {passed, warned, failed, skipped, revisionVerified} = summarizeChecksBundleForCard(report);
+  return `checks: ${passed} passed, ${warned} warned, ${failed} failed, ${skipped} skipped (revisionVerified=${revisionVerified})`;
 }
 
 function buildWakeText(batch: WorkerBatchRecord, workers: readonly WorkerRunRecord[], singleWorker?: WorkerRunRecord): string {
@@ -423,6 +460,7 @@ function buildWakeText(batch: WorkerBatchRecord, workers: readonly WorkerRunReco
             `  verify: exitCode=${w.verifyResult.exitCode ?? 'null'}${w.verifyResult.timedOut ? ' (timeout)' : ''} (${w.verifyResult.durationMs}ms)`,
           ]
         : []),
+      ...(w.checksReport ? ['  ' + checksSummaryLine(w.checksReport)] : []),
       ...(w.diffStat ? [`  diffStat: ${w.diffStat.replace(/\s+/g, ' ').slice(0, 400)}`] : []),
       ...(w.learnedPitfalls ?? []).slice(0, 3).map(p => '  pitfall: ' + redactWorkerSecrets(p).slice(0, 180)),
       ...(w.summary ? [`  summary: ${w.summary.slice(0, 600)}`] : []),
@@ -475,6 +513,8 @@ export class WorkerPoolService {
 
   constructor(private readonly deps: WorkerPoolDeps) {
     installWorkerPoolSchema(deps.store.db);
+    installChecksV1Schema(deps.store.db);
+    installPitfallsInboxSchema(deps.store.db);
     this.execWorker = deps.execWorker ?? createDefaultWorkerExecutor(deps.cfg);
     this.verifyRunner = deps.verifyRunner ?? runWorkerVerifyCommand;
     this.createWorktreeFn = deps.createWorktree ?? createWorkerWorktree;
@@ -1252,6 +1292,7 @@ export class WorkerPoolService {
     for (let i = 0; i < committedWorkers.length; i++) {
       this.queue.push({
         ...preparedWorkers[i],
+        projectId: batchRecord.projectId,
         workerId: committedWorkers[i].id,
         batchId: batchRecord.id,
         conversationId: chat.id,
@@ -1595,6 +1636,8 @@ export class WorkerPoolService {
       return false;
     };
     let verifyResult: WorkerVerifyResult | null = null;
+    let checksReport: ValidatedChecksBundleV1 | null = null;
+    let checksExpectedHeadSha: string | null = null;
     let rawOutput = '';
     let rawStdout = '';
     let rawStderr = '';
@@ -1825,9 +1868,11 @@ export class WorkerPoolService {
               engine: target.engine, profilePath: target.profile.path, tempDir, linkIgnoredDirs: item.normalized.linkIgnoredDirs,
             });
           }
-          verifyResult = await this.verifyRunner({
+          const reportPath = runtime.wsl ? undefined : path.join(runtime.scratchRoot, 'verify-report.json');
+          const {checksReportRaw, checksReportReadError, ...cleanVerify} = await this.verifyRunner({
             cfg: this.deps.cfg,
             workerId: runtime.workerId,
+            reportPath,
             wslDistro: item.normalized.wslDistro,
             command: item.normalized.verifyCommand,
             cwd: runtime.worktreePath,
@@ -1837,7 +1882,7 @@ export class WorkerPoolService {
             signal: runtime.controller.signal,
             onChild: bindChild,
           });
-          verifyResult = {...verifyResult, stdout: redactEnv(verifyResult.stdout), stderr: redactEnv(verifyResult.stderr)};
+          verifyResult = {...cleanVerify, stdout: redactEnv(cleanVerify.stdout), stderr: redactEnv(cleanVerify.stderr)};
 
           if (!linksIntact()) return;
           detachLinks();
@@ -1858,6 +1903,25 @@ export class WorkerPoolService {
             markCancelled('Cancelled after verification');
             return;
           }
+
+          checksExpectedHeadSha = postVerify.headSha || runtime.baseSha;
+          const expected = {expectedHeadSha: checksExpectedHeadSha, expectedBaseSha: runtime.baseSha};
+          if (runtime.wsl || checksReportRaw !== undefined || checksReportReadError !== undefined) {
+            if (checksReportReadError) {
+              checksReport = {
+                version: 1, checks: [], revisionVerified: false, revisionMismatches: [],
+                schemaError: checksReportReadError, hasFailure: true,
+              };
+            } else if (typeof checksReportRaw === 'string') {
+              checksReport = parseChecksV1Payload(checksReportRaw, expected);
+            }
+          } else if (reportPath) {
+            checksReport = readChecksV1ReportFile(reportPath, expected);
+          }
+          if (reportPath) {
+            try { fs.unlinkSync(reportPath); } catch { /* Missing or left for scratch cleanup. */ }
+          }
+          if (checksReport) redactCheckDiagnostics(checksReport, redactEnv);
 
           changedFiles = postVerify.changedFiles;
           diffStat = postVerify.diffStat;
@@ -1912,6 +1976,22 @@ export class WorkerPoolService {
           errorMessage = verifyResult.timedOut
             ? `verifyCommand timed out after ${Math.round(verifyResult.durationMs / 1000)}s.`
             : `verifyCommand exited with code ${verifyResult.exitCode ?? 'null'}.`;
+          return;
+        }
+        if (checksReport && checksReport.schemaError !== null) {
+          finalStatus = 'verify_failed';
+          errorMessage = 'Checks v1 report schema error: ' + checksReport.schemaError;
+          return;
+        }
+        if (checksReport && (!checksReport.revisionVerified || checksReport.revisionMismatches.length > 0)) {
+          finalStatus = 'verify_failed';
+          errorMessage = 'Checks v1 report revision mismatch: ' + (checksReport.revisionMismatches.join(', ') || 'unverified');
+          return;
+        }
+        if (checksReport?.hasFailure) {
+          finalStatus = 'verify_failed';
+          errorMessage = 'Checks v1 report failed: ' + checksReport.checks
+            .filter(c => c.status === 'fail' || c.status === 'error').map(c => c.checkId).join(', ');
           return;
         }
         if (whitespaceCheck && !whitespaceCheck.ok) {
@@ -2031,6 +2111,7 @@ export class WorkerPoolService {
             `Exit code: ${exitCode === null ? 'n/a' : exitCode}${exitSignal ? ` (signal=${exitSignal})` : ''}`,
             `Goal: ${item.normalized.goal}`,
             ...(errorMessage ? [`Error: ${errorMessage}`] : []),
+            ...(checksReport ? [checksSummaryLine(checksReport), 'checksReport: ' + JSON.stringify(checksReport)] : []),
             ...(activityLog || runtime.telemetry ? [
               '', '--- TELEMETRY & ACTIVITY LOG ---',
               ...(runtime.telemetry ? [JSON.stringify(runtime.telemetry)] : []),
@@ -2099,6 +2180,8 @@ export class WorkerPoolService {
       }
 
       const pendingFin: PendingWorkerFinalization = {
+        projectId: item.projectId,
+        label: item.normalized.label,
         workerId: runtime.workerId,
         batchId: runtime.batchId,
         conversationId: runtime.conversationId,
@@ -2116,6 +2199,8 @@ export class WorkerPoolService {
         scopeViolations,
         diffStat,
         verifyResult,
+        checksReport,
+        checksExpectedHeadSha,
         revision,
         whitespaceCheck,
         summary, learnedPitfalls,
@@ -2193,7 +2278,7 @@ export class WorkerPoolService {
             `UPDATE worker_runs
              SET status = ?, worktree_path = NULL, branch_name = ?, commit_sha = ?,
                  changed_files_json = ?, scope_violations_json = ?, diff_stat = ?,
-                 verify_result_json = ?, summary = ?, learned_pitfalls_json = ?, error_message = ?,
+                 verify_result_json = ?, checks_report_json = ?, summary = ?, learned_pitfalls_json = ?, error_message = ?,
                  revision_json = ?, whitespace_check_json = ?,
                  transcript_attachment_id = ?, finished_at = ?
              WHERE id = ?`,
@@ -2206,6 +2291,7 @@ export class WorkerPoolService {
             JSON.stringify(pf.scopeViolations),
             pf.diffStat,
             pf.verifyResult ? JSON.stringify(pf.verifyResult) : null,
+            pf.checksReport ? JSON.stringify(pf.checksReport) : null,
             pf.summary, JSON.stringify(pf.learnedPitfalls),
             committedAsCancelled ? pf.errorMessage || 'Cancelled' : pf.errorMessage,
             pf.revision ? JSON.stringify(pf.revision) : null,
@@ -2214,6 +2300,23 @@ export class WorkerPoolService {
             pf.finishedAt,
             pf.workerId,
           );
+
+        if (!committedAsCancelled) {
+          if (pf.checksReport && pf.checksReport.schemaError === null && pf.checksReport.checks.length) {
+            recordTaskCheckReports(this.deps.store.db, {
+              conversationId: pf.conversationId, projectId: pf.projectId, taskId: pf.taskId,
+              workerId: pf.workerId, batchId: pf.batchId, expectedHeadSha: pf.checksExpectedHeadSha,
+              bundle: pf.checksReport, nowIso: pf.finishedAt,
+            });
+          }
+          if (pf.learnedPitfalls.length) {
+            ingestPitfalls(this.deps.store.db, {
+              projectId: pf.projectId, conversationId: pf.conversationId, taskId: pf.taskId,
+              sourceKind: 'worker', sourceId: pf.workerId, sourceLabel: pf.label,
+              pitfalls: pf.learnedPitfalls, nowIso: pf.finishedAt,
+            });
+          }
+        }
 
         const batch = this.getBatch(pf.batchId);
         if (!batch) return;
@@ -2966,6 +3069,15 @@ export class WorkerPoolService {
         pruneDirs.add(run.baseWorkdir);
       }
     }
+
+    try {
+      // The legacy backfill only checks the ledger, so exclude cancelled partial reports too.
+      this.deps.store.db.exec(`
+        INSERT OR IGNORE INTO pitfalls_inbox_worker_runs (project_id, source_id)
+        SELECT project_id, id FROM worker_runs WHERE status = 'cancelled' AND learned_pitfalls_json <> '[]'
+      `);
+      backfillPitfallsFromWorkerRuns(this.deps.store.db, 500);
+    } catch { /* Inbox recovery must not block worker reconciliation. */ }
 
     for (const dir of pruneDirs) {
       void pruneGitWorktrees(dir).catch(() => {});

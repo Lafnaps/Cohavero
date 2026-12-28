@@ -30,6 +30,7 @@
 }
 .worker-monitor :is(strong,bdi,h2,h3,small) { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .worker-monitor-line > strong { flex: 1 1 120px; }
+.worker-monitor-line .worker-pool-badge { max-width: 100%; padding-inline: 6px; }
 .worker-monitor-stats { gap: 8px 18px; margin-block-start: 10px; font-size: 13px; color: #bfd1e1; }
 .worker-monitor-stats strong { color: #74ded9; }
 .worker-monitor button { flex: none; font-size: 12px; min-height: 30px; padding: 4px 10px; border-radius: 8px; }

@@ -5,7 +5,8 @@ import {killProcessTree} from './process-lifecycle.ts';
 import {applyNonInteractiveGitEnv, type WorkerPoolConfig} from './config.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
 import type {WorkerEngineExecInput, WorkerEngineExecOutput} from './worker-pool-exec.ts';
-import {DEFAULT_WSL_CODEX_PATH, isWslDistro, redactWorkerSecrets, type WorkerLiveTelemetry, type WorkerVerifyResult} from './worker-pool-schema.ts';
+import type {WorkerVerifyExecutionResult} from './worker-pool-git.ts';
+import {DEFAULT_WSL_CODEX_PATH, isWslDistro, redactWorkerSecrets, type WorkerLiveTelemetry} from './worker-pool-schema.ts';
 import {sanitizeTelemetryLabel} from './worker-stream-telemetry.ts';
 
 // Keep the host, WSL job header and independent Linux validation on one policy.
@@ -282,7 +283,9 @@ def worker_env(job, home, tmp, sqlite, user):
                PATH='/usr/local/bin:/usr/bin:/bin', LANG='C.UTF-8', PYTHONUTF8='1',
                PYTHONDONTWRITEBYTECODE='1', PYTHONPYCACHEPREFIX=pycache,
                GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never')
-    if 'command' not in job:
+    if 'command' in job:
+        env['COHAVERO_REPORT_PATH'] = os.path.dirname(tmp) + '/metrics.json'
+    else:
         env.update(CODEX_HOME=home, CODEX_SQLITE_HOME=sqlite)
     git_env = job.get('git_env')
     if isinstance(git_env, dict):
@@ -357,6 +360,27 @@ def read_output(out):
             raise RuntimeError('Expected a regular Codex output file with one link')
         return f.read(1048576).decode('utf-8', 'replace')
 
+def read_checks_report(report_path):
+    try:
+        fd = os.open(report_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return dict(checks_report_error='Expected a regular report file without hard links')
+            with os.fdopen(fd, 'rb', closefd=False) as report:
+                data = report.read(256 * 1024 + 1)
+            if len(data) > 256 * 1024:
+                return dict(checks_report_error='Report exceeds the byte limit')
+            return dict(checks_report_raw=data.decode('utf-8'))
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return {}
+    except UnicodeDecodeError:
+        return dict(checks_report_error='Invalid report JSON')
+    except OSError:
+        return dict(checks_report_error='Cannot read report file')
+
 def run():
     for d in (home,tmp,sqlite): os.mkdir(d,0o700)
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -399,6 +423,7 @@ def run():
         stderr.seek(max(0, os.fstat(stderr.fileno()).st_size - limit))
         result['stderr'] = stderr.read(limit).decode('utf-8', 'replace')
         if verify:
+            result.update(read_checks_report(base + '/metrics.json'))
             stdout.seek(0)
             result['stdout'] = stdout.read(limit).decode('utf-8', 'replace')
         else:
@@ -455,10 +480,14 @@ interface WslReceipt {
   streaming?: boolean;
   activity_log?: string;
   telemetry?: unknown;
+  checks_report_raw?: string;
+  checks_report_error?: string;
 }
 
+type LaunchResult = WorkerEngineExecOutput & Pick<WorkerVerifyExecutionResult, 'checksReportRaw' | 'checksReportReadError'>;
+
 async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
-                      start: Launcher = spawn): Promise<WorkerEngineExecOutput> {
+                      start: Launcher = spawn): Promise<LaunchResult> {
   const args = ['-d', distro, '--', '/usr/bin/env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin',
     'LANG=C.UTF-8', 'PYTHONUTF8=1', '/usr/bin/python3', '-I', '-X', 'utf8', '-c', bootstrap];
   const header = JSON.stringify({id: input.workerId, cwd: winPathToWslPath(input.cwd),
@@ -466,7 +495,7 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
     extra_env: input.extraEnv && safeWorkerExtraEnv(input.extraEnv)}) + '\n';
   const env: NodeJS.ProcessEnv = {WSLENV: ''};
   for (const key of ['SystemRoot', 'USERPROFILE', 'LOCALAPPDATA', 'PATH']) env[key] = process.env[key];
-  const result: WorkerEngineExecOutput = {
+  const result: LaunchResult = {
     rawOutput: '', stdout: '', stderr: '', exitCode: null, exitSignal: null, timedOut: false, aborted: input.signal.aborted,
   };
   if (result.aborted) return result;
@@ -554,6 +583,9 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
       result.telemetry = readTelemetry(receipt.telemetry) ?? result.telemetry ?? null;
       result.activityLog = redactWslText(receipt.activity_log ?? '');
       result.streaming = receipt.streaming === true;
+    } else {
+      if (typeof receipt.checks_report_raw === 'string') result.checksReportRaw = receipt.checks_report_raw;
+      if (typeof receipt.checks_report_error === 'string') result.checksReportReadError = receipt.checks_report_error;
     }
     result.exitCode = Number.isInteger(receipt.code) ? receipt.code : null;
     result.stdout = redactWslText(receipt.stdout ?? '');
@@ -569,7 +601,7 @@ async function launch(input: Launch, distro: string, job: object, auth?: Buffer,
   }
 }
 
-export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPoolConfig, start?: Launcher) {
+export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPoolConfig, start?: Launcher): Promise<WorkerEngineExecOutput> {
   const distro = input.wslDistro!;
   assertWslAllowed(pool, distro, start ? 'win32' : process.platform);
   checkId(input.workerId);
@@ -597,7 +629,7 @@ export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPo
 
 export async function runWslVerify(
     input: Launch & {wslDistro: string; command: string; gitEnv?: {GIT_TERMINAL_PROMPT?: string; GCM_INTERACTIVE?: string}},
-    pool?: WorkerPoolConfig, start?: Launcher): Promise<WorkerVerifyResult> {
+    pool?: WorkerPoolConfig, start?: Launcher): Promise<WorkerVerifyExecutionResult> {
   assertWslAllowed(pool, input.wslDistro, start ? 'win32' : process.platform);
   checkId(input.workerId);
   const normalizedGit = applyNonInteractiveGitEnv({...input.gitEnv}, {preserveExisting: true});

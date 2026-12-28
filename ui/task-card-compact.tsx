@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import type { StoredTaskCheckReport } from '../src/checks-v1';
 import {LazyDetails} from './lazy-details';
 import { ChatMarkdown } from "./chat-markdown";
 import { ProgressTime } from "./chat-progress";
@@ -41,6 +42,62 @@ type TaskCardProps = {
   isFiltered?: boolean;
 };
 
+function TaskCheckReport({report: r}: {report: StoredTaskCheckReport}) {
+  const {t, fmt} = useI18n();
+  const duration = r.durationMs < 1000
+    ? t('checksV1.durationMs', {ms: fmt.number(r.durationMs)})
+    : r.durationMs < 60_000
+      ? t('audit.elapsedSec', {seconds: fmt.number(r.durationMs / 1000)})
+      : t('taskTime.minutesOnly', {minutes: fmt.number(r.durationMs / 60_000, 2)});
+
+  return <article className="task-check-report">
+    <header className="task-check-header">
+      <bdi className="task-check-id" dir="ltr">{r.checkId}</bdi>
+      <span className={`task-check-pill status-${r.status}`}>{t(`checksV1.status.${r.status}`)}</span>
+      <bdi className="task-check-sha" dir="ltr" title={r.headSha}>{r.headSha.slice(0, 8)}</bdi>
+      {!r.revisionVerified && <span className="task-check-pill status-warn">{t('checksV1.revisionMismatch')}</span>}
+      <bdi className="task-check-duration" dir="ltr">{duration}</bdi>
+    </header>
+    {r.summary && <p dir="auto">{r.summary}</p>}
+    {r.metrics.length > 0 && (
+      <div className="task-check-metrics-scroll">
+        <table className="task-check-metrics-table" aria-label={r.checkId}>
+          <thead>
+            <tr>
+              <th scope="col">{t('checksV1.colMetric')}</th>
+              <th scope="col">{t('checksV1.colValue')}</th>
+              <th scope="col">{t('checksV1.colBaseline')}</th>
+              <th scope="col">{t('checksV1.colDelta')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {r.metrics.map((metric, index) => (
+              <tr key={index} className={metric.status && `status-${metric.status}`}>
+                <th scope="row" aria-label={metric.status && `${metric.name} · ${t(`checksV1.status.${metric.status}`)}`}>
+                  <bdi>{metric.name}</bdi>
+                </th>
+                {(['value', 'baseline', 'delta'] as const).map(field => (
+                  <td key={field}>
+                    <bdi dir="ltr">{metric[field] == null ? '-' :
+                      fmt.number(metric[field], 20) + (metric.unit ? ' ' + metric.unit : '')}</bdi>
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+    {r.artifactRefs.length > 0 && (
+      <ul className="task-check-artifacts">
+        {r.artifactRefs.map((ref, index) => (
+          <li key={index}><bdi>{ref.label}</bdi> <bdi dir="ltr"><code dir="ltr">{ref.path}</code></bdi></li>
+        ))}
+      </ul>
+    )}
+  </article>;
+}
+
 export function TaskCard({
   task,
   chat,
@@ -81,9 +138,12 @@ export function TaskCard({
     ? formatTaskTimeWindow(task.createdAt, undefined, {fmt, t, dir, terminal: false})
     : "";
   const updated = !time && task.updatedAt != null ? new Date(task.updatedAt) : null;
-  const plan = task.plan || [],
-    checks = task.checks || [],
-    passed = checks.filter((c: any) => c.status === "passed").length;
+  const plan = task.plan || [];
+  const checks = task.checks || [];
+  const checkReports: StoredTaskCheckReport[] = Array.isArray(task.checkReports) ? task.checkReports : [];
+  const passed = checks.filter((c: any) => c.status === 'passed').length
+    + checkReports.filter((r) => r.status === 'pass').length;
+  const total = checks.length + checkReports.length;
   const stateLabel = task.status === "waiting_owner" && task.report?.status === "waiting_owner"
     ? task.report.waitFor === "external" ? t('taskState.waiting_external')
       : task.report.waitFor === "owner" ? t('taskCard.state.waiting_owner_owner') : getTaskStateLabel("waiting_owner", t)
@@ -315,17 +375,22 @@ export function TaskCard({
           ))}
         </LazyDetails>
       )}
-      {!!checks.length && (
+      {total > 0 && (
         <details className="task-checks">
-          <summary>{t('taskCard.checksHeading', {passed: fmt.number(passed), total: fmt.number(checks.length)})}</summary>
-          <ul className="task-checks-list">
+          <summary>{t('taskCard.checksHeading', {passed: fmt.number(passed), total: fmt.number(total)})}</summary>
+          {checks.length > 0 && <ul className="task-checks-list">
             {checks.map((check: any, i: number) => (
               <li key={i} className={check.status}>
                 <span>{check.status === "passed" ? "✓" : check.status === "failed" ? "✕" : "○"}</span>
                 <span>{check.text}</span>
               </li>
             ))}
-          </ul>
+          </ul>}
+          {checkReports.length > 0 && (
+            <div className="task-check-reports">
+              {checkReports.map(r => <TaskCheckReport key={r.id} report={r} />)}
+            </div>
+          )}
         </details>
       )}
       <ResultSeen item={insight} post={post} />
