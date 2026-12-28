@@ -56,6 +56,7 @@ function TaskCheckReport({report: r}: {report: StoredTaskCheckReport}) {
       <span className={`task-check-pill status-${r.status}`}>{t(`checksV1.status.${r.status}`)}</span>
       <bdi className="task-check-sha" dir="ltr" title={r.headSha}>{r.headSha.slice(0, 8)}</bdi>
       {!r.revisionVerified && <span className="task-check-pill status-warn">{t('checksV1.revisionMismatch')}</span>}
+      {r.verifyOk === false && <span className="task-check-pill status-fail">{t('checksV1.verifyCommandFailed')}</span>}
       <bdi className="task-check-duration" dir="ltr">{duration}</bdi>
     </header>
     {r.summary && <p dir="auto">{r.summary}</p>}
@@ -142,7 +143,7 @@ export function TaskCard({
   const checks = task.checks || [];
   const checkReports: StoredTaskCheckReport[] = Array.isArray(task.checkReports) ? task.checkReports : [];
   const passed = checks.filter((c: any) => c.status === 'passed').length
-    + checkReports.filter((r) => r.status === 'pass').length;
+    + checkReports.filter(r => r.status === 'pass' && r.revisionVerified && r.verifyOk !== false).length;
   const total = checks.length + checkReports.length;
   const stateLabel = task.status === "waiting_owner" && task.report?.status === "waiting_owner"
     ? task.report.waitFor === "external" ? t('taskState.waiting_external')

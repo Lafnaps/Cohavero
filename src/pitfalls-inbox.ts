@@ -1,6 +1,6 @@
 import {createHash, randomUUID} from 'node:crypto';
 import type {DatabaseSync, SQLOutputValue} from 'node:sqlite';
-import {redactAuditSecrets} from './sidecar-audit-schema.ts';
+import {MAX_AUDIT_FINDINGS, redactAuditSecrets} from './sidecar-audit-schema.ts';
 import {containsSensitiveText} from './worker-context-input.ts';
 
 // OD-617: this inbox only records moderation decisions. A KB reference is
@@ -39,6 +39,7 @@ export interface PitfallsInboxCounts {
 export interface PitfallsInboxListResult {
   items: PitfallInboxRecord[];
   counts: PitfallsInboxCounts;
+  // Older API responses consumed by the UI may omit this field.
   nextCursor?: string | null;
 }
 
@@ -74,6 +75,11 @@ export function installPitfallsInboxSchema(db: DatabaseSync): void {
       source_id TEXT NOT NULL,
       PRIMARY KEY (project_id, source_id)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS pitfalls_inbox_audit_runs (
+      project_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      PRIMARY KEY (project_id, source_id)
+    ) WITHOUT ROWID;
   `);
 }
 
@@ -88,11 +94,13 @@ function screenedText(raw: unknown, limit: number): string | null {
 
 export function sanitizePitfallText(raw: string): string | null {
   const text = screenedText(raw, MAX_PITFALL_TEXT_CHARS);
-  return text && text.length >= 8 ? text : null;
+  // Keep short, two-word instructions such as "Avoid X" while rejecting fragments.
+  return text && (text.length >= 8 || (text.length >= 7 && /\p{L}\s+\p{L}/u.test(text))) ? text : null;
 }
 
 export function computePitfallFingerprint(projectId: string, text: string): string {
-  const normalized = text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[.!;]+$/, '').trimEnd();
+  const normalized = text.trim().replace(/^\[P[0-2]\]\s*/i, '').toLowerCase()
+    .replace(/\s+/g, ' ').replace(/[.!;]+$/, '').trimEnd();
   return createHash('sha256').update(projectId).update('\0').update(normalized).digest('hex');
 }
 
@@ -186,7 +194,7 @@ function prepareIngest(db: DatabaseSync) {
     let deduplicated = 0;
     let skipped = Math.max(0, params.pitfalls.length - MAX_BATCH_SIZE);
     for (const raw of params.pitfalls.slice(0, MAX_BATCH_SIZE)) {
-      const text = sanitizePitfallText(raw);
+      const text = params.sourceKind === 'audit' ? screenedText(raw, MAX_PITFALL_TEXT_CHARS) : sanitizePitfallText(raw);
       if (!text) {
         skipped++;
         continue;
@@ -213,12 +221,113 @@ export function ingestPitfalls(db: DatabaseSync, params: IngestParams) {
   return inSavepoint(db, () => ingest(params));
 }
 
+interface AuditIngestParams extends Omit<IngestParams, 'sourceKind' | 'pitfalls'> {
+  findings: readonly {severity: string; title: string}[];
+}
+
+function prepareAuditIngest(db: DatabaseSync) {
+  const ingest = prepareIngest(db);
+  const claim = db.prepare(`
+    INSERT INTO pitfalls_inbox_audit_runs (project_id, source_id) VALUES (?, ?)
+    ON CONFLICT DO NOTHING
+  `);
+  return ({findings, ...source}: AuditIngestParams) => {
+    const totals = {inserted: 0, deduplicated: 0};
+    // The marker and every chunk share the caller's savepoint.
+    if (!claim.run(source.projectId, source.sourceId).changes) return totals;
+    const eligible = findings.filter(f => (f?.severity === 'P0' || f?.severity === 'P1') &&
+      typeof f.title === 'string').slice(0, MAX_AUDIT_FINDINGS);
+    const nowIso = source.nowIso ?? new Date().toISOString();
+    for (const severity of ['P1', 'P0']) {
+      const titles = eligible.filter(f => f.severity === severity).map(f => f.title);
+      for (let i = 0; i < titles.length; i += MAX_BATCH_SIZE) {
+        const result = ingest({
+          ...source, sourceKind: 'audit', sourceLabel: `${source.sourceLabel ?? 'Audit'} (${severity})`,
+          pitfalls: titles.slice(i, i + MAX_BATCH_SIZE), nowIso,
+        });
+        totals.inserted += result.inserted;
+        totals.deduplicated += result.deduplicated;
+      }
+    }
+    return totals;
+  };
+}
+
+export function ingestAuditFindingsPitfalls(db: DatabaseSync, params: AuditIngestParams) {
+  const ingest = prepareAuditIngest(db);
+  return inSavepoint(db, () => ingest(params));
+}
+
+export function backfillPitfallsFromAuditRuns(db: DatabaseSync, limit?: number) {
+  const totals = {scanned: 0, inserted: 0, deduplicated: 0};
+  const columns = new Set(db.prepare("SELECT name FROM pragma_table_info('audit_runs')").all().map(row => row.name));
+  if (!columns.has('verdict_json') || !columns.has('status')) return totals;
+  const optional = (name: string) => columns.has(name) ? 'r.' + name : 'NULL';
+  const maxRuns = limit == null ? -1 : Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(limit))) || 0;
+  const reports = db.prepare(`
+    SELECT r.id, r.project_id, r.conversation_id, ${optional('task_id')} AS task_id,
+           ${optional('round_number')} AS round_number, ${optional('model_label')} AS model_label,
+           coalesce(${optional('finished_at')}, ${optional('started_at')}) AS seen_at, r.verdict_json
+    FROM audit_runs r
+    WHERE r.status = 'completed'
+      AND CASE WHEN json_valid(r.verdict_json) THEN json_array_length(r.verdict_json, '$.findings') > 0 END
+      AND NOT EXISTS (
+        SELECT 1 FROM pitfalls_inbox_audit_runs a
+        WHERE a.project_id = r.project_id AND a.source_id = r.id
+      )
+    ORDER BY seen_at, r.rowid
+    LIMIT ?
+  `);
+  const ingest = prepareAuditIngest(db);
+  return inSavepoint(db, () => {
+    for (const row of reports.iterate(maxRuns)) {
+      totals.scanned++;
+      const result = ingest({
+        projectId: String(row.project_id), conversationId: String(row.conversation_id),
+        taskId: row.task_id as string | null, sourceId: String(row.id),
+        sourceLabel: row.model_label ? `Audit R${row.round_number ?? 1} · ${row.model_label}` : 'Audit',
+        findings: JSON.parse(String(row.verdict_json)).findings,
+        nowIso: row.seen_at == null ? undefined : String(row.seen_at),
+      });
+      totals.inserted += result.inserted;
+      totals.deduplicated += result.deduplicated;
+    }
+    return totals;
+  });
+}
+
+function decodePitfallCursor(cursor: string): {lastSeenAt: string; id: string} {
+  const invalid = Object.assign(new Error('Invalid pitfall cursor'), {status: 400, code: 'PITFALL_INVALID_CURSOR'});
+  if (typeof cursor !== 'string' || cursor.length > 256 || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw invalid;
+  const bytes = Buffer.from(cursor, 'base64url');
+  if (bytes.toString('base64url') !== cursor) throw invalid;
+  let value;
+  try {
+    value = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
+  } catch {
+    throw invalid;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2 ||
+      typeof value.lastSeenAt !== 'string' || typeof value.id !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)?$/.test(value.lastSeenAt) ||
+      !Number.isFinite(Date.parse(value.lastSeenAt)) ||
+      new Date(value.lastSeenAt).toISOString().slice(0, 10) !== value.lastSeenAt.slice(0, 10) ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value.id)) throw invalid;
+  return value;
+}
+
 export function listPitfallsInbox(db: DatabaseSync, filter: {
   projectId?: string | null;
   status?: PitfallStatus | 'all';
   taskId?: string | null;
   limit?: number;
-} = {}): PitfallsInboxListResult {
+  cursor?: string | null;
+} = {}): Required<PitfallsInboxListResult> {
+  const cursor = filter.cursor == null ? null : decodePitfallCursor(filter.cursor);
+  const counts: PitfallsInboxCounts = {pending: 0, promoted: 0, dismissed: 0, total: 0};
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pitfalls_inbox'").get()) {
+    return {items: [], counts, nextCursor: null};
+  }
   const conditions: string[] = [];
   const values: string[] = [];
   if (filter.projectId != null) {
@@ -227,7 +336,6 @@ export function listPitfallsInbox(db: DatabaseSync, filter: {
   }
   // Only the project filter applies to counts, including on an empty page.
   const where = () => conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
-  const counts: PitfallsInboxCounts = {pending: 0, promoted: 0, dismissed: 0, total: 0};
   const grouped = db.prepare(`
     SELECT status, count(*) AS n FROM pitfalls_inbox
     ${where()}
@@ -246,14 +354,23 @@ export function listPitfallsInbox(db: DatabaseSync, filter: {
     conditions.push('task_id = ?');
     values.push(filter.taskId);
   }
+  if (cursor) {
+    conditions.push('(last_seen_at < ? OR (last_seen_at = ? AND id < ?))');
+    values.push(cursor.lastSeenAt, cursor.lastSeenAt, cursor.id);
+  }
   const limit = Math.min(200, Math.max(1, Math.trunc(filter.limit ?? 50))) || 50;
   const rows = db.prepare(`
     SELECT * FROM pitfalls_inbox
     ${where()}
-    ORDER BY last_seen_at DESC, rowid DESC
+    ORDER BY last_seen_at DESC, id DESC
     LIMIT ?
-  `).all(...values, limit);
-  return {items: rows.map(toRecord), counts};
+  `).all(...values, limit + 1);
+  const items = rows.slice(0, limit).map(toRecord);
+  const last = items.at(-1);
+  const nextCursor = rows.length > limit && last
+    ? Buffer.from(JSON.stringify({lastSeenAt: last.lastSeenAt, id: last.id})).toString('base64url')
+    : null;
+  return {items, counts, nextCursor};
 }
 
 export function resolvePitfallInboxItem(db: DatabaseSync, params: {

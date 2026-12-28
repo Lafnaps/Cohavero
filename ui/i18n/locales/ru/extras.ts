@@ -133,7 +133,9 @@ export const ruExtras: StrictLocaleCatalog<ExtraMessages, 'ru'> = {
   'workers.role.code': 'Разработка',
   'workers.role.audit': 'Аудит',
   'workers.role.arch': 'Архитектура',
+  'workers.revisionUnverified': 'Не проверена',
   'workers.revisionMismatch': 'Ревизия не совпадает',
+  'workers.revisionMutated': 'Изменения в RO',
   'workers.whitespacePass': 'Пробелы в норме',
   'workers.whitespaceFail': 'Ошибки в пробелах',
   'workers.checksSchemaError': 'Неверный формат отчёта',
@@ -217,6 +219,8 @@ export const ruExtras: StrictLocaleCatalog<ExtraMessages, 'ru'> = {
   'pitfallsInbox.dismiss': 'Отклонить',
   'pitfallsInbox.reopen': 'Вернуть на рассмотрение',
   'pitfallsInbox.empty': 'Нет замечаний по выбранным фильтрам.',
+  'pitfallsInbox.loadMore': 'Загрузить ещё',
+  'pitfallsInbox.loadingMore': 'Загрузка...',
   'pitfallsInbox.loadError': 'Не удалось загрузить замечания.',
   'pitfallsInbox.resolveError': 'Не удалось сохранить решение.',
 

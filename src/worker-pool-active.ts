@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
+import {CHECK_STATUSES_V1, CHECKS_V1_MAX_CHECKS, isSafeCheckText, summarizeChecksBundleForCard} from './checks-v1.ts';
 import {containsSensitiveText} from './worker-context-input.ts';
-import {WORKER_ROLES} from './worker-pool-defaults.ts';
+import {isForbiddenWorkerEnvKey, WORKER_ROLES} from './worker-pool-defaults.ts';
 import {
   deriveBatchStatus, isWslDistro, redactWorkerSecrets,
   type ActiveWorker, type ActiveWorkerBatch, type ActiveWorkerPoolSummary, type WorkerLiveTelemetry,
@@ -24,7 +25,7 @@ function activeRows(view: 'chat' | 'list' | 'monitor') {
     ${!details ? '' : `, b.project_id AS projectId, b.wake_on AS wakeOn,
       json_extract(c.data,'$.title') AS chatTitle, json_extract(c.data,'$.entity') AS entity,
       w.id AS workerId, w.label, w.workspace_mode AS workspace, w.engine, w.profile, w.model, w.effort,
-      w.resolved_config_json, w.revision_json,
+      w.resolved_config_json, w.revision_json, w.whitespace_check_json, w.checks_report_json,
       w.created_at AS workerCreated, w.started_at AS startedAt, w.finished_at AS finishedAt,
       w.error_message IS NOT NULL AS hasError,
       CASE WHEN json_valid(w.request_json) THEN json_extract(w.request_json,'$.wslDistro') END AS wslDistro`}
@@ -38,6 +39,7 @@ type StateRow = {conversationId: string; batchId: string; cardMessageId: string 
 type BatchRow = StateRow & ActiveWorker & Pick<ActiveWorkerBatch,
   'conversationId' | 'projectId' | 'wakeOn' | 'chatTitle' | 'entity'> & {
     workerCreated: string; hasError: number; resolved_config_json: string | null; revision_json: string | null;
+    whitespace_check_json: string | null; checks_report_json: string | null;
   };
 
 // Build the whole conversation list in one indexed read, including when idle.
@@ -85,6 +87,32 @@ function monitorFields(raw: string | null): Record<string, unknown> {
   return {};
 }
 
+function monitorConfig(fields: Record<string, unknown>, role: ActiveWorker['role']): ActiveWorker['resolvedConfig'] {
+  const {wslDistro, checkWhitespace, timeoutSeconds, idleTimeoutSeconds, toolIdleTimeoutSeconds, envKeys} = fields;
+  const isTimeout = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  if (typeof checkWhitespace !== 'boolean' || !isTimeout(timeoutSeconds) ||
+      !isTimeout(idleTimeoutSeconds) || !isTimeout(toolIdleTimeoutSeconds)) return null;
+  return {
+    role: role ?? null, wslDistro: isWslDistro(wslDistro) ? displayText(wslDistro) : null,
+    checkWhitespace, timeoutSeconds, idleTimeoutSeconds, toolIdleTimeoutSeconds,
+    envKeys: Array.isArray(envKeys)
+      ? envKeys.filter(key => typeof key === 'string' && !isForbiddenWorkerEnvKey(key)).map(displayText)
+      : [],
+  };
+}
+
+function monitorChecks(raw: string | null): ActiveWorker['checksSummary'] {
+  const {checks, revisionVerified, schemaError} = monitorFields(raw);
+  if (!Array.isArray(checks) || checks.length > CHECKS_V1_MAX_CHECKS ||
+      !checks.every(check => CHECK_STATUSES_V1.includes(check?.status)) ||
+      typeof revisionVerified !== 'boolean' || !(schemaError === null || typeof schemaError === 'string')) return null;
+  return summarizeChecksBundleForCard({
+    checks, revisionVerified,
+    schemaError: schemaError === null ? null : isSafeCheckText(schemaError) ? displayText(schemaError) : '[redacted]',
+  });
+}
+
 function monitorRevision(raw: string | null): WorkerRevisionVerification | null {
   const {requestedRef, resolvedSha, actualSha, verified} = monitorFields(raw);
   const isSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
@@ -110,10 +138,15 @@ export function activeWorkerBatches(db: DatabaseSync, projects: ReadonlyMap<stri
       batches.set(row.batchId, batch);
     }
     if (!row.workerId) continue;
-    const {role} = monitorFields(row.resolved_config_json);
+    const config = monitorFields(row.resolved_config_json);
+    const role = WORKER_ROLES.find(candidate => candidate === config.role) ?? null;
+    const ws = monitorFields(row.whitespace_check_json);
     batch.workers.push({
       workerId: row.workerId, label: displayText(row.label), status: row.status,
-      role: WORKER_ROLES.find(candidate => candidate === role) ?? null,
+      role,
+      resolvedConfig: monitorConfig(config, role),
+      whitespaceOk: typeof ws.ok === 'boolean' ? ws.ok : null,
+      checksSummary: monitorChecks(row.checks_report_json),
       revision: monitorRevision(row.revision_json),
       workspace: row.workspace, engine: row.engine, profile: displayText(row.profile) || null,
       model: displayText(row.model) || null, effort: displayText(row.effort),

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {DatabaseSync} from 'node:sqlite';
 import {redactAuditSecrets} from './sidecar-audit-schema.ts';
+import {assertNoReparseInChain} from './storage-routing.ts';
 import {containsSensitiveText} from './worker-context-input.ts';
 
 // Producers own their tools, thresholds and verdicts. The host only reads metrics.json.
@@ -84,6 +85,7 @@ interface ExpectedRevision {
 
 const TOO_LARGE = 'Report exceeds the byte limit';
 const SHA = /^[a-f0-9]{40}$/i;
+const HOST_PATH = /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root)\/|%USERPROFILE%)/i;
 const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
 const REPORT_KEYS = [
   'schemaVersion', 'checkId', 'baseSha', 'headSha', 'status', 'durationMs', 'metrics',
@@ -110,8 +112,13 @@ function onlyKeys(value: Record<string, unknown>, keys: string[]): boolean {
   return Object.keys(value).every(key => keys.includes(key));
 }
 
+export function isSafeCheckText(text: string): boolean {
+  return !HOST_PATH.test(text) && !containsSensitiveText(text);
+}
+
 function isText(value: unknown, limit: number): value is string {
-  return typeof value === 'string' && value.length <= limit && !!value.trim() && !CONTROL_CHARS.test(value);
+  return typeof value === 'string' && value.length <= limit && !!value.trim() &&
+    !CONTROL_CHARS.test(value) && isSafeCheckText(value);
 }
 
 function isSha(value: unknown): value is string {
@@ -162,10 +169,10 @@ function parseArtifact(input: unknown): CheckArtifactRefV1 {
   const relative = raw.replaceAll('\\', '/');
   const canonical = path.posix.normalize(relative);
   requireValid(!relative.startsWith('/') && !relative.split('/').includes('..') &&
-    !/^(?:[a-z]:|private(?:\/|$))/i.test(canonical) && !containsSensitiveText(relative),
+    !/^(?:[a-z]:|private(?:\/|$))/i.test(canonical) && isSafeCheckText(relative),
     'Unsafe artifact path');
   const label = typeof input === 'string' ? path.posix.basename(relative) : input.label;
-  requireValid(isText(label, 128) && !containsSensitiveText(label), 'Invalid artifact label');
+  requireValid(isText(label, 128), 'Invalid artifact label');
   return {label, path: relative};
 }
 
@@ -174,7 +181,8 @@ function parseReport(input: unknown): CheckReportV1 {
   const {schemaVersion = CHECKS_V1_SCHEMA_VERSION, checkId, baseSha, headSha, status,
     durationMs, metrics, artifactRefs, summary, generatedAt} = input;
   requireValid(schemaVersion === CHECKS_V1_SCHEMA_VERSION, 'Invalid check schemaVersion');
-  requireValid(typeof checkId === 'string' && /^[A-Za-z0-9._:/-]{1,128}$/.test(checkId), 'Invalid checkId');
+  requireValid(typeof checkId === 'string' && /^[A-Za-z0-9._:/-]{1,128}$/.test(checkId) &&
+    isSafeCheckText(checkId), 'Invalid checkId');
   requireValid(baseSha === null || isSha(baseSha), 'Invalid baseSha');
   requireValid(isSha(headSha), 'Invalid headSha');
   requireValid(isStatus(status, CHECK_STATUSES_V1), 'Invalid check status');
@@ -184,14 +192,13 @@ function parseReport(input: unknown): CheckReportV1 {
   requireValid(artifactRefs === undefined ||
     (Array.isArray(artifactRefs) && artifactRefs.length <= CHECKS_V1_MAX_ARTIFACTS), 'Invalid artifactRefs array');
   requireValid(typeof summary === 'string' && summary.length <= CHECKS_V1_MAX_SUMMARY_CHARS, 'Invalid summary');
-  const safeSummary = redactAuditSecrets(summary);
-  requireValid(!containsSensitiveText(safeSummary), 'Sensitive summary');
+  requireValid(isSafeCheckText(summary), 'Sensitive summary');
   requireValid(generatedAt === undefined || isIsoDate(generatedAt), 'Invalid generatedAt');
   return {
     schemaVersion, checkId, baseSha: baseSha?.toLowerCase() ?? null, headSha: headSha.toLowerCase(),
     status, durationMs, metrics: metrics.map(parseMetric),
     ...(artifactRefs !== undefined && {artifactRefs: artifactRefs.map(parseArtifact)}),
-    summary: safeSummary,
+    summary: redactAuditSecrets(summary),
     ...(generatedAt !== undefined && {generatedAt}),
   };
 }
@@ -232,7 +239,7 @@ export function parseChecksV1Payload(raw: string | Buffer, options: ExpectedRevi
 }
 
 function isRegularReportFile(file: fs.BigIntStats) {
-  return file.isFile() && (process.platform === 'win32' || file.nlink === 1n);
+  return file.isFile() && file.nlink === 1n;
 }
 
 export function readChecksV1ReportFile(
@@ -240,6 +247,7 @@ export function readChecksV1ReportFile(
   options?: ExpectedRevision,
 ): ValidatedChecksBundleV1 | null {
   try {
+    assertNoReparseInChain(path.dirname(filePath));
     const file = fs.lstatSync(filePath, {bigint: true});
     if (file.isSymbolicLink()) return invalid('Report is a symbolic link');
     if (!isRegularReportFile(file)) return invalid('Expected a regular report file without hard links');
@@ -284,6 +292,7 @@ export function installChecksV1Schema(db: DatabaseSync): void {
       head_sha TEXT NOT NULL,
       expected_head_sha TEXT,
       revision_verified INTEGER NOT NULL CHECK (revision_verified IN (0, 1)),
+      verify_ok INTEGER NOT NULL DEFAULT 1 CHECK (verify_ok IN (0, 1)),
       status TEXT NOT NULL,
       duration_ms INTEGER NOT NULL,
       metrics_json TEXT NOT NULL,
@@ -299,6 +308,9 @@ export function installChecksV1Schema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_task_check_reports_project
       ON task_check_reports(project_id, created_at DESC);
   `);
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('task_check_reports') WHERE name = 'verify_ok'").get()) {
+    db.exec('ALTER TABLE task_check_reports ADD COLUMN verify_ok INTEGER NOT NULL DEFAULT 1 CHECK (verify_ok IN (0, 1))');
+  }
 }
 
 export function recordTaskCheckReports(db: DatabaseSync, params: {
@@ -308,10 +320,11 @@ export function recordTaskCheckReports(db: DatabaseSync, params: {
   workerId?: string | null;
   batchId?: string | null;
   expectedHeadSha?: string | null;
+  verifyOk?: boolean;
   bundle: ValidatedChecksBundleV1;
   nowIso?: string;
 }): StoredTaskCheckReport[] {
-  const {conversationId, projectId, taskId, workerId = null, batchId = null, bundle} = params;
+  const {conversationId, projectId, taskId, workerId = null, batchId = null, verifyOk = true, bundle} = params;
   if (bundle.schemaError !== null || !bundle.checks.length) return [];
   const createdAt = params.nowIso ?? new Date().toISOString();
   const expectedHeadSha = isSha(params.expectedHeadSha) ? params.expectedHeadSha.toLowerCase() : null;
@@ -323,20 +336,20 @@ export function recordTaskCheckReports(db: DatabaseSync, params: {
       (params.expectedHeadSha == null || check.headSha === expectedHeadSha);
     return {
       id: randomUUID(), conversationId, projectId, taskId, workerId, batchId, ...fields,
-      expectedHeadSha, revisionVerified, artifactRefs, generatedAt, createdAt,
+      expectedHeadSha, revisionVerified, verifyOk, artifactRefs, generatedAt, createdAt,
     };
   });
 
   // One bounded INSERT keeps the entire bundle atomic even inside a caller's transaction.
   const values = reports.map(r => [
     r.id, r.conversationId, r.projectId, r.taskId, r.workerId, r.batchId, r.checkId,
-    r.baseSha, r.headSha, r.expectedHeadSha, Number(r.revisionVerified), r.status, r.durationMs,
+    r.baseSha, r.headSha, r.expectedHeadSha, Number(r.revisionVerified), Number(r.verifyOk), r.status, r.durationMs,
     JSON.stringify(r.metrics), JSON.stringify(r.artifactRefs), r.summary, r.generatedAt, r.createdAt,
   ]);
   const placeholders = values.map(row => '(' + row.map(() => '?').join(',') + ')').join(',');
   db.prepare(`INSERT INTO task_check_reports (
     id, conversation_id, project_id, task_id, worker_id, batch_id, check_id,
-    base_sha, head_sha, expected_head_sha, revision_verified, status, duration_ms,
+    base_sha, head_sha, expected_head_sha, revision_verified, verify_ok, status, duration_ms,
     metrics_json, artifact_refs_json, summary, generated_at, created_at
   ) VALUES ${placeholders}`).run(...values.flat());
   return reports;
@@ -344,9 +357,27 @@ export function recordTaskCheckReports(db: DatabaseSync, params: {
 
 type CheckRow = Omit<StoredTaskCheckReport, 'revisionVerified' | 'verifyOk' | 'metrics' | 'artifactRefs'> & {
   revisionVerified: number;
+  verifyOk: number;
   metrics: string;
   artifactRefs: string;
 };
+
+const CHECK_COLUMNS = `
+  id, conversation_id AS conversationId, project_id AS projectId, task_id AS taskId,
+  worker_id AS workerId, batch_id AS batchId, check_id AS checkId, base_sha AS baseSha,
+  head_sha AS headSha, expected_head_sha AS expectedHeadSha, revision_verified AS revisionVerified,
+  verify_ok AS verifyOk, status, duration_ms AS durationMs, metrics_json AS metrics,
+  artifact_refs_json AS artifactRefs, summary, generated_at AS generatedAt, created_at AS createdAt`;
+
+function storedReport(row: CheckRow): StoredTaskCheckReport {
+  return {
+    ...row,
+    revisionVerified: row.revisionVerified === 1,
+    verifyOk: row.verifyOk !== 0,
+    metrics: JSON.parse(row.metrics),
+    artifactRefs: JSON.parse(row.artifactRefs),
+  };
+}
 
 export function listTaskCheckReports(db: DatabaseSync, filter: {
   conversationId: string;
@@ -366,23 +397,42 @@ export function listTaskCheckReports(db: DatabaseSync, filter: {
   }
   const {limit = 100} = filter;
   const rows = db.prepare(`
-    SELECT id, conversation_id AS conversationId, project_id AS projectId, task_id AS taskId,
-      worker_id AS workerId, batch_id AS batchId, check_id AS checkId, base_sha AS baseSha,
-      head_sha AS headSha, expected_head_sha AS expectedHeadSha, revision_verified AS revisionVerified,
-      status, duration_ms AS durationMs, metrics_json AS metrics, artifact_refs_json AS artifactRefs,
-      summary, generated_at AS generatedAt, created_at AS createdAt
+    SELECT ${CHECK_COLUMNS}
     FROM task_check_reports WHERE ${where.join(' AND ')}
     ORDER BY created_at DESC, rowid ASC LIMIT ?
   `).all(...args, Number.isSafeInteger(limit) ? Math.max(0, limit) : 100) as CheckRow[];
-  return rows.map(row => ({
-    ...row,
-    revisionVerified: row.revisionVerified === 1,
-    metrics: JSON.parse(row.metrics),
-    artifactRefs: JSON.parse(row.artifactRefs),
-  }));
+  return rows.map(storedReport);
 }
 
-export function summarizeChecksBundleForCard(bundle: ValidatedChecksBundleV1) {
+export function listTaskCheckReportsForTasks(db: DatabaseSync, filter: {
+  conversationId: string;
+  taskIds: readonly string[];
+  limitPerTask?: number;
+}): Map<string, StoredTaskCheckReport[]> {
+  const grouped = new Map<string, StoredTaskCheckReport[]>();
+  const {conversationId, taskIds, limitPerTask = 50} = filter;
+  if (!taskIds.length) return grouped;
+  const query = db.prepare(`
+    WITH ranked AS (
+      SELECT rowid AS reportId, ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC, rowid ASC) AS rn
+      FROM task_check_reports
+      WHERE conversation_id = ? AND task_id IN (SELECT value FROM json_each(?))
+    )
+    SELECT ${CHECK_COLUMNS} FROM ranked JOIN task_check_reports r ON r.rowid = ranked.reportId
+    WHERE rn <= ? ORDER BY task_id, rn
+  `);
+  const limit = Number.isSafeInteger(limitPerTask) ? Math.max(0, limitPerTask) : 50;
+  for (const row of query.iterate(conversationId, JSON.stringify(taskIds), limit)) {
+    const report = storedReport(row as CheckRow);
+    const taskId = report.taskId!;
+    const reports = grouped.get(taskId);
+    if (reports) reports.push(report);
+    else grouped.set(taskId, [report]);
+  }
+  return grouped;
+}
+
+export function summarizeChecksBundleForCard(bundle: Pick<ValidatedChecksBundleV1, 'checks' | 'revisionVerified' | 'schemaError'>) {
   const {checks, revisionVerified, schemaError} = bundle;
   return {
     total: checks.length,

@@ -16,6 +16,7 @@ import {OwnerTasks} from '../src/owner-tasks.ts';
 import {Store} from '../src/store.ts';
 import {WorkerPoolService, type WorkerPoolDeps} from '../src/worker-pool.ts';
 import type {WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
+import {createReadOnlyDetachedWorktree} from '../src/worker-pool-git.ts';
 import {
   computeLegacyWorkerBatchHash, installWorkerPoolSchema, normalizeStartWorkersRequest, type StartWorkersBatchRequest,
   type WorkerRunRecord,
@@ -46,7 +47,8 @@ function initRepo(repo: string) {
 const success = {exitCode: 0, exitSignal: null, timedOut: false, aborted: false, stdout: '', stderr: ''};
 const reader = {workspace: 'read_only', goal: 'Inspect the checkout'} as const;
 
-function harness(t: TestContext, deps: Pick<WorkerPoolDeps, 'execWorker' | 'verifyRunner' | 'platform'>) {
+function harness(t: TestContext, deps: Pick<WorkerPoolDeps,
+  'execWorker' | 'verifyRunner' | 'platform' | 'resolveGitRepoRoot' | 'createReadOnlyWorktree'>) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'worker-p0-'));
   const dir = (name: string) => {
     const target = path.join(root, name);
@@ -132,6 +134,20 @@ test('new batch and worker options are validated, hashed only when supplied, and
     key: 'normalize', ...batch, workers: [{goal: 'Test', ...item}],
   });
   const omitted = normalize({}, {});
+  // Captured from the pre-change normalizer, with a legacy timeout of 900.
+  assert.equal(omitted.requestHash, '77c6e4b64a9f67e07c4bfedca4f64ad156f079621cc5e2b3c9c8168ab82db6f3');
+  assert.equal(computeLegacyWorkerBatchHash(omitted, [900]),
+    '1eb0e33d5eaae0a0bc9798718e0bd742a1ec7a83932d3d4c34036cd39cdbf3c4');
+  for (const override of [
+    normalize({baseRef: 'HEAD'}, {}), normalize({}, {baseRef: 'HEAD'}),
+    normalize({linkIgnoredDirs: []}, {}), normalize({}, {linkIgnoredDirs: []}),
+    normalize({linkIgnoredDirs: ['deps']}, {linkIgnoredDirs: []}),
+    normalize({}, {engine: 'auto'}),
+    normalize({}, {profile: 'auto'}),
+  ]) {
+    assert.notEqual(override.requestHash, omitted.requestHash);
+    assert.equal(computeLegacyWorkerBatchHash(override, [900]), null);
+  }
   assert.equal(omitted.workers[0].baseRefExplicit, false);
   assert.equal(omitted.workers[0].linkIgnoredDirsExplicit, false);
   assert.equal(omitted.workers[0].engineExplicit, false);
@@ -382,6 +398,84 @@ test('read-only workers use the requested detached revision and clean it up with
   assert.equal(git(h.repo, 'branch', '--list', 'worker/*'), '');
 });
 
+test('read-only monorepo workers retain their subdirectory and verify the whole checkout', async t => {
+  let observed = '';
+  let checkout = '';
+  const h = harness(t, {execWorker: async input => {
+    observed = input.cwd;
+    checkout = String(h.store.db.prepare('SELECT worktree_path FROM worker_runs').get()!.worktree_path);
+    assert.equal(fs.readFileSync(path.join(observed, 'app.txt'), 'utf8'), 'app');
+    return {...success, rawOutput: 'Checked'};
+  }});
+  initRepo(h.repo);
+  const workdir = path.join(h.repo, 'packages', 'app');
+  fs.mkdirSync(workdir, {recursive: true});
+  fs.writeFileSync(path.join(workdir, 'app.txt'), 'app');
+  git(h.repo, 'add', 'packages');
+  git(h.repo, 'commit', '-qm', 'add app');
+  const {batch} = await h.start({key: 'app', workers: [{...reader, workdir}]});
+  const {workers: [worker]} = await h.finish(batch.id);
+  assert.equal(worker.status, 'completed', worker.errorMessage ?? '');
+  assert.equal(worker.revision?.verified, true);
+  assert.equal(path.basename(checkout), 'ro-wt');
+  assert.equal(observed, path.join(checkout, 'packages', 'app'));
+  assert.equal(fs.existsSync(checkout), false);
+});
+
+test('a missing read-only subdirectory at a pinned revision fails and releases the checkout', async t => {
+  let launches = 0;
+  const h = harness(t, {execWorker: async () => {
+    launches++;
+    return {...success, rawOutput: 'Unexpected'};
+  }});
+  const {v1} = initRepo(h.repo);
+  const workdir = path.join(h.repo, 'packages', 'app');
+  fs.mkdirSync(workdir, {recursive: true});
+  const {batch} = await h.start({key: 'old-app', workers: [{...reader, workdir, baseRef: 'v1'}]});
+  const {workers: [worker]} = await h.finish(batch.id);
+  assert.equal(launches, 0);
+  assert.equal(worker.status, 'failed');
+  assert.equal(worker.errorMessage, `Requested read-only working directory does not exist at revision ${v1}.`);
+  assert.equal(worker.worktreePath, null);
+  assert.equal(git(h.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 1);
+});
+
+test('a redirected parent or file in place of a read-only subdirectory cannot launch a worker', async t => {
+  const checkouts: string[] = [];
+  let launches = 0;
+  const h = harness(t, {
+    createReadOnlyWorktree: async params => {
+      const created = await createReadOnlyDetachedWorktree(params);
+      checkouts.push(created.worktreePath);
+      const packages = path.join(created.worktreePath, 'packages');
+      if (params.baseSha === v1) {
+        fs.symlinkSync(path.join(params.repoRoot, 'packages'), packages, process.platform === 'win32' ? 'junction' : 'dir');
+      } else {
+        fs.mkdirSync(packages);
+        fs.writeFileSync(path.join(packages, 'app'), 'file');
+      }
+      return created;
+    },
+    execWorker: async () => {
+      launches++;
+      return {...success, rawOutput: 'Unexpected'};
+    },
+  });
+  const {v1, v2} = initRepo(h.repo);
+  const workdir = path.join(h.repo, 'packages', 'app');
+  fs.mkdirSync(workdir, {recursive: true});
+  const {batch} = await h.start({key: 'unsafe-app', workdir, workers: [{...reader, baseRef: 'v1'}, reader]});
+  const {workers} = await h.finish(batch.id);
+  assert.equal(launches, 0);
+  assert.deepEqual(workers.map(w => w.status), ['failed', 'failed']);
+  assert.deepEqual(workers.map(w => w.errorMessage),
+    [v1, v2].map(sha => `Requested read-only working directory does not exist at revision ${sha}.`));
+  assert.equal(checkouts.length, 2);
+  assert.ok(checkouts.every(checkout => !fs.existsSync(checkout)));
+  assert.ok(fs.statSync(workdir).isDirectory());
+  assert.equal(git(h.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 1);
+});
+
 test('queued readers pin implicit HEAD at admission, even if the source advances before dispatch', async t => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -436,6 +530,35 @@ test('read-only mutations and moving HEAD both fail integrity, even with zero ex
   assert.equal(git(h.repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 1);
 });
 
+test('implicit read-only Git detection failures never admit a direct worker', async t => {
+  let launches = 0;
+  let code = '';
+  const h = harness(t, {
+    resolveGitRepoRoot: async () => { throw Object.assign(new Error('Detection failed'), {code}); },
+    execWorker: async () => {
+      launches++;
+      return {...success, rawOutput: 'Unexpected'};
+    },
+  });
+  for (code of ['WORKER_GIT_DETECTION_FAILED', 'ETIMEDOUT', 'ENOENT', 'EACCES']) {
+    await assert.rejects(h.start({key: 'detect', workers: [reader]}), {code});
+  }
+  assert.equal(launches, 0);
+  assert.equal(h.store.db.prepare('SELECT count(*) AS n FROM worker_runs').get()?.n, 0);
+});
+
+test('a bare repository is never mistaken for a non-Git directory by the default resolver', async t => {
+  let launches = 0;
+  const h = harness(t, {execWorker: async () => {
+    launches++;
+    return {...success, rawOutput: 'Unexpected'};
+  }});
+  git(h.repo, 'init', '--bare', '-q');
+  await assert.rejects(h.start({key: 'bare', workers: [reader]}), {code: 'WORKER_GIT_DETECTION_FAILED'});
+  assert.equal(launches, 0);
+  assert.equal(h.service.hasActiveWorkers(), false);
+});
+
 test('non-Git readers require an omitted ref and a Git repository with no HEAD fails closed', async t => {
   const seen: string[] = [];
   const h = harness(t, {execWorker: async input => {
@@ -449,6 +572,15 @@ test('non-Git readers require an omitted ref and a Git repository with no HEAD f
   const {workers: [worker]} = await h.finish(started.batch.id);
   assert.equal(worker.status, 'completed', worker.errorMessage ?? '');
   assert.equal(worker.revision, null);
+  const conflict = {status: 409, code: 'WORKER_BATCH_CONFLICT'};
+  await assert.rejects(h.start({key: 'plain', workers: [{...reader, baseRef: 'HEAD'}]}), conflict);
+  await assert.rejects(h.start({key: 'plain', baseRef: 'HEAD', workers: [reader]}), conflict);
+  const request = {key: 'plain', workers: [reader]};
+  const legacy = computeLegacyWorkerBatchHash(normalizeStartWorkersRequest(request), [worker.request.timeoutSeconds!]);
+  assert.ok(legacy);
+  h.store.db.prepare('UPDATE worker_batches SET request_hash = ? WHERE id = ?').run(legacy, started.batch.id);
+  assert.equal((await h.start(request)).duplicate, true);
+  await assert.rejects(h.start({...request, baseRef: 'HEAD'}), conflict);
   git(h.repo, 'init', '-q', '-b', 'main');
   await assert.rejects(h.start({key: 'unborn', workers: [reader]}), {status: 400, code: 'WORKER_INVALID_BASE_REF'});
   assert.deepEqual(seen, [h.repo]);

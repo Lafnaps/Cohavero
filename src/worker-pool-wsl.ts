@@ -6,32 +6,13 @@ import {applyNonInteractiveGitEnv, type WorkerPoolConfig} from './config.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
 import type {WorkerEngineExecInput, WorkerEngineExecOutput} from './worker-pool-exec.ts';
 import type {WorkerVerifyExecutionResult} from './worker-pool-git.ts';
+import {
+  FORBIDDEN_WORKER_ENV_KEYS, FORBIDDEN_WORKER_ENV_PREFIXES, WORKER_ENV_KEY_PATTERN, safeWorkerExtraEnv,
+} from './worker-pool-defaults.ts';
 import {DEFAULT_WSL_CODEX_PATH, isWslDistro, redactWorkerSecrets, type WorkerLiveTelemetry} from './worker-pool-schema.ts';
 import {sanitizeTelemetryLabel} from './worker-stream-telemetry.ts';
 
-// Keep the host, WSL job header and independent Linux validation on one policy.
-const envKeyPattern = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const forbiddenEnvKeys = new Set([
-  '__PROTO__', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'PATH', 'WSLENV',
-  'USER', 'LOGNAME', 'SHELL', 'LANG', 'PYTHONUTF8', 'PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX',
-  'PYTHONIOENCODING', 'AW_TASK_PROXY_TOKEN', 'CODEX_HOME', 'CODEX_SQLITE_HOME', 'CLAUDE_CONFIG_DIR',
-  'GEMINI_CLI_HOME', 'ANTIGRAVITY_CLI_HOME', 'GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'NODE_OPTIONS',
-  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'OPENSSL_CONF', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY',
-  'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH', 'GIT_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE',
-  'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_EXEC_PATH',
-  'PYTHONHOME', 'PYTHONPATH', 'NODE_PATH', 'LD_AUDIT', 'BASH_ENV', 'ENV', 'COMSPEC', 'SYSTEMROOT',
-  'WINDIR', 'PATHEXT', 'PSMODULEPATH', 'NPM_CONFIG_OFFLINE', 'NPM_CONFIG_AUDIT',
-]);
-const forbiddenEnvPrefixes = ['COHAVERO_', 'CLAUDE_CODE_', 'DYLD_', 'SSL_CERT_', 'GIT_CONFIG_'];
-
-export function safeWorkerExtraEnv(extraEnv?: Record<string, string>): Record<string, string> {
-  if (!extraEnv || typeof extraEnv !== 'object' || Array.isArray(extraEnv)) return {};
-  return Object.fromEntries(Object.entries(extraEnv).filter(([key, value]) => {
-    const upper = key.toUpperCase();
-    return envKeyPattern.test(key) && typeof value === 'string' && !value.includes('\0') &&
-      !forbiddenEnvKeys.has(upper) && !forbiddenEnvPrefixes.some(prefix => upper.startsWith(prefix));
-  }));
-}
+export {safeWorkerExtraEnv};
 
 export function assignWorkerEnv(env: NodeJS.ProcessEnv, values: Record<string, string>) {
   for (const [key, value] of Object.entries(values)) {
@@ -272,10 +253,10 @@ def worker_env(job, home, tmp, sqlite, user):
     env = {}
     extra = job.get('extra_env')
     if isinstance(extra, dict):
-        forbidden = set(${JSON.stringify([...forbiddenEnvKeys])})
-        prefixes = tuple(${JSON.stringify(forbiddenEnvPrefixes)})
+        forbidden = set(${JSON.stringify([...FORBIDDEN_WORKER_ENV_KEYS])})
+        prefixes = tuple(${JSON.stringify(FORBIDDEN_WORKER_ENV_PREFIXES)})
         for k, v in extra.items():
-            if (isinstance(k, str) and re.fullmatch(r'${envKeyPattern.source}', k)
+            if (isinstance(k, str) and re.fullmatch(r'${WORKER_ENV_KEY_PATTERN.source}', k)
                     and isinstance(v, str) and '\x00' not in v
                     and k.upper() not in forbidden and not k.upper().startswith(prefixes)):
                 env[k] = v

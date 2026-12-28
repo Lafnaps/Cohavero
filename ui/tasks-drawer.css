@@ -454,6 +454,8 @@
   margin-inline-start: auto;
 }
 .task-check-pill {
+  max-width: 100%;
+  white-space: normal;
   border-radius: 999px;
   padding: 1px 7px;
   background: color-mix(in srgb, currentColor 12%, transparent);

@@ -64,15 +64,21 @@ export interface ResolvedWorkerConfigSnapshot {
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const MAX_ENV_KEYS = 32;
-const FORBIDDEN_ENV_KEYS = new Set([
+export const WORKER_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+export const FORBIDDEN_WORKER_ENV_KEYS: ReadonlySet<string> = new Set([
+  ...Array.from(FORBIDDEN_OBJECT_KEYS, key => key.toUpperCase()),
   'AW_TASK_PROXY_TOKEN', 'CODEX_HOME', 'CODEX_SQLITE_HOME', 'CLAUDE_CONFIG_DIR',
   'GEMINI_CLI_HOME', 'ANTIGRAVITY_CLI_HOME', 'TEMP', 'TMP', 'TMPDIR', 'HOME',
   'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'PATH', 'WSLENV', 'PYTHONDONTWRITEBYTECODE',
   'PYTHONPYCACHEPREFIX', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'OPENSSL_CONF',
   'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY', 'GIT_SSH_COMMAND', 'GIT_ASKPASS',
   'SSH_ASKPASS', 'GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE',
+  'USER', 'LOGNAME', 'SHELL', 'LANG', 'PYTHONUTF8', 'PYTHONIOENCODING', 'PYTHONHOME', 'PYTHONPATH',
+  'GIT_SSH', 'GIT_CONFIG', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_EXEC_PATH', 'NODE_PATH', 'LD_AUDIT', 'BASH_ENV', 'ENV',
+  'COMSPEC', 'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'PSMODULEPATH', 'NPM_CONFIG_OFFLINE', 'NPM_CONFIG_AUDIT',
 ]);
-const FORBIDDEN_ENV_PREFIXES = ['COHAVERO_', 'CLAUDE_CODE_', 'DYLD_', 'SSL_CERT_', 'GIT_CONFIG_'];
+export const FORBIDDEN_WORKER_ENV_PREFIXES = ['COHAVERO_', 'CLAUDE_CODE_', 'DYLD_', 'SSL_CERT_', 'GIT_CONFIG_'] as const;
 
 function invalid(message: string): never {
   throw Object.assign(new Error(message), { status: 400, code: 'WORKER_REQUEST_INVALID' });
@@ -97,10 +103,15 @@ export function validateWorkerRole(raw: unknown, label = 'role'): WorkerRole | u
 }
 
 export function isForbiddenWorkerEnvKey(key: string): boolean {
-  if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key) || containsSensitiveText(key)) return true;
+  if (!WORKER_ENV_KEY_PATTERN.test(key) || containsSensitiveText(key)) return true;
   const upper = key.toUpperCase();
-  return FORBIDDEN_OBJECT_KEYS.has(key.toLowerCase()) || FORBIDDEN_ENV_KEYS.has(upper) ||
-    FORBIDDEN_ENV_PREFIXES.some(prefix => upper.startsWith(prefix));
+  return FORBIDDEN_WORKER_ENV_KEYS.has(upper) || FORBIDDEN_WORKER_ENV_PREFIXES.some(prefix => upper.startsWith(prefix));
+}
+
+export function safeWorkerExtraEnv(extraEnv?: Record<string, string>): Record<string, string> {
+  if (!extraEnv || typeof extraEnv !== 'object' || Array.isArray(extraEnv)) return {};
+  return Object.fromEntries(Object.entries(extraEnv).filter(([key, value]) =>
+    !isForbiddenWorkerEnvKey(key) && typeof value === 'string' && !value.includes('\0')));
 }
 
 export function validateWorkerEnvMap(raw: unknown, label = 'env'): Record<string, string> | undefined {
@@ -188,6 +199,12 @@ export function validateWorkerDefaultsLayer(
   return result;
 }
 
+function requireAuditMinimum(field: 'timeoutSeconds' | 'idleTimeoutSeconds' | 'toolIdleTimeoutSeconds', value?: number) {
+  if (value !== undefined && value < DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS) {
+    invalid(`audit and arch roles require ${field} >= ${DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS}`);
+  }
+}
+
 export function validateWorkerScopedDefaults(
   raw: unknown, label: string, options: ValidationOptions = {},
 ): WorkerScopedDefaultsConfig {
@@ -198,7 +215,14 @@ export function validateWorkerScopedDefaults(
     result.roleDefaults = {};
     for (const [key, value] of Object.entries(roles)) {
       const role = validateWorkerRole(key, label + '.roleDefaults key');
-      if (role) result.roleDefaults[role] = validateWorkerDefaultsLayer(value, `${label}.roleDefaults.${role}`, options);
+      if (!role) continue;
+      const defaults = validateWorkerDefaultsLayer(value, `${label}.roleDefaults.${role}`, options);
+      if (role === 'audit' || role === 'arch') {
+        requireAuditMinimum('timeoutSeconds', defaults.timeoutSeconds);
+        requireAuditMinimum('idleTimeoutSeconds', defaults.idleTimeoutSeconds);
+        requireAuditMinimum('toolIdleTimeoutSeconds', defaults.toolIdleTimeoutSeconds);
+      }
+      result.roleDefaults[role] = defaults;
     }
   }
   return result;
@@ -221,15 +245,18 @@ export function validateProjectDefaultsMap(
   return result;
 }
 
-type BatchDefaults = Pick<WorkerDefaultsLayer, 'wslDistro' | 'linkIgnoredDirs' | 'checkWhitespace' | 'env'>;
 type ResolvedFields = Required<Omit<WorkerDefaultsLayer, 'env' | 'wslDistro'>> & { wslDistro?: string };
+
+function isExplicitTimeoutSource(source: WorkerConfigSource) {
+  return source === 'role' || source === 'batch' || source === 'task';
+}
 
 // Resolve preferences only. The resulting request still goes through workspace, host
 // allowlist and scheduler checks, using the original pool policy.
 export function resolveInheritedWorkerConfig(params: {
   poolCfg?: WorkerPoolConfig;
   projectId?: string | null;
-  batch?: BatchDefaults & { role?: WorkerRole };
+  batch?: WorkerDefaultsLayer & { role?: WorkerRole };
   task: WorkerDefaultsLayer & { role?: WorkerRole; workspace: 'worktree' | 'read_only' };
 }): ResolvedFields & {
   role: WorkerRole | null;
@@ -240,10 +267,10 @@ export function resolveInheritedWorkerConfig(params: {
   const batchRole = validateWorkerRole(batch?.role, 'batch.role');
   const taskRole = validateWorkerRole(task.role, 'task.role');
   const role = taskRole ?? batchRole ?? null;
+  const review = role === 'audit' || role === 'arch';
   const platform = poolCfg?.defaults;
   const projects = poolCfg?.projectDefaults;
   const project = projects && projectId && Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
-  const idle = poolCfg?.idleTimeoutSeconds ?? DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS;
   const fields: ResolvedFields = {
     engine: 'auto',
     profile: 'auto',
@@ -252,7 +279,7 @@ export function resolveInheritedWorkerConfig(params: {
     linkIgnoredDirs: [],
     checkWhitespace: false,
     timeoutSeconds: poolCfg?.defaultTimeoutSeconds ?? DEFAULT_WORKER_TIMEOUT_SECONDS,
-    idleTimeoutSeconds: role === 'audit' || role === 'arch' ? Math.max(DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS, idle) : idle,
+    idleTimeoutSeconds: poolCfg?.idleTimeoutSeconds ?? DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
     toolIdleTimeoutSeconds: poolCfg?.toolIdleTimeoutSeconds ?? DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   };
   const sources: Record<string, WorkerConfigSource> = { role: taskRole ? 'task' : batchRole ? 'batch' : 'builtin' };
@@ -260,13 +287,10 @@ export function resolveInheritedWorkerConfig(params: {
   const environment = new Map<string, { key: string; value: string; source: WorkerConfigSource }>();
   const layers: [WorkerConfigSource, WorkerDefaultsLayer | undefined][] = [
     ['platform', platform],
-    ['role', role ? platform?.roleDefaults?.[role] : undefined],
     ['project', project],
+    ['role', role ? platform?.roleDefaults?.[role] : undefined],
     ['role', role ? project?.roleDefaults?.[role] : undefined],
-    ['batch', batch && {
-      wslDistro: batch.wslDistro, linkIgnoredDirs: batch.linkIgnoredDirs,
-      checkWhitespace: batch.checkWhitespace, env: batch.env,
-    }],
+    ['batch', batch],
     ['task', task],
   ];
 
@@ -274,6 +298,10 @@ export function resolveInheritedWorkerConfig(params: {
     if (!layer) continue;
     // Keep only known preference fields, even when passed a full worker request.
     const { env, ...overrides } = validateWorkerDefaultsLayer(layer, source, { strictUnknownKeys: false });
+    if (review && isExplicitTimeoutSource(source)) {
+      requireAuditMinimum('idleTimeoutSeconds', overrides.idleTimeoutSeconds);
+      requireAuditMinimum('toolIdleTimeoutSeconds', overrides.toolIdleTimeoutSeconds);
+    }
     for (const [key, value] of Object.entries(env ?? {})) {
       environment.set(key.toUpperCase(), { key, value, source });
       sources.env = source;
@@ -300,7 +328,20 @@ export function resolveInheritedWorkerConfig(params: {
     env[key] = value;
     sources[`env.${key}`] = source;
   }
+  if (review) {
+    requireAuditMinimum('timeoutSeconds', fields.timeoutSeconds);
+    if (fields.idleTimeoutSeconds < DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS) {
+      fields.idleTimeoutSeconds = DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS;
+      sources.idleTimeoutSeconds = 'role';
+    }
+  }
   fields.idleTimeoutSeconds = Math.min(fields.timeoutSeconds, fields.idleTimeoutSeconds);
+  if (review && fields.toolIdleTimeoutSeconds < fields.idleTimeoutSeconds) {
+    if (isExplicitTimeoutSource(sources.toolIdleTimeoutSeconds)) {
+      invalid('audit and arch roles require toolIdleTimeoutSeconds >= idleTimeoutSeconds');
+    }
+    sources.toolIdleTimeoutSeconds = 'role';
+  }
   fields.toolIdleTimeoutSeconds = Math.min(
     fields.timeoutSeconds, Math.max(fields.idleTimeoutSeconds, fields.toolIdleTimeoutSeconds),
   );

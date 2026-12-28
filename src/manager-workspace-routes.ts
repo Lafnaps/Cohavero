@@ -820,11 +820,18 @@ export async function handleManagerWorkspaceRoute(
       return true;
     }
     const projects = projectCatalog.value.projects.map(p => ({id: p.id, name: p.name}));
-    const exists = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pitfalls_inbox'").get();
-    const result = exists
-      ? listPitfallsInbox(store.db, {projectId, status, taskId, limit})
-      : {items: [], counts: {pending: 0, promoted: 0, dismissed: 0, total: 0}};
-    json(res, 200, {...result, projects});
+    const cursors = params.getAll("cursor");
+    if (cursors.length > 1) {
+      json(res, 400, {error: "Invalid pitfall cursor", code: "PITFALL_INVALID_CURSOR"});
+      return true;
+    }
+    try {
+      const result = listPitfallsInbox(store.db, {projectId, status, taskId, limit, cursor: cursors[0]});
+      json(res, 200, {...result, projects});
+    } catch (error: any) {
+      if (error?.code !== "PITFALL_INVALID_CURSOR") throw error;
+      json(res, 400, {error: error.message, code: error.code});
+    }
     return true;
   }
 
@@ -840,7 +847,16 @@ export async function handleManagerWorkspaceRoute(
       json(res, 400, {error: "Invalid pitfall ID", code: "PITFALL_INVALID_ID"});
       return true;
     }
-    const data = await body(req);
+    let data;
+    try {
+      data = await body(req);
+    } catch (error: any) {
+      if (error?.status !== 400) throw error;
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      json(res, 400, {error: "Invalid request body", code: "PITFALL_INVALID_STATUS"});
+      return true;
+    }
     if (state.shuttingDown) {
       json(res, 503, {error: "Manager is shutting down", code: "MANAGER_SHUTTING_DOWN"});
       return true;

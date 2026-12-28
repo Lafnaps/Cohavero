@@ -134,7 +134,9 @@ export const enExtras = {
   'workers.role.code': 'Code',
   'workers.role.audit': 'Audit',
   'workers.role.arch': 'Architecture',
+  'workers.revisionUnverified': 'Unverified',
   'workers.revisionMismatch': 'Revision mismatch',
+  'workers.revisionMutated': 'RO mutated',
   'workers.whitespacePass': 'Whitespace OK',
   'workers.whitespaceFail': 'Whitespace issues',
   'workers.checksSchemaError': 'Invalid check report',
@@ -216,6 +218,8 @@ export const enExtras = {
   'pitfallsInbox.dismiss': 'Dismiss',
   'pitfallsInbox.reopen': 'Reopen',
   'pitfallsInbox.empty': 'No pitfalls match these filters.',
+  'pitfallsInbox.loadMore': 'Load more',
+  'pitfallsInbox.loadingMore': 'Loading more...',
   'pitfallsInbox.loadError': 'Could not load pitfalls.',
   'pitfallsInbox.resolveError': 'Could not save your decision.',
 

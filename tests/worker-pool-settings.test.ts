@@ -22,6 +22,7 @@ import {
   type WorkerPoolSettingsDeps,
 } from '../src/worker-pool-settings.ts';
 import { handleManagerWorkspaceRoute } from '../src/manager-workspace-routes.ts';
+import { buildDraftFromSettings, buildSavePayloadFromDraft } from '../ui/worker-pool-settings-state.ts';
 import type { Profile } from '../src/types.ts';
 import { enExtras } from '../ui/i18n/locales/en/extras.ts';
 import { ruExtras } from '../ui/i18n/locales/ru/extras.ts';
@@ -1987,6 +1988,79 @@ test('F7, F8, F9, F11 & F12 interactive browser verification: focus retention on
   }
 });
 
+test('settings GET, CAS conflict and UI POST expose only env names while preserving disk values', async (t) => {
+  const root = makeTempDir('pool-env-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pool = (version: string) => ({
+    enabled: true,
+    defaults: {
+      env: { Z_MODE: version + '-last', A_MODE: version + '-first' },
+      roleDefaults: { audit: { env: { REVIEW: version + '-review' } } },
+    },
+    projectDefaults: {
+      alpha: {
+        env: { TARGET: version + '-project' },
+        roleDefaults: { code: { env: { BUILD: version + '-build' } }, arch: { env: { PLAN: version + '-plan' } } },
+      },
+    },
+  });
+  const live = pool('live-value');
+  const disk = pool('disk-value');
+  const { cfg, configPath } = createDiskBackedConfig(root, { workerPool: live });
+  const request = async (method: 'GET' | 'POST', status: number, payload?: unknown) => {
+    const response = makeMockRes();
+    const handled = await handleManagerWorkspaceRoute(
+      { method } as http.IncomingMessage, response.res, new URL('http://127.0.0.1/api/worker-pool/settings'),
+      ['api', 'worker-pool', 'settings'], {
+        cfg, allProfiles: () => [], body: async () => payload, state: { shuttingDown: false, activeSettingsOps: 0 },
+      } as any,
+    );
+    assert.equal(handled, true);
+    assert.equal(response.status(), status);
+    const body = response.json();
+    assert.doesNotMatch(JSON.stringify(body), /live-value|disk-value|"env":/);
+    return body;
+  };
+  const first = await request('GET', 200);
+  assert.deepEqual(first.workerPool.defaults, {
+    envKeys: ['A_MODE', 'Z_MODE'], roleDefaults: { audit: { envKeys: ['REVIEW'] } },
+  });
+  assert.deepEqual(first.workerPool.projectDefaults, {
+    alpha: { envKeys: ['TARGET'], roleDefaults: { code: { envKeys: ['BUILD'] }, arch: { envKeys: ['PLAN'] } } },
+  });
+  const draft = buildDraftFromSettings(first.workerPool, first.auditMaxConcurrentGlobal, first.discoveredProfiles);
+  draft.defaultTimeoutSeconds = '1200';
+  const built = buildSavePayloadFromDraft(draft, first.configSha256);
+  assert.ok(built.ok);
+
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, workerPool: disk }));
+  const changed = await request('GET', 200);
+  assert.equal(changed.diskDiffersFromLive, true, 'changes to values alone must still affect the full digest');
+  assert.deepEqual(changed.diskSettings.workerPool, changed.workerPool);
+  const conflict = await request('POST', 409, built.payload);
+  assert.equal(conflict.code, 'CONFIG_CAS_CONFLICT');
+  assert.deepEqual(conflict.settings, changed);
+  assert.deepEqual(cfg.workerPool?.defaults, live.defaults);
+  assert.deepEqual(cfg.workerPool?.projectDefaults, live.projectDefaults);
+  const saved = await request('POST', 200, { ...built.payload, expectedConfigSha256: changed.configSha256 });
+  assert.equal(saved.settings.diskDiffersFromLive, false);
+  assert.deepEqual(saved.settings.workerPool.defaults, first.workerPool.defaults);
+  assert.deepEqual(saved.settings.workerPool.projectDefaults, first.workerPool.projectDefaults);
+  for (const current of [cfg.workerPool, JSON.parse(fs.readFileSync(configPath, 'utf8')).workerPool]) {
+    assert.equal(current.defaultTimeoutSeconds, 1200);
+    assert.deepEqual(current.defaults, disk.defaults);
+    assert.deepEqual(current.projectDefaults, disk.projectDefaults);
+  }
+
+  fs.writeFileSync(configPath, '{"workerPool":{"defaults":{"env":{"MODE":disk-value}}}}');
+  const malformed = await request('GET', 200);
+  assert.equal(malformed.writable, false);
+  assert.match(malformed.writableReason, /not valid JSON/);
+  const rejected = await request('POST', 409, { ...built.payload, expectedConfigSha256: malformed.configSha256 });
+  assert.equal(rejected.code, 'CONFIG_FILE_UNSAFE');
+});
+
 test('Tools saves preserve independently edited disk defaults after a CAS reload and restart', async (t) => {
   const root = makeTempDir('pool-defaults-');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2015,28 +2089,35 @@ test('Tools saves preserve independently edited disk defaults after a CAS reload
   await assert.rejects(submit(previous.configSha256), { status: 409, code: 'CONFIG_CAS_CONFLICT' });
   const changed = get();
   assert.equal(changed.diskDiffersFromLive, true);
-  assert.deepEqual(changed.diskSettings?.workerPool.defaults, defaults);
-  assert.deepEqual(changed.diskSettings?.workerPool.projectDefaults, projectDefaults);
+  const publicDefaults = { checkWhitespace: true, envKeys: ['CI'], roleDefaults: defaults.roleDefaults };
+  const publicProjects = {
+    alpha: { model: 'new', roleDefaults: { code: { linkIgnoredDirs: ['deps'], envKeys: ['MODE'] } } },
+  };
+  assert.deepEqual(changed.diskSettings?.workerPool.defaults, publicDefaults);
+  assert.deepEqual(changed.diskSettings?.workerPool.projectDefaults, publicProjects);
   await assert.rejects(submit(changed.configSha256, { defaults: { roleDefaults: { arch: { unknown: true } } } }),
     { status: 400, code: 'WORKER_POOL_SETTINGS_INVALID' });
   assert.equal(get().configSha256, changed.configSha256);
   const saved = await submit(changed.configSha256);
   assert.equal(saved.persisted, true);
   assert.equal(saved.settings.diskDiffersFromLive, false);
-  for (const pool of [saved.settings.workerPool, cfg.workerPool, JSON.parse(fs.readFileSync(configPath, 'utf8')).workerPool,
+  assert.deepEqual(saved.settings.workerPool.defaults, publicDefaults);
+  assert.deepEqual(saved.settings.workerPool.projectDefaults, publicProjects);
+  assert.equal(saved.settings.workerPool.defaultTimeoutSeconds, 1200);
+  for (const pool of [cfg.workerPool, JSON.parse(fs.readFileSync(configPath, 'utf8')).workerPool,
     loadConfigFromPath(configPath).workerPool]) {
     assert.deepEqual(pool.defaults, defaults);
     assert.deepEqual(pool.projectDefaults, projectDefaults);
     assert.equal(pool.defaultTimeoutSeconds, 1200);
   }
-  saved.settings.workerPool.defaults!.env!.CI = 'changed';
+  saved.settings.workerPool.defaults!.envKeys!.push('OTHER');
   saved.settings.workerPool.projectDefaults!.alpha.roleDefaults!.code!.linkIgnoredDirs!.push('other');
   assert.deepEqual(cfg.workerPool?.defaults, defaults);
   assert.deepEqual(cfg.workerPool?.projectDefaults, projectDefaults);
 
   const replaced = await submit(get().configSha256, { defaults: {} });
   assert.deepEqual(replaced.settings.workerPool.defaults, {});
-  assert.deepEqual(replaced.settings.workerPool.projectDefaults, projectDefaults);
+  assert.deepEqual(replaced.settings.workerPool.projectDefaults, publicProjects);
   await submit(get().configSha256, { projectDefaults: {} });
   assert.deepEqual(loadConfigFromPath(configPath).workerPool?.projectDefaults, {});
 });
@@ -2062,19 +2143,24 @@ test('in-memory Tools saves preserve defaults and legacy settings keep their exa
   assert.equal(Object.hasOwn(cfg.workerPool!, 'projectDefaults'), false);
   const original = get();
   const defaults = { roleDefaults: { audit: { effort: 'high' } } };
-  const projectDefaults = { beta: { env: { MODE: 'test' } } };
+  const projectDefaults = { beta: { env: { MODE: 'memory-value' } } };
   cfg.workerPool!.defaults = defaults;
   const platform = get();
   assert.notEqual(platform.configSha256, original.configSha256);
   cfg.workerPool!.projectDefaults = projectDefaults;
   assert.notEqual(get().configSha256, platform.configSha256);
-  await assert.rejects(submit(platform.configSha256), { status: 409, code: 'CONFIG_CAS_CONFLICT' });
+  await assert.rejects(submit(platform.configSha256), (error: any) => {
+    assert.equal(error.status, 409);
+    assert.equal(error.code, 'CONFIG_CAS_CONFLICT');
+    assert.doesNotMatch(JSON.stringify(error.settings), /memory-value/);
+    return true;
+  });
   const saved = await submit(get().configSha256);
   assert.equal(saved.persisted, false);
   assert.deepEqual(saved.settings.workerPool.defaults, defaults);
-  assert.deepEqual(saved.settings.workerPool.projectDefaults, projectDefaults);
+  assert.deepEqual(saved.settings.workerPool.projectDefaults, { beta: { envKeys: ['MODE'] } });
   assert.notEqual(saved.settings.workerPool.defaults?.roleDefaults?.audit, cfg.workerPool?.defaults?.roleDefaults?.audit);
-  assert.notEqual(saved.settings.workerPool.projectDefaults?.beta.env, cfg.workerPool?.projectDefaults?.beta.env);
+  assert.deepEqual(cfg.workerPool?.projectDefaults, projectDefaults);
 });
 
 test('WSL host settings survive Tools saves, including a CAS reload and an explicit allowlist reset', async () => {

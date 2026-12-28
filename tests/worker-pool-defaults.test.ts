@@ -52,9 +52,10 @@ test('each layer overrides the previous one and records the source without expos
       },
     },
     projectDefaults: {
+      beta: { effort: 'low', env: { color: 'project-only' } },
       alpha: {
-        model: 'alpha', effort: 'medium', env: { color: 'value-3', PROJECT: 'value-project' },
-        roleDefaults: { audit: { model: 'alpha-review', env: { CoLor: 'value-4', LOCAL: 'value-local' } } },
+        model: 'alpha', effort: 'low', env: { color: 'value-3', PROJECT: 'value-project' },
+        roleDefaults: { audit: { model: 'alpha-review', effort: 'xhigh', env: { CoLor: 'value-4', LOCAL: 'value-local' } } },
       },
     },
   });
@@ -62,20 +63,26 @@ test('each layer overrides the previous one and records the source without expos
   const base = resolveInheritedWorkerConfig({ poolCfg, task: worktree });
   assert.equal(base.model, 'base');
   assert.equal(base.env.COLOR, 'value-1');
-  const review = resolveInheritedWorkerConfig({ poolCfg, projectId: 'other', task });
+  const review = resolveInheritedWorkerConfig({ poolCfg, projectId: 'beta', task });
   assert.equal(review.model, 'review');
+  assert.equal(review.effort, 'high');
   assert.equal(review.env.Color, 'value-2');
+  assert.equal(review.env.color, undefined);
+  assert.equal(review.snapshot.sources.effort, 'role');
+  assert.equal(review.snapshot.sources['env.Color'], 'role');
   const project = resolveInheritedWorkerConfig({ poolCfg, projectId: 'alpha', task });
-  assert.equal(project.effort, 'medium');
+  assert.equal(project.effort, 'xhigh');
   assert.equal(project.model, 'alpha-review');
   assert.equal(project.env.CoLor, 'value-4');
-  const batch = { role: 'audit', checkWhitespace: true, env: { colOR: 'value-5', BATCH: 'value-batch' } } as const;
+  const batch = { role: 'audit', effort: 'max', checkWhitespace: true, env: { colOR: 'value-5', BATCH: 'value-batch' } } as const;
   const grouped = resolveInheritedWorkerConfig({ poolCfg, projectId: 'alpha', batch, task: worktree });
+  assert.equal(grouped.effort, 'max');
+  assert.equal(grouped.snapshot.sources.effort, 'batch');
   assert.equal(grouped.env.colOR, 'value-5');
   assert.equal(grouped.snapshot.sources.role, 'batch');
   const final = resolveInheritedWorkerConfig({
     poolCfg, projectId: 'alpha', batch: { ...batch, role: 'code' },
-    task: { ...task, timeoutSeconds: 1200, env: { cOLOR: 'value-6', ITEM: 'value-item' } },
+    task: { ...task, effort: 'medium', timeoutSeconds: 1200, env: { cOLOR: 'value-6', ITEM: 'value-item' } },
   });
   assert.equal(final.role, 'audit');
   assert.equal(final.engine, 'codex');
@@ -93,10 +100,10 @@ test('each layer overrides the previous one and records the source without expos
   assert.equal(sources.engine, 'role');
   assert.equal(sources.profile, 'platform');
   assert.equal(sources.model, 'role');
-  assert.equal(sources.effort, 'project');
+  assert.equal(sources.effort, 'task');
   assert.equal(sources.checkWhitespace, 'batch');
   assert.equal(sources.timeoutSeconds, 'task');
-  assert.equal(sources.idleTimeoutSeconds, 'builtin');
+  assert.equal(sources.idleTimeoutSeconds, 'role');
   assert.equal(sources.env, 'task');
   assert.equal(sources['env.cOLOR'], 'task');
   assert.equal(sources['env.COLOR'], undefined);
@@ -108,30 +115,70 @@ test('each layer overrides the previous one and records the source without expos
   assert.equal(poolCfg.defaults?.env?.COLOR, 'value-1');
 });
 
-test('audit and arch raise only the builtin idle timeout and keep tool idle independently configurable', () => {
+test('audit and arch raise inherited idle timeouts after merging and require enough total time', () => {
   assert.equal(DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS, 600);
   for (const role of ['audit', 'arch'] as const) {
-    const defaults = resolveInheritedWorkerConfig({ batch: { role }, task: readOnly });
-    assert.equal(defaults.idleTimeoutSeconds, 600);
-    assert.equal(defaults.toolIdleTimeoutSeconds, 600);
+    const task = { ...readOnly, role };
+    const generic = { idleTimeoutSeconds: 240, toolIdleTimeoutSeconds: 480 };
+    for (const scope of [generic, { defaults: generic }, { projectDefaults: { alpha: generic } }]) {
+      const defaults = resolveInheritedWorkerConfig({
+        poolCfg: { enabled: true, defaultTimeoutSeconds: 1800, ...scope }, projectId: 'alpha', batch: { role }, task: readOnly,
+      });
+      assert.equal(defaults.idleTimeoutSeconds, 600);
+      assert.equal(defaults.toolIdleTimeoutSeconds, 600);
+      assert.equal(defaults.timeoutSeconds, 1800);
+      assert.equal(defaults.snapshot.sources.idleTimeoutSeconds, 'role');
+      assert.equal(defaults.snapshot.sources.toolIdleTimeoutSeconds, 'role');
+    }
     const longer = resolveInheritedWorkerConfig({
       poolCfg: { enabled: true, idleTimeoutSeconds: 660, toolIdleTimeoutSeconds: 840 },
       task: { ...worktree, role },
     });
     assert.equal(longer.idleTimeoutSeconds, 660);
     assert.equal(longer.toolIdleTimeoutSeconds, 840);
-    const overridden = resolveInheritedWorkerConfig({
-      poolCfg: { enabled: true, defaults: { roleDefaults: { [role]: { idleTimeoutSeconds: 330 } } } },
-      task: { ...worktree, role, toolIdleTimeoutSeconds: 510 },
+    const poolCfg = { enabled: true, defaultTimeoutSeconds: 120 };
+    const short = { ...invalidRequest, message: /audit and arch roles require timeoutSeconds >= 600/ };
+    assert.throws(() => resolveInheritedWorkerConfig({ poolCfg, task }), short);
+    assert.throws(() => resolveInheritedWorkerConfig({ task: { ...task, timeoutSeconds: 120 } }), short);
+    assert.throws(() => resolveInheritedWorkerConfig({ batch: { timeoutSeconds: 599 }, task }), short);
+    const capped = resolveInheritedWorkerConfig({
+      poolCfg, task: { ...task, timeoutSeconds: 600, idleTimeoutSeconds: 650, toolIdleTimeoutSeconds: 800 },
     });
-    assert.equal(overridden.idleTimeoutSeconds, 330);
-    assert.equal(overridden.toolIdleTimeoutSeconds, 510);
-    assert.equal(overridden.snapshot.sources.idleTimeoutSeconds, 'role');
-    assert.equal(overridden.snapshot.sources.toolIdleTimeoutSeconds, 'task');
-    const short = resolveInheritedWorkerConfig({ task: { ...worktree, role, timeoutSeconds: 120 } });
-    assert.equal(short.idleTimeoutSeconds, 120);
-    assert.equal(short.snapshot.toolIdleTimeoutSeconds, 120);
+    assert.equal(capped.idleTimeoutSeconds, 600);
+    assert.equal(capped.toolIdleTimeoutSeconds, 600);
   }
+});
+
+test('audit and arch reject explicit short role, batch and task timeouts and inconsistent tool idle limits', () => {
+  for (const role of ['audit', 'arch'] as const) {
+    const task = { ...worktree, role };
+    for (const override of [{ idleTimeoutSeconds: 330 }, { toolIdleTimeoutSeconds: 300 }, { timeoutSeconds: 599 }]) {
+      const defaults = { roleDefaults: { [role]: override } };
+      assert.throws(() => validateWorkerScopedDefaults(defaults, 'defaults'), invalidRequest);
+      assert.throws(() => validateProjectDefaultsMap({ alpha: defaults }), invalidRequest);
+      assert.throws(() => resolveInheritedWorkerConfig({ poolCfg: { enabled: true, defaults }, task }), invalidRequest);
+      assert.throws(() => resolveInheritedWorkerConfig({ batch: override, task }), invalidRequest);
+      assert.throws(() => resolveInheritedWorkerConfig({ task: { ...task, ...override } }), invalidRequest);
+      if (override.timeoutSeconds === undefined) {
+        const validTask = { ...task, idleTimeoutSeconds: 600, toolIdleTimeoutSeconds: 600 };
+        assert.throws(() => resolveInheritedWorkerConfig({ batch: override, task: validTask }), invalidRequest);
+      }
+    }
+    const longerIdle = { ...task, idleTimeoutSeconds: 720 };
+    const tool = { toolIdleTimeoutSeconds: 660 };
+    const defaults = { roleDefaults: { [role]: tool } };
+    assert.throws(() => resolveInheritedWorkerConfig({
+      poolCfg: { enabled: true, defaults }, task: longerIdle,
+    }), invalidRequest);
+    assert.throws(() => resolveInheritedWorkerConfig({ batch: tool, task: longerIdle }), invalidRequest);
+    assert.throws(() => resolveInheritedWorkerConfig({ task: { ...longerIdle, ...tool } }), invalidRequest);
+    assert.equal(resolveInheritedWorkerConfig({
+      poolCfg: { enabled: true, defaults: tool }, task: longerIdle,
+    }).toolIdleTimeoutSeconds, 720);
+  }
+});
+
+test('code and unscoped workers keep the original idle timeout bounds', () => {
   const code = resolveInheritedWorkerConfig({ batch: { role: 'arch' }, task: { ...worktree, role: 'code' } });
   assert.equal(code.idleTimeoutSeconds, 240);
   assert.equal(code.toolIdleTimeoutSeconds, 480);
@@ -208,6 +255,7 @@ test('environment validation rejects reserved names and prefixes regardless of c
     'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_TEST', 'OPENSSL_CONF', 'SSL_CERT_FILE',
     'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY', 'GIT_SSH_COMMAND', 'GIT_CONFIG_COUNT', 'GIT_ASKPASS',
     'SSH_ASKPASS', 'GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', '__proto__', 'constructor', 'prototype',
+    'LANG', 'PYTHONPATH', 'GIT_DIR', 'NODE_PATH', 'COMSPEC', 'NPM_CONFIG_AUDIT',
   ];
   for (const name of blocked) {
     for (const key of [name, name.toLowerCase(), name.toUpperCase()]) {

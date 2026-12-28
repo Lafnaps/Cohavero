@@ -1,7 +1,7 @@
 import type http from 'node:http';
 import type {Store} from './store.ts';
 import {AttachmentMetadataError} from './store.ts';
-import {listTaskCheckReports, type StoredTaskCheckReport} from './checks-v1.ts';
+import {listTaskCheckReports, listTaskCheckReportsForTasks} from './checks-v1.ts';
 import {findNewerInFamily} from './live-model-catalog.ts';
 import {CodexAgent} from './codex.ts';
 import {geminiSettingsView} from './gemini-integration.ts';
@@ -41,20 +41,12 @@ function unsignedParam(params: URLSearchParams, name: string, max: number) {
   return value;
 }
 
-function readChecks(store: Store, filter: Parameters<typeof listTaskCheckReports>[1]) {
-  const exists = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_check_reports'").get();
-  return exists ? listTaskCheckReports(store.db, filter) : [];
+function hasChecks(store: Store) {
+  return store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_check_reports'").get();
 }
 
-function checksByTask(store: Store, conversationId: string) {
-  const grouped = new Map<string, StoredTaskCheckReport[]>();
-  for (const report of readChecks(store, {conversationId, limit: 200})) {
-    if (report.taskId === null) continue;
-    const group = grouped.get(report.taskId);
-    if (group) group.push(report);
-    else grouped.set(report.taskId, [report]);
-  }
-  return grouped;
+function readChecks(store: Store, filter: Parameters<typeof listTaskCheckReports>[1]) {
+  return hasChecks(store) ? listTaskCheckReports(store.db, filter) : [];
 }
 
 function chatPage(store: Store, id: string, params: URLSearchParams, works: readonly Work[]) {
@@ -236,11 +228,14 @@ export async function handleConversationReadRoute(
       json(res, 400, {error: 'Invalid limit parameter', code: 'CHECKS_INVALID_LIMIT'});
       return true;
     }
-    const checks = readChecks(store, {
-      conversationId: id, limit,
-      taskId: url.searchParams.get('taskId')?.trim() || undefined,
-      workerId: url.searchParams.get('workerId')?.trim() || undefined,
-    });
+    const taskId = url.searchParams.get('taskId')?.trim();
+    const workerId = url.searchParams.get('workerId')?.trim();
+    if (taskId === '' || workerId === '' || url.searchParams.getAll('taskId').length > 1 ||
+        url.searchParams.getAll('workerId').length > 1) {
+      json(res, 400, {error: 'Expected a non-empty taskId or workerId', code: 'CHECKS_INVALID_FILTER'});
+      return true;
+    }
+    const checks = readChecks(store, {conversationId: id, limit, taskId, workerId});
     json(res, 200, {conversationId: id, checks});
     return true;
   }
@@ -283,9 +278,11 @@ export async function handleConversationReadRoute(
     const usage = workspaceMail.usageBatch(visibleWorks);
     const origins = readTaskOrigins(store.db, id, visibleWorks);
     const hasRollingMinuteUsage = usage.some((u) => u.createdLastMinute > 0);
-    const reports = checksByTask(store, id);
+    const reports = hasChecks(store)
+      ? listTaskCheckReportsForTasks(store.db, {conversationId: id, taskIds: visibleWorks.map(w => w.id)})
+      : null;
     const tasks = visibleWorks.map((w, index) => {
-      const taskReports = reports.get(w.id);
+      const taskReports = reports?.get(w.id);
       return {
         ...projectPublicTaskWork(w, workspaceMail.limits(w), usage[index], origins[index]),
         ...(taskReports?.length ? {checkReports: taskReports} : {}),
@@ -381,7 +378,7 @@ export async function handleConversationReadRoute(
     );
     const progressTasks = progressTaskStates(store, current, ownerWorks);
     const activeWork = current.activeTaskId ? ownerWorks.find((w) => w.id === current.activeTaskId) || null : null;
-    const taskReports = activeWork && checksByTask(store, id).get(activeWork.id);
+    const taskReports = activeWork && readChecks(store, {conversationId: id, taskId: activeWork.id, limit: 50});
     const activeTask = activeWork
       ? {
           ...projectPublicTaskWork(

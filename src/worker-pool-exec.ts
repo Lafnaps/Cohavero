@@ -1,4 +1,5 @@
-import {assignWorkerEnv, runWslWorker, safeWorkerExtraEnv} from './worker-pool-wsl.ts';
+import {assignWorkerEnv, runWslWorker} from './worker-pool-wsl.ts';
+import {safeWorkerExtraEnv} from './worker-pool-defaults.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn, type ChildProcess, type SpawnOptions} from 'node:child_process';

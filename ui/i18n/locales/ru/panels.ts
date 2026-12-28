@@ -171,6 +171,7 @@ export const ruPanels = {
   'checksV1.status.skipped': 'Пропущена',
   'checksV1.status.inconclusive': 'Нет однозначного результата',
   'checksV1.revisionMismatch': 'Ревизия не совпадает',
+  'checksV1.verifyCommandFailed': 'Команда проверки завершилась с ошибкой',
   'checksV1.colMetric': 'Метрика',
   'checksV1.colValue': 'Значение',
   'checksV1.colBaseline': 'Базовое значение',

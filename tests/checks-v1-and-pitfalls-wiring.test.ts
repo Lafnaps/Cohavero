@@ -11,7 +11,9 @@ import test, {type TestContext} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {materializeAttachment} from '../src/attachment-storage.ts';
 import {ChatDeltaCache} from '../src/chat-delta.ts';
-import {CHECKS_V1_MAX_BYTES, listTaskCheckReports} from '../src/checks-v1.ts';
+import {
+  CHECKS_V1_MAX_BYTES, installChecksV1Schema, listTaskCheckReports, parseChecksV1Payload, recordTaskCheckReports,
+} from '../src/checks-v1.ts';
 import type {Config} from '../src/config.ts';
 import {closeContentReadStores} from '../src/content-storage.ts';
 import {body} from '../src/http.ts';
@@ -126,11 +128,11 @@ function fixture(t: TestContext) {
     return ctx.sidecarAudit = new SidecarAuditService({...deps, execEngine});
   }
 
-  async function request(route: string, data?: object) {
+  async function request(route: string, data?: unknown) {
     const url = new URL(route, 'http://localhost');
     const parts = url.pathname.split('/').filter(Boolean);
-    const req = Object.assign(Readable.from(data ? [Buffer.from(JSON.stringify(data))] : []), {
-      method: data ? 'POST' : 'GET', headers: {'content-type': 'application/json'},
+    const req = Object.assign(Readable.from(data !== undefined ? [Buffer.from(JSON.stringify(data))] : []), {
+      method: data !== undefined ? 'POST' : 'GET', headers: {'content-type': 'application/json'},
     }) as IncomingMessage;
     let status = 0;
     let response = '';
@@ -164,8 +166,8 @@ const label = process.env.BUILD_LABEL || 'items';
 const check = {
   schemaVersion: 1, checkId: 'quality', headSha: scenario === 'mismatch' ? 'f'.repeat(40) : sha,
   baseSha: sha, status: scenario === 'fail' ? 'fail' : 'pass', durationMs: 12,
-  metrics: [{name: label, value: 3}], summary: 'Measured ' + label,
-  artifactRefs: [{label, path: 'reports/' + label + '.json'}],
+  metrics: [{name: 'items', value: 3}], summary: 'Measured ' + label,
+  artifactRefs: [{label: 'Details', path: 'reports/items.json'}],
 };
 const envelope = {schemaVersion: 1, checks: [check, {...check, checkId: 'extra', status: 'warn'}]};
 const data = scenario === 'invalid' ? 'invalid-payload' : scenario === 'large' ? 'x'.repeat(${CHECKS_V1_MAX_BYTES + 1})
@@ -214,9 +216,10 @@ for (const scenario of ['single', 'multi']) {
       assert.equal(r.batchId, batch.id);
       assert.equal(r.expectedHeadSha, sha);
       assert.equal(r.revisionVerified, true);
+      assert.equal(r.verifyOk, true);
       assert.equal(r.summary, 'Measured [REDACTED]');
-      assert.deepEqual(r.metrics, [{name: '[REDACTED]', value: 3}]);
-      assert.deepEqual(r.artifactRefs, [{label: '[REDACTED]', path: 'reports/[REDACTED].json'}]);
+      assert.deepEqual(r.metrics, [{name: 'items', value: 3}]);
+      assert.deepEqual(r.artifactRefs, [{label: 'Details', path: 'reports/items.json'}]);
     }
     const checks = await h.request(h.chat + '/checks');
     assert.equal(checks.status, 200);
@@ -230,9 +233,61 @@ for (const scenario of ['single', 'multi']) {
     const tasks = await h.request(h.chat + '/tasks');
     assert.deepEqual(tasks.data.tasks.find((w: {id: string}) => w.id === h.taskId).checkReports, stored);
     assert.deepEqual((await h.request(h.chat + '?view=chat')).data.activeTask.checkReports, stored);
-    assert.doesNotMatch(JSON.stringify([row, wake, transcript, checks.data, tasks.data]), /ephemeral-build-value/);
+    assert.doesNotMatch(JSON.stringify([row, worker, card, wake, transcript, checks.data, tasks.data]), /ephemeral-build-value/);
   });
 }
+
+test('protected identifiers and host paths fail closed across worker storage and every read surface', async t => {
+  const h = fixture(t);
+  const sha = h.initRepo();
+  const protectedValue = 'ephemeral-build-value';
+  const host = 'Z:/scratch/report';
+  const scenarios: Record<string, object> = {
+    identifier: {checkId: protectedValue, headSha: 'f'.repeat(40)},
+    metric: {metrics: [{name: protectedValue, value: 1}]},
+    unit: {metrics: [{name: 'size', value: 1, unit: protectedValue}]},
+    label: {artifactRefs: [{label: protectedValue, path: 'report'}]},
+    path: {artifactRefs: [{label: 'Details', path: 'reports/' + protectedValue}]},
+    hostSummary: {summary: 'See ' + host},
+    hostMetric: {metrics: [{name: host, value: 1}]},
+  };
+  const pool = h.workers({verifyRunner: async ({command}) => {
+    const check = {schemaVersion: 1, checkId: 'valid', baseSha: sha, headSha: sha, status: 'pass',
+      durationMs: 1, metrics: [], summary: 'Measured ' + protectedValue};
+    const checks = [check, {...check, checkId: 'second', ...scenarios[command]}];
+    return {...success, command, durationMs: 1, checksReportRaw: JSON.stringify({schemaVersion: 1, checks})};
+  }});
+  const {batch} = await pool.start(...Object.keys(scenarios).map(verifyCommand => ({
+    goal: 'Review', label: verifyCommand, verifyCommand, env: {BUILD_LABEL: protectedValue},
+  })));
+  const {runs, card, wake, view} = await pool.finish(batch.id);
+  assert.ok(wake);
+  assert.equal(runs.length, Object.keys(scenarios).length);
+  const transcripts = [];
+  for (const worker of runs) {
+    const schemaError = worker.label === 'hostMetric' ? 'Invalid metric name'
+      : worker.label === 'hostSummary' ? 'Sensitive summary' : 'Report exposed protected environment value';
+    assert.equal(worker.status, 'verify_failed', worker.errorMessage ?? '');
+    assert.deepEqual(worker.checksReport, {
+      version: 1, checks: [], revisionVerified: false, revisionMismatches: [], schemaError, hasFailure: true,
+    });
+    assert.equal(worker.errorMessage, 'Checks v1 report schema error: ' + schemaError);
+    assert.equal(card.workers.find(w => w.workerId === worker.id)?.checksSummary?.schemaError, schemaError);
+    const transcript = fs.readFileSync(materializeAttachment(h.store.attachment(worker.transcriptAttachmentId!)).path, 'utf8');
+    assert.ok(transcript.includes(schemaError));
+    transcripts.push(transcript);
+  }
+  const workerRows = h.db.prepare('SELECT * FROM worker_runs').all();
+  const taskRows = h.db.prepare('SELECT * FROM task_check_reports').all();
+  assert.deepEqual(taskRows, []);
+  const checks = await h.request(h.chat + '/checks');
+  const tasks = await h.request(h.chat + '/tasks');
+  assert.deepEqual(checks.data.checks, []);
+  assert.equal(tasks.data.tasks[0].checkReports, undefined);
+  const surfaces = JSON.stringify([workerRows, taskRows, runs, card, wake, view, transcripts, checks.data, tasks.data]);
+  assert.equal(surfaces.includes(protectedValue), false);
+  assert.equal(surfaces.includes(host), false);
+});
 
 for (const [scenario, message, expectedCount] of [
   ['fail', 'Checks v1 report failed: quality', 1],
@@ -262,6 +317,7 @@ for (const [scenario, message, expectedCount] of [
     const summary = card.workers[0].checksSummary;
     if (expectedCount === 1) {
       assert.equal(rows[0].status, scenario === 'fail' ? 'fail' : 'pass');
+      assert.equal(rows[0].verifyOk, scenario !== 'exit');
       assert.equal(rows[0].revisionVerified, scenario !== 'mismatch');
       assert.equal(rows[0].expectedHeadSha, sha);
       assert.equal(summary?.revisionVerified, rows[0].revisionVerified);
@@ -428,10 +484,11 @@ test('receipt checks bind to post-verify HEAD and raw payloads stay out of verif
     git(cwd, 'commit', '-qam', 'verify');
     headSha = git(cwd, 'rev-parse', 'HEAD');
     const report = {schemaVersion: 1, checkId: 'binding', baseSha, headSha, status: 'pass',
-      durationMs: 10, metrics: [], summary: 'Bearer ' + 'sample'.repeat(4)};
+      durationMs: 10, metrics: [], summary: 'Measured ' + 'sample'.repeat(4)};
     return {...result, checksReportRaw: JSON.stringify(report)};
   }});
-  const item = {goal: 'Check the revision', wslDistro: 'dev', allowedPaths: ['tracked.txt']};
+  const item = {goal: 'Check the revision', wslDistro: 'dev', allowedPaths: ['tracked.txt'],
+    env: {BUILD_LABEL: 'sample'.repeat(4)}};
   const {batch} = await pool.start({...item, verifyCommand: 'valid'}, {...item, verifyCommand: 'unreadable'});
   const {runs, view, wake} = await pool.finish(batch.id);
   const valid = runs.find(r => r.verifyCommand === 'valid')!;
@@ -439,7 +496,7 @@ test('receipt checks bind to post-verify HEAD and raw payloads stay out of verif
   assert.equal(valid.status, 'completed', valid.errorMessage ?? '');
   assert.notEqual(headSha, baseSha);
   assert.equal(valid.checksReport?.revisionVerified, true);
-  assert.equal(valid.checksReport?.checks[0].summary, 'Bearer [REDACTED]');
+  assert.equal(valid.checksReport?.checks[0].summary, 'Measured [REDACTED]');
   assert.equal(unreadable.status, 'verify_failed');
   assert.equal(unreadable.checksReport?.schemaError, 'Cannot read report file');
   const rows = listTaskCheckReports(h.db, {conversationId: h.id});
@@ -541,6 +598,63 @@ test('active workers expose only validated role and revision, and cancelled resu
   assert.equal(listPitfallsInbox(h.db).counts.total, 0);
 });
 
+test('active batches show safe configuration and completed checks while a sibling is running', async t => {
+  const h = fixture(t);
+  const sha = h.initRepo();
+  const protectedValue = 'ephemeral-build-value';
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pool = h.workers({
+    execWorker: async ({label}) => {
+      if (label === 'waiting') await gate;
+      return {...success, rawOutput: 'Done'};
+    },
+    verifyRunner: async ({command}) => ({
+      ...success, command, exitCode: 1, durationMs: 1,
+      checksReportRaw: JSON.stringify({schemaVersion: 1, checkId: 'results', status: 'pass', baseSha: sha,
+        headSha: sha, durationMs: 1, metrics: [], summary: protectedValue}),
+    }),
+  });
+  const {batch, workers: [worker]} = await pool.start({
+    label: 'review', goal: 'Inspect', role: 'audit', verifyCommand: 'verify', checkWhitespace: true,
+    env: {BUILD_LABEL: protectedValue}, timeoutSeconds: 1000, idleTimeoutSeconds: 600, toolIdleTimeoutSeconds: 720,
+  }, {label: 'waiting', workspace: 'read_only', goal: 'Wait'});
+  try {
+    await waitFor(() => pool.service.getWorker(worker.id)?.finishedAt != null);
+    const monitor = () => activeWorkerBatches(h.db, new Map())[0].workers.find(w => w.workerId === worker.id)!;
+    const finished = monitor();
+    assert.equal(finished.status, 'verify_failed');
+    assert.deepEqual(finished.resolvedConfig, {
+      role: 'audit', wslDistro: null, checkWhitespace: true, timeoutSeconds: 1000, idleTimeoutSeconds: 600,
+      toolIdleTimeoutSeconds: 720, envKeys: ['BUILD_LABEL'],
+    });
+    assert.equal(finished.whitespaceOk, true);
+    assert.deepEqual(finished.checksSummary, {
+      total: 1, passed: 1, warned: 0, failed: 0, skipped: 0, revisionVerified: true, schemaError: null,
+    });
+    const [stored] = listTaskCheckReports(h.db, {conversationId: h.id});
+    assert.equal(stored.status, 'pass');
+    assert.equal(stored.verifyOk, false);
+    assert.equal((await h.request(h.chat + '/tasks')).data.tasks[0].checkReports[0].verifyOk, false);
+    assert.equal((await h.request(h.chat + '/checks')).data.checks[0].verifyOk, false);
+    assert.equal(JSON.stringify(finished).includes(protectedValue), false);
+    h.db.exec('SAVEPOINT damaged_monitor');
+    h.db.prepare('UPDATE worker_runs SET resolved_config_json=?, checks_report_json=?, whitespace_check_json=? WHERE id=?')
+      .run(JSON.stringify({...finished.resolvedConfig, env: {BUILD_LABEL: protectedValue}, envKeys: ['BUILD_LABEL', 'bad=key']}),
+        JSON.stringify({checks: [], revisionVerified: false, schemaError: 'Bearer ' + 'sample'.repeat(4)}),
+        '{"ok":"false"}', worker.id);
+    const damaged = monitor();
+    h.db.exec('ROLLBACK TO damaged_monitor; RELEASE damaged_monitor');
+    assert.equal(damaged.whitespaceOk, null);
+    assert.deepEqual(damaged.resolvedConfig, finished.resolvedConfig);
+    assert.equal(damaged.checksSummary?.schemaError, '[redacted]');
+    assert.doesNotMatch(JSON.stringify(damaged), /ephemeral-build-value|samplesample|bad=key/);
+  } finally {
+    release();
+    await pool.finish(batch.id);
+  }
+});
+
 test('a late Stop suppresses task checks and pitfalls even when verification already produced a report', async t => {
   const h = fixture(t);
   const sha = h.initRepo();
@@ -561,21 +675,56 @@ test('a late Stop suppresses task checks and pitfalls even when verification alr
   assert.equal(listPitfallsInbox(h.db).counts.total, 0);
 });
 
-for (const mode of ['mixed', 'minor', 'cancelled', 'unavailable']) {
+test('one worker and two audits share a single pitfall across severity changes and restarts', async t => {
+  const h = fixture(t);
+  h.initRepo();
+  const pool = h.workers({execWorker: async () => ({...success, rawOutput: 'Done\n## Learned Pitfalls\n- Avoid X'})});
+  const {batch} = await pool.start({goal: 'Inspect', workspace: 'read_only'});
+  const {runs: [worker]} = await pool.finish(batch.id);
+  assert.equal(worker.status, 'completed', worker.errorMessage ?? '');
+  assert.equal(listPitfallsInbox(h.db).items[0].text, 'Avoid X');
+  let severity = 'P1';
+  const service = h.audits(async () => ({...success, rawOutput: JSON.stringify({
+    verdict: 'changes_requested', summary: 'Review complete', findings: [{severity, title: 'Avoid X', issue: 'Needs review'}],
+  })}));
+  for (severity of ['P1', 'P0']) {
+    const {record} = await service.start({
+      conversationId: h.id, initiator: 'owner',
+      request: {key: randomUUID(), engine: 'codex', profile: 'primary', goal: 'Independent review'},
+    });
+    await waitFor(() => service.activeGlobalCount() === 0);
+    assert.equal(service.get(record.id)?.status, 'completed');
+    const {items} = listPitfallsInbox(h.db);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].sourceId, record.id);
+    assert.equal(items[0].text, 'Avoid X');
+    assert.ok(items[0].sourceLabel.endsWith('(' + severity + ')'));
+    assert.equal(items[0].occurrencesCount, severity === 'P1' ? 2 : 3);
+  }
+  service.reconcileStaleOnStartup();
+  pool.service.reconcileStaleOnStartup();
+  assert.deepEqual(listPitfallsInbox(h.db).items.map(row => row.occurrencesCount), [3]);
+});
+
+for (const mode of ['mixed', 'minor', 'cancelled', 'unavailable', 'many', 'worker-recovery']) {
   test('sidecar audit findings reach the moderation inbox only when eligible: ' + mode, async t => {
     const h = fixture(t);
     h.initRepo();
-    const severities = mode === 'minor' ? ['P2'] : ['P0', 'P1', 'P2'];
+    const severities = mode === 'minor' ? ['P2'] : mode === 'many' ? Array<string>(15).fill('P1') : ['P0', 'P1', 'P2'];
+    const findings = severities.map((severity, index) => ({
+      severity, title: 'Review finding ' + (mode === 'many' ? index : severity), issue: 'Needs review',
+    }));
     let executing = false;
     const service = h.audits(async ({signal}) => {
       executing = true;
       if (mode === 'cancelled' && !signal.aborted) await once(signal, 'abort');
       return {...success, rawOutput: JSON.stringify({
         verdict: 'changes_requested', summary: 'Review complete',
-        findings: severities.map(severity => ({severity, title: 'Review finding ' + severity, issue: 'Needs review'})),
+        findings,
       })};
     });
-    if (mode === 'unavailable') {
+    const unavailable = mode === 'unavailable' || mode === 'worker-recovery';
+    if (unavailable) {
       h.db.exec(`CREATE TRIGGER reject_pitfall BEFORE INSERT ON pitfalls_inbox
         BEGIN SELECT RAISE(ABORT, 'unavailable'); END`);
     }
@@ -589,15 +738,25 @@ for (const mode of ['mixed', 'minor', 'cancelled', 'unavailable']) {
     const updated = service.get(record.id)!;
     assert.equal(updated.status, mode === 'cancelled' ? 'cancelled' : 'completed', updated.errorMessage ?? '');
     if (mode !== 'cancelled') assert.equal(updated.verdict?.findings.length, severities.length);
+    if (unavailable) {
+      assert.equal(listPitfallsInbox(h.db).counts.total, 0);
+      assert.equal(h.db.prepare('SELECT count(*) AS n FROM pitfalls_inbox_audit_runs').get()?.n, 0);
+      h.db.exec('DROP TRIGGER reject_pitfall');
+      const recovery = mode === 'worker-recovery' ? h.workers().service : service;
+      recovery.reconcileStaleOnStartup();
+      recovery.reconcileStaleOnStartup();
+    }
     const inbox = listPitfallsInbox(h.db, {status: 'all'});
-    assert.deepEqual(inbox.items.map(i => i.text).sort(), mode === 'mixed'
-      ? ['[P0] Review finding P0', '[P1] Review finding P1'] : []);
+    const expected = mode === 'cancelled' ? [] : findings.filter(f => f.severity !== 'P2');
+    assert.deepEqual(inbox.items.map(i => i.text).sort(), expected.map(f => f.title).sort());
     for (const item of inbox.items) {
       assert.equal(item.sourceKind, 'audit');
       assert.equal(item.sourceId, record.id);
       assert.equal(item.conversationId, h.id);
       assert.equal(item.projectId, 'demo');
-      assert.equal(item.sourceLabel, 'Audit R' + record.roundNumber + ' · ' + record.modelLabel);
+      const severity = expected.find(f => f.title === item.text)!.severity;
+      assert.equal(item.sourceLabel, 'Audit R' + record.roundNumber + ' · ' + record.modelLabel + ' (' + severity + ')');
+      assert.equal(item.occurrencesCount, 1);
       assert.equal(item.lastSeenAt, updated.finishedAt);
     }
   });
@@ -609,7 +768,7 @@ const projects = [{id: 'demo', name: 'Demo'}];
 test('GET routes tolerate old schemas without performing any SQLite writes', async t => {
   const h = fixture(t);
   const tables = () => h.db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
-    AND name IN ('task_check_reports','pitfalls_inbox','pitfalls_inbox_worker_runs')`).all();
+    AND name IN ('task_check_reports','pitfalls_inbox','pitfalls_inbox_worker_runs','pitfalls_inbox_audit_runs')`).all();
   assert.deepEqual(tables(), []);
   h.db.exec('PRAGMA query_only=ON');
   try {
@@ -617,7 +776,7 @@ test('GET routes tolerate old schemas without performing any SQLite writes', asy
     assert.equal(reply.status, 200);
     assert.equal(reply.headers['Cache-Control'], 'no-store');
     assert.deepEqual(reply.data, {
-      items: [], counts: {pending: 0, dismissed: 0, promoted: 0, total: 0}, projects,
+      items: [], counts: {pending: 0, dismissed: 0, promoted: 0, total: 0}, nextCursor: null, projects,
     });
     const checks = await h.request(h.chat + '/checks');
     assert.equal(checks.status, 200);
@@ -636,7 +795,40 @@ test('GET routes tolerate old schemas without performing any SQLite writes', asy
   const missing = await h.request(inboxPath + '/missing/resolve', {status: 'dismissed'});
   assert.equal(missing.status, 404);
   assert.equal(missing.data.code, 'PITFALL_NOT_FOUND');
-  assert.equal(tables().length, 2);
+  assert.equal(tables().length, 3);
+});
+
+test('visible older tasks retain their checks when a newer task has 210 reports', async t => {
+  const h = fixture(t);
+  installChecksV1Schema(h.db);
+  const old = h.ctx.ownerTasks.current(h.id)!;
+  const newer = h.ctx.ownerTasks.create(h.id, randomUUID(), 'Newer task');
+  const headSha = 'a'.repeat(40);
+  const check = {schemaVersion: 1, checkId: 'test', baseSha: null, headSha, status: 'pass',
+    durationMs: 1, metrics: [], summary: 'Measured'};
+  const insert = (taskId: string, count: number, nowIso: string) => recordTaskCheckReports(h.db, {
+    conversationId: h.id, projectId: 'demo', taskId, nowIso, expectedHeadSha: headSha,
+    bundle: parseChecksV1Payload(JSON.stringify({schemaVersion: 1,
+      checks: Array.from({length: count}, (_, i) => ({...check, checkId: 'test-' + i})),
+    }), {expectedHeadSha: headSha}),
+  });
+  const expected = insert(old.id, 2, '2026-01-01T00:00:00.000Z');
+  assert.equal(expected.length, 2);
+  for (let i = 0; i < 21; i++) insert(newer.id, 10, '2026-01-02T00:00:00.000Z');
+  assert.equal(listTaskCheckReports(h.db, {conversationId: h.id, taskId: newer.id, limit: 250}).length, 210);
+  h.store.update(h.id, {activeTaskId: old.id});
+  assert.deepEqual((await h.request(h.chat + '?view=chat')).data.activeTask.checkReports, expected);
+  h.ctx.workspaceMail.save({...old, status: 'completed', completedAt: 1});
+  h.ctx.workspaceMail.save({...newer, status: 'completed', completedAt: 2});
+  h.store.update(h.id, {activeTaskId: newer.id});
+  const path = h.chat + '/tasks';
+  const limited = await h.request(path + '?completedLimit=1');
+  assert.deepEqual(limited.data.tasks.map((task: {id: string}) => task.id), [newer.id]);
+  for (const suffix of ['', '?include=' + old.id, '?completedLimit=1&include=' + old.id]) {
+    const {data} = await h.request(path + suffix);
+    assert.deepEqual(data.tasks.find((task: {id: string}) => task.id === old.id).checkReports, expected);
+    assert.equal(data.tasks.find((task: {id: string}) => task.id === newer.id).checkReports.length, 50);
+  }
 });
 
 test('read routes reject invalid filters, repeated limits and out-of-range values before querying', async t => {
@@ -651,9 +843,54 @@ test('read routes reject invalid filters, repeated limits and out-of-range value
   for (const query of ['projectId=', 'taskId=%20', 'projectId=demo&projectId=other']) {
     assert.equal((await h.request(inboxPath + '?' + query)).status, 400);
   }
+  for (const key of ['taskId', 'workerId']) {
+    for (const value of ['', '%20', 'a&' + key + '=b']) {
+      const result = await h.request(h.chat + '/checks?' + key + '=' + value);
+      assert.equal(result.status, 400);
+      assert.deepEqual(result.data, {error: 'Expected a non-empty taskId or workerId', code: 'CHECKS_INVALID_FILTER'});
+    }
+  }
+  for (const cursor of ['', '%20', 'invalid', 'a&cursor=b']) {
+    const result = await h.request(inboxPath + '?cursor=' + cursor);
+    assert.equal(result.status, 400);
+    assert.equal(result.data.code, 'PITFALL_INVALID_CURSOR');
+  }
   const invalid = await h.request(inboxPath + '?status=unknown');
   assert.equal(invalid.status, 400);
   assert.equal(invalid.data.code, 'PITFALL_INVALID_STATUS');
+});
+
+test('HTTP pagination delivers 25, 25 and 10 unique pitfalls, and malformed bodies cannot resolve them', async t => {
+  const h = fixture(t);
+  installPitfallsInboxSchema(h.db);
+  for (let i = 0; i < 6; i++) {
+    ingestPitfalls(h.db, {
+      projectId: 'demo', conversationId: h.id, taskId: h.taskId, sourceKind: 'worker',
+      sourceId: randomUUID(), nowIso: '2026-01-01T00:00:00.000Z',
+      pitfalls: Array.from({length: 10}, (_, j) => 'Observation ' + i + '-' + j),
+    });
+  }
+  const ids = [];
+  let cursor: string | null = null;
+  for (const count of [25, 25, 10]) {
+    const page = await h.request(inboxPath + '?limit=25' + (cursor ? '&cursor=' + cursor : ''));
+    assert.equal(page.status, 200);
+    assert.equal(page.data.items.length, count);
+    assert.equal(page.data.counts.total, 60);
+    ids.push(...page.data.items.map((item: {id: string}) => item.id));
+    cursor = page.data.nextCursor;
+    if (count === 25) assert.ok(cursor);
+  }
+  assert.equal(cursor, null);
+  assert.equal(new Set(ids).size, 60);
+  assert.deepEqual(ids, listPitfallsInbox(h.db, {limit: 100}).items.map(item => item.id));
+  const route = inboxPath + '/' + ids[0] + '/resolve';
+  for (const data of [null, [], false, 'bad']) {
+    const result = await h.request(route, data);
+    assert.equal(result.status, 400);
+    assert.deepEqual(result.data, {error: 'Invalid request body', code: 'PITFALL_INVALID_STATUS'});
+  }
+  assert.equal(listPitfallsInbox(h.db).counts.pending, 60);
 });
 
 test('inbox filters, project counts and moderation update SQLite only, including reopening and error paths', async t => {

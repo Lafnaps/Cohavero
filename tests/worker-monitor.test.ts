@@ -191,6 +191,11 @@ const nowMs = Date.parse('2026-01-10T12:00:00Z');
 const ago = (seconds: number) => new Date(nowMs - seconds * 1000).toISOString();
 
 function liveBatch() {
+  const resolvedConfig = {
+    role: 'audit' as const, checkWhitespace: true, wslDistro: 'Linux', timeoutSeconds: 900,
+    idleTimeoutSeconds: 95, toolIdleTimeoutSeconds: 180, envKeys: ['BUILD_MODE'], env: {BUILD_MODE: 'hidden-setting'},
+  };
+  const checksSummary = {passed: 1, total: 1, warned: 0, failed: 0, skipped: 0, revisionVerified: true, schemaError: null};
   const telemetry: WorkerLiveTelemetry = {
     phase: 'tool', lastActivityAt: ago(4), activitySeq: 13, steps: 7, toolCalls: 2, openTools: 1,
     lastTool: 'read_file', tokens: 12_400,
@@ -202,13 +207,16 @@ function liveBatch() {
     startedAt: ago(90), finishedAt: null, telemetry,
   };
   const workers: WorkerCardItemSummary[] = [
-    worker,
+    {...worker, role: 'audit', resolvedConfig, whitespaceOk: true, checksSummary},
     {...worker, workerId: 'stopping', status: 'stopping', telemetry: {
       ...telemetry, phase: 'thinking', lastActivityAt: ago(60), lastTool: null, tokens: null,
       steps: 0, toolCalls: 0, openTools: 0,
     }},
     {...worker, workerId: 'queued', status: 'queued', telemetry: {...telemetry, lastTool: 'queued_tool'}},
-    {...worker, workerId: 'done', status: 'completed', telemetry: {...telemetry, lastTool: 'finished_tool'}},
+    {...worker, workerId: 'done', status: 'completed', role: 'audit', finishedAt: ago(5),
+      resolvedConfig: {...resolvedConfig, wslDistro: 'CompletedLinux', timeoutSeconds: 1200},
+      whitespaceOk: true, checksSummary: {...checksSummary, passed: 2, total: 2},
+      telemetry: {...telemetry, lastTool: 'finished_tool'}},
     {...worker, workerId: 'no-data', telemetry: null},
   ];
   const counts = {total: workers.length, completed: 1, running: 3, queued: 1, failed: 0, cancelled: 0};
@@ -305,6 +313,25 @@ function quotaSettings(snapshotTime = nowMs): WorkerPoolSettingsSnapshot {
 }
 
 for (const locale of SUPPORTED_LOCALES) {
+  test(`active monitor retains redacted config and checks for live and completed workers (${locale})`, async () => {
+    const {render, t} = await localizedRenderer(locale);
+    const {batch} = liveBatch();
+    const html = render(React.createElement(BatchList, {batches: [batch], busyId: null, cancel() {}, onOpenChat() {}}));
+    assert.doesNotMatch(html, /BUILD_MODE|hidden-setting/);
+    const rows = html.split('<li>').slice(1);
+    for (const [index, distro, minutes, count] of [[0, 'Linux', 15, 1], [3, 'CompletedLinux', 20, 2]] as const) {
+      const row = rows[index];
+      assert.ok(row.includes(t('workers.role.audit')));
+      assert.ok(row.includes(t('workers.whitespacePass')));
+      assert.ok(row.includes(t('workers.checksSummary', {passed: count, total: count})));
+      assert.ok(row.includes(`WSL: ${distro}`));
+      assert.ok(row.includes(t('taskTime.minutesOnly', {minutes})));
+      assert.ok(row.includes(t('workers.telemetry.sec', {s: 95})));
+      assert.ok(row.includes(t('taskTime.minutesOnly', {minutes: 3})));
+      assert.ok(row.includes(t('workers.configEnvCount', {count: 1})));
+    }
+  });
+
   test(`live telemetry in the batch card and active worker list (${locale})`, async ctx => {
     ctx.mock.method(Date, 'now', () => nowMs);
     const i18n = await localizedRenderer(locale);
@@ -389,8 +416,8 @@ test('built worker styles wrap telemetry and quotas at 360x715 in every locale',
   if (!fs.existsSync(assets)) return ctx.skip('Built UI assets not present');
   const {chromium} = await import('@playwright/test');
   const executablePath = [
-    chromium.executablePath(),
     process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe'),
+    chromium.executablePath(),
     process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft/Edge/Application/msedge.exe'),
   ].find((exe): exe is string => !!exe && fs.existsSync(exe));
   if (!executablePath) return ctx.skip('No Chromium browser installed');
@@ -421,7 +448,8 @@ test('built worker styles wrap telemetry and quotas at 360x715 in every locale',
       ${modal}</body></html>`);
     const widths = await page.locator([
       'html', '.worker-pool-card', '.worker-pool-row', '.worker-monitor-body', '.worker-telemetry-line',
-      '.worker-telemetry-tool', '.wp-settings-dialog', '.wp-settings-body', '.wp-profile-quota', '.wp-profile-badge',
+      '.worker-pool-config-meta', '.worker-monitor-line', '.worker-telemetry-tool',
+      '.wp-settings-dialog', '.wp-settings-body', '.wp-profile-quota', '.wp-profile-badge',
     ].join(',')).evaluateAll(nodes => nodes.map(el => ({
       name: el.className, width: el.clientWidth, overflow: el.scrollWidth - el.clientWidth,
     })));

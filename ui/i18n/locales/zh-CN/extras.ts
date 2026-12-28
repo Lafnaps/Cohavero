@@ -133,7 +133,9 @@ export const zhCNExtras: StrictLocaleCatalog<ExtraMessages, 'zh-CN'> = {
   'workers.role.code': '开发',
   'workers.role.audit': '审计',
   'workers.role.arch': '架构',
+  'workers.revisionUnverified': '未验证',
   'workers.revisionMismatch': '版本不匹配',
+  'workers.revisionMutated': '只读区被修改',
   'workers.whitespacePass': '空白字符检查通过',
   'workers.whitespaceFail': '空白字符检查失败',
   'workers.checksSchemaError': '检查报告格式无效',
@@ -214,6 +216,8 @@ export const zhCNExtras: StrictLocaleCatalog<ExtraMessages, 'zh-CN'> = {
   'pitfallsInbox.dismiss': '忽略',
   'pitfallsInbox.reopen': '重新打开',
   'pitfallsInbox.empty': '没有符合筛选条件的易错点。',
+  'pitfallsInbox.loadMore': '加载更多',
+  'pitfallsInbox.loadingMore': '正在加载更多...',
   'pitfallsInbox.loadError': '无法加载易错点。',
   'pitfallsInbox.resolveError': '无法保存处理结果。',
 

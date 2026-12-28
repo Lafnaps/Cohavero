@@ -133,7 +133,9 @@ export const arExtras: StrictLocaleCatalog<ExtraMessages, 'ar'> = {
   'workers.role.code': 'برمجة',
   'workers.role.audit': 'تدقيق',
   'workers.role.arch': 'تصميم معماري',
+  'workers.revisionUnverified': 'غير مؤكدة',
   'workers.revisionMismatch': 'عدم تطابق المراجعة',
+  'workers.revisionMutated': 'تعديل في القراءة فقط',
   'workers.whitespacePass': 'المسافات سليمة',
   'workers.whitespaceFail': 'أخطاء في المسافات',
   'workers.checksSchemaError': 'تقرير فحص غير صالح',
@@ -219,6 +221,8 @@ export const arExtras: StrictLocaleCatalog<ExtraMessages, 'ar'> = {
   'pitfallsInbox.dismiss': 'تجاهل',
   'pitfallsInbox.reopen': 'إعادة فتح',
   'pitfallsInbox.empty': 'لا توجد تنبيهات تطابق عوامل التصفية.',
+  'pitfallsInbox.loadMore': 'تحميل المزيد',
+  'pitfallsInbox.loadingMore': 'جارٍ تحميل المزيد...',
   'pitfallsInbox.loadError': 'تعذّر تحميل التنبيهات.',
   'pitfallsInbox.resolveError': 'تعذّر حفظ قرارك.',
 

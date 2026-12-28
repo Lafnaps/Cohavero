@@ -164,6 +164,7 @@
 .worker-pool-config-meta > *,
 .worker-telemetry-line > * {
   min-width: 0;
+  max-width: 100%;
 }
 
 .worker-telemetry-phase {

@@ -171,6 +171,7 @@ export const zhCNPanels = {
   'checksV1.status.skipped': '已跳过',
   'checksV1.status.inconclusive': '结果不确定',
   'checksV1.revisionMismatch': '版本不匹配',
+  'checksV1.verifyCommandFailed': '校验命令失败',
   'checksV1.colMetric': '指标',
   'checksV1.colValue': '数值',
   'checksV1.colBaseline': '基准值',

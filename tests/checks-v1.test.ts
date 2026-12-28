@@ -16,6 +16,7 @@ import {
   METRIC_STATUSES_V1,
   installChecksV1Schema,
   listTaskCheckReports,
+  listTaskCheckReportsForTasks,
   parseChecksV1Payload,
   readChecksV1ReportFile,
   recordTaskCheckReports,
@@ -265,11 +266,25 @@ test('prototype pollution keys are rejected at every object boundary', () => {
   assert.equal(Object.hasOwn(Object.prototype, 'polluted'), false);
 });
 
-test('summary redaction and fixed diagnostics keep sensitive input out of returned bundles', () => {
+test('host paths and sensitive text fail closed in all producer text fields', () => {
+  for (const value of ['C:/scratch', 'D:\\build', '\\\\host\\share', '/home/test', '/root/tmp', '/Users/test',
+    '~/build', '%USERPROFILE%', 'sk-' + 'x'.repeat(20)]) {
+    for (const fields of [
+      {checkId: value}, {summary: 'Measured ' + value},
+      {metrics: [{name: value, value: 1}]}, {metrics: [{name: 'metric', value: 1, unit: value}]},
+      {artifactRefs: [{label: value, path: 'report'}]}, {artifactRefs: [{label: 'report', path: 'out/' + value}]},
+    ]) {
+      const error = assertInvalid(parse({...coverage, ...fields}));
+      assert.equal(error.includes(value), false);
+    }
+  }
+});
+
+test('fixed diagnostics keep sensitive input out of returned bundles', () => {
   const marker = 'sk-' + 'x'.repeat(24);
   const summary = 'Result ' + marker;
   const result = parse({...coverage, summary});
-  assert.equal(result.checks[0].summary, 'Result [REDACTED_TOKEN]');
+  assertInvalid(result);
   assert.ok(!JSON.stringify(result).includes(marker));
   for (const bundle of [
     parse({...coverage, artifactRefs: ['out/' + marker]}),
@@ -325,12 +340,20 @@ test('reader rejects directories, symbolic links and invalid filenames without d
     const message = assertInvalid(readChecksV1ReportFile(candidate));
     assert.ok(!message.includes(dir));
   }
-  if (process.platform !== 'win32') {
-    fs.linkSync(file, path.join(dir, 'hard-link'));
-    assert.match(assertInvalid(readChecksV1ReportFile(file)), /hard links/i);
-  } else {
-    t.diagnostic('POSIX hard-link rejection does not apply on Windows.');
-  }
+  const parent = path.join(dir, 'reports');
+  const alias = path.join(dir, 'alias');
+  fs.mkdirSync(parent);
+  fs.copyFileSync(file, path.join(parent, 'metrics.json'));
+  fs.symlinkSync(parent, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  assertInvalid(readChecksV1ReportFile(path.join(alias, 'metrics.json')));
+});
+
+test('reader rejects both names of a hard-linked report on every platform', t => {
+  const file = reportFile(t);
+  fs.writeFileSync(file, JSON.stringify(coverage));
+  const link = file + '.link';
+  fs.linkSync(file, link);
+  for (const name of [file, link]) assert.match(assertInvalid(readChecksV1ReportFile(name)), /hard links/i);
 });
 
 test('reader loops on short reads and bounds a growing file to one probe byte over the limit', t => {
@@ -404,16 +427,47 @@ test('SQLite schema is idempotent and supports the three lookup indexes', t => {
   }
 });
 
+test('SQLite migrates existing checks once and preserves verification separately from producer status', t => {
+  const db = database(t);
+  const bundle = parse(coverage);
+  const [before] = recordTaskCheckReports(db, {...context, bundle, nowIso});
+  db.exec('ALTER TABLE task_check_reports DROP COLUMN verify_ok');
+  installChecksV1Schema(db);
+  const [after] = recordTaskCheckReports(db, {...context, bundle, nowIso, verifyOk: false});
+  installChecksV1Schema(db);
+  assert.equal(before.verifyOk, true);
+  assert.equal(after.status, 'pass');
+  assert.equal(after.verifyOk, false);
+  assert.deepEqual(listTaskCheckReports(db, context), [before, after]);
+  assert.throws(() => db.exec('UPDATE task_check_reports SET verify_ok = 2'), /CHECK/);
+});
+
+test('per-task reports bound each requested task independently and preserve insertion order on ties', t => {
+  const db = database(t);
+  const {conversationId, taskId} = context;
+  const bundle = parse(envelope);
+  const first = recordTaskCheckReports(db, {...context, bundle, verifyOk: false, nowIso});
+  recordTaskCheckReports(db, {...context, bundle, nowIso, conversationId: 'other'});
+  const second = recordTaskCheckReports(db, {...context, bundle, taskId: 'next', nowIso});
+  const taskIds = [taskId, 'next', 'missing', taskId];
+  assert.equal(listTaskCheckReportsForTasks(db, {conversationId, taskIds: []}).size, 0);
+  assert.deepEqual(listTaskCheckReportsForTasks(db, {conversationId, taskIds}),
+    new Map([[taskId, first], ['next', second]]));
+  assert.deepEqual(listTaskCheckReportsForTasks(db, {conversationId, taskIds, limitPerTask: 1}),
+    new Map([[taskId, [first[0]]], ['next', [second[0]]]]));
+});
+
 test('SQLite round trip preserves normalized checks, provenance, nulls and redacted summaries', t => {
   const db = database(t);
   const marker = 'sk-' + 'y'.repeat(24);
-  const bundle = parse({...envelope, checks: [coverage, {...bench, summary: 'Test ' + marker}]});
+  assert.deepEqual(recordTaskCheckReports(db, {...context, bundle: parse({...coverage, summary: marker})}), []);
+  const bundle = parse({...envelope, checks: [coverage, {...bench, summary: 'Test [REDACTED_TOKEN]'}]});
   const reports = recordTaskCheckReports(db, {...context, expectedHeadSha: head.toUpperCase(), bundle, nowIso});
   assert.equal(reports.length, 2);
   assert.ok(reports.every(r => r.id));
   assert.notEqual(reports[0].id, reports[1].id);
   const {schemaVersion, ...fields} = normalizedCoverage;
-  const metadata = {...context, expectedHeadSha: head, revisionVerified: true, createdAt: nowIso};
+  const metadata = {...context, expectedHeadSha: head, revisionVerified: true, verifyOk: true, createdAt: nowIso};
   assert.deepEqual(reports[0], {...fields, id: reports[0].id, ...metadata});
   assert.deepEqual(reports[1], {
     ...bench, id: reports[1].id, ...metadata, artifactRefs: [], generatedAt: null, summary: 'Test [REDACTED_TOKEN]',

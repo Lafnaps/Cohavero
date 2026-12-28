@@ -8,12 +8,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import type {Config} from '../src/config.ts';
+import {validateWorkerEnvMap} from '../src/worker-pool-defaults.ts';
 import {buildIsolatedWorkerEnv, createDefaultWorkerExecutor, type WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
 import {
-  createReadOnlyDetachedWorktree, removeWorkerWorktree, runHostWhitespaceCheck,
+  createReadOnlyDetachedWorktree, createWorkerWorktree, inspectWorktreeChanges, removeWorkerWorktree,
+  resolveGitRepoRoot, runHostWhitespaceCheck,
   runWorkerVerifyCommand, verifyReadOnlyWorktreeIntegrity,
 } from '../src/worker-pool-git.ts';
-import {runWslVerify, runWslWorker, wslWorkerEnvScript} from '../src/worker-pool-wsl.ts';
+import {runWslVerify, runWslWorker, safeWorkerExtraEnv, wslWorkerEnvScript} from '../src/worker-pool-wsl.ts';
 
 function scratch(t: TestContext): string {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'worker-hygiene-'));
@@ -46,6 +48,46 @@ function repo(t: TestContext) {
   const headSha = git(repoRoot, 'rev-parse', 'HEAD');
   return {repoRoot, worktreeRootBase, worktreePath, baseSha, headSha};
 }
+
+test('only an explicit non-repository Git exit permits direct read-only execution', async t => {
+  const dir = scratch(t);
+  await assert.rejects(resolveGitRepoRoot(dir), {status: 400, code: 'WORKER_GIT_REPO_REQUIRED'});
+  const {repoRoot} = repo(t);
+  assert.equal(await resolveGitRepoRoot(repoRoot), fs.realpathSync(repoRoot));
+
+  const failure = {
+    status: 503, code: 'WORKER_GIT_DETECTION_FAILED', message: 'Could not determine the Git repository root',
+  };
+  const negative = {code: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git'};
+  for (const error of [
+    {code: 'ENOENT'}, {code: 'EACCES'}, {...negative, code: 'ETIMEDOUT'}, {...negative, killed: true},
+    {...negative, signal: 'SIGTERM'}, {...negative, code: 0}, {...negative, code: '128'},
+    {code: 128, stderr: 'fatal: detected dubious ownership in repository'},
+    {...negative, stderr: negative.stderr + '\ndubious ownership'},
+    {code: 128, stderr: 'fatal: permission denied'}, {code: 128, stderr: ''},
+  ]) {
+    await assert.rejects(resolveGitRepoRoot(dir, {
+      exec: async () => { throw Object.assign(new Error('private diagnostic'), error); },
+    }), failure);
+  }
+  for (const stdout of [' \n', path.join(dir, 'missing')]) {
+    await assert.rejects(resolveGitRepoRoot(dir, {exec: async () => ({stdout, stderr: ''})}), failure);
+  }
+});
+
+test('a committed rename into scope still reports the out-of-scope deletion', async t => {
+  const {repoRoot: worktreePath} = repo(t);
+  git(worktreePath, 'config', 'diff.renames', 'true');
+  git(worktreePath, 'mv', 'tracked.txt', 'outside.txt');
+  git(worktreePath, 'commit', '-m', 'prepare rename');
+  const baseSha = git(worktreePath, 'rev-parse', 'HEAD');
+  git(worktreePath, 'mv', 'outside.txt', 'allowed.txt');
+  git(worktreePath, 'commit', '-m', 'rename into scope');
+  const inspected = await inspectWorktreeChanges({worktreePath, baseSha, allowedPaths: ['allowed.txt']});
+  assert.equal(inspected.dirtyWorkingTree, false);
+  assert.deepEqual(inspected.changedFiles, ['allowed.txt', 'outside.txt']);
+  assert.deepEqual(inspected.scopeViolations, ['outside.txt']);
+});
 
 test('detached worktree pins the base, detects file, index and revision changes, and cleans up', async t => {
   const params = repo(t);
@@ -121,18 +163,42 @@ test('detached worktree rejects invalid revisions, occupied targets, escapes and
   assert.equal(fs.existsSync(path.join(repoRoot, 'other')), false);
 });
 
+function postCheckoutHook(repoRoot: string, script: string) {
+  const hooks = path.join(repoRoot, '.git', 'hooks');
+  fs.mkdirSync(hooks, {recursive: true});
+  git(repoRoot, 'config', 'core.hooksPath', hooks);
+  const interpreter = process.platform === 'win32' ? '/usr/bin/node' : '/usr/bin/env node';
+  fs.writeFileSync(path.join(hooks, 'post-checkout'), `#!${interpreter}\n${script}\n`, {mode: 0o755});
+}
+
 test('a checkout hook that moves HEAD triggers immediate detached worktree removal', async t => {
   const params = repo(t);
-  const hooks = path.join(params.repoRoot, '.git', 'hooks');
-  fs.mkdirSync(hooks, {recursive: true});
-  git(params.repoRoot, 'config', 'core.hooksPath', hooks);
-  const interpreter = process.platform === 'win32' ? '/usr/bin/node' : '/usr/bin/env node';
-  fs.writeFileSync(path.join(hooks, 'post-checkout'), `#!${interpreter}
+  postCheckoutHook(params.repoRoot, `
 require('node:child_process').execFileSync('git', ['update-ref', 'HEAD', '${params.headSha}'], {stdio: 'inherit'});
-`, {mode: 0o755});
+`);
   await assert.rejects(createReadOnlyDetachedWorktree(params), {code: 'WORKER_WORKTREE_REVISION_MISMATCH'});
   assert.equal(fs.existsSync(params.worktreePath), false);
   assert.equal(git(params.repoRoot, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 1);
+});
+
+test('failed post-checkout hooks leave no detached or writable worktree and never delete a branch', async t => {
+  const params = repo(t);
+  const {repoRoot, worktreePath} = params;
+  postCheckoutHook(repoRoot, "console.error('checkout-rejected'); process.exitCode = 1;");
+  const mainOnly = git(repoRoot, 'worktree', 'list', '--porcelain');
+  const assertClean = () => {
+    assert.equal(fs.existsSync(worktreePath), false);
+    assert.equal(git(repoRoot, 'worktree', 'list', '--porcelain'), mainOnly);
+  };
+  await assert.rejects(createReadOnlyDetachedWorktree(params), {stderr: /checkout-rejected/});
+  assertClean();
+  const branchName = 'worker/partial';
+  await assert.rejects(createWorkerWorktree({...params, branchName}), {stderr: /checkout-rejected/});
+  assertClean();
+  git(repoRoot, 'branch', 'worker/existing', params.headSha);
+  await assert.rejects(createWorkerWorktree({...params, branchName: 'worker/existing'}));
+  assertClean();
+  assert.equal(git(repoRoot, 'rev-parse', 'worker/existing'), params.headSha);
 });
 
 test('verified links only exclude untracked discovery for integrity and stay out of host checks', async t => {
@@ -153,7 +219,7 @@ test('verified links only exclude untracked discovery for integrity and stay out
   assert.deepEqual(staged.mutatedFiles, ['deps/linked.txt']);
 });
 
-test('host whitespace checks tracked and untracked text, skip binary and large files, and preserve the index', async t => {
+test('host whitespace checks tracked and untracked text, skip binary files, and preserve the index', async t => {
   const params = await createReadOnlyDetachedWorktree(repo(t));
   const {worktreePath} = params;
   const index = git(worktreePath, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
@@ -168,7 +234,7 @@ test('host whitespace checks tracked and untracked text, skip binary and large f
   write('tracked.txt', 'base\n');
   fs.utimesSync(path.join(worktreePath, 'tracked.txt'), 123456, 123456);
   write('binary.bin', 'x'.repeat(8191) + '\0  \n<<<<<<< binary\n');
-  write('large.txt', ' '.repeat(4 * 1024 * 1024) + '\n');
+  write('large.txt', 'x'.repeat(4 * 1024 * 1024) + '\n');
   write('windows.txt', 'a\r\nb\r\n');
   write('unix.txt', 'a\nb\n');
   const clean = await check();
@@ -197,6 +263,34 @@ test('host whitespace checks tracked and untracked text, skip binary and large f
   assert.match(combined.output, /mixed\.txt/);
 });
 
+test('untracked whitespace checks span large lines, split CRLF and conflict markers, and enforce a size limit', async t => {
+  const params = await createReadOnlyDetachedWorktree(repo(t));
+  const file = (name: string) => path.join(params.worktreePath, name);
+  const chunk = 64 * 1024;
+  fs.writeFileSync(file('large.txt'), 'x'.repeat(4 * 1024 * 1024) + ' \t');
+  const large = await runHostWhitespaceCheck(params);
+  assert.equal(large.ok, false);
+  assert.equal(large.output, 'large.txt:1: trailing whitespace.');
+  fs.unlinkSync(file('large.txt'));
+  fs.writeFileSync(file('split.txt'), 'x'.repeat(chunk - 2) + ' \r\n' +
+    'x'.repeat(chunk - 7) + '\r\n<<<<<<< conflict\n');
+  const split = await runHostWhitespaceCheck(params);
+  assert.equal(split.ok, false);
+  assert.equal(split.output, [
+    'split.txt:1: trailing whitespace.',
+    'split.txt:3: leftover conflict marker.',
+    'split.txt:3: mixed CRLF/LF line endings.',
+  ].join('\n'));
+  fs.unlinkSync(file('split.txt'));
+  for (const [name, first] of [['oversize.txt', 'x'], ['binary.bin', '\0']]) {
+    fs.writeFileSync(file(name), first.repeat(8192));
+    fs.truncateSync(file(name), 64 * 1024 * 1024 + 1);
+  }
+  const oversized = await runHostWhitespaceCheck(params);
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.output, 'oversize.txt: file exceeds whitespace inspection size limit.');
+});
+
 test('host whitespace diagnostics redact content and enforce a UTF-8 byte limit', async t => {
   const params = await createReadOnlyDetachedWorktree(repo(t));
   const marker = 'fake'.repeat(6);
@@ -208,6 +302,14 @@ test('host whitespace diagnostics redact content and enforce a UTF-8 byte limit'
   assert.ok(!result.output.includes(marker));
   assert.ok(!result.output.includes('\ufffd'));
   assert.ok(Buffer.byteLength(result.output) <= 16 * 1024);
+
+  fs.writeFileSync(path.join(params.worktreePath, 'tracked.txt'), 'base\n');
+  fs.writeFileSync(path.join(params.worktreePath, '\u00e9'.repeat(10) + '.txt'), 'bad \n'.repeat(1000));
+  const untracked = await runHostWhitespaceCheck(params);
+  assert.equal(untracked.ok, false);
+  assert.match(untracked.output, /:1: trailing whitespace/);
+  assert.ok(!untracked.output.includes('\ufffd'));
+  assert.ok(Buffer.byteLength(untracked.output) <= 16 * 1024);
 });
 
 const protectedKeys = [
@@ -218,6 +320,10 @@ const protectedKeys = [
   'GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES',
   'OPENSSL_CONF', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY',
   'GIT_SSH_COMMAND', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_ASKPASS', 'SSH_ASKPASS', 'BASH_ENV', 'PYTHONPATH',
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_EXEC_PATH', 'GIT_SSH', 'GIT_CONFIG', 'PYTHONHOME', 'NODE_PATH', 'LD_AUDIT', 'ENV', 'COMSPEC',
+  'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'PSMODULEPATH', 'NPM_CONFIG_OFFLINE', 'NPM_CONFIG_AUDIT',
+  '__PROTO__', 'CONSTRUCTOR', 'PROTOTYPE',
 ];
 const safe = {BUILD_FLAVOR: 'local test', _OPTION_2: 'yes', ['K'.repeat(64)]: 'at limit'};
 const rejected = 'blocked-override';
@@ -227,6 +333,15 @@ const extraEnv = {
   Path: rejected, 'not-valid': rejected, '1FIRST': rejected, 'TRAILING\n': rejected, ['K'.repeat(65)]: rejected,
   BAD_VALUE: 'invalid\0value', BAD_TYPE: 42 as unknown as string, ['__proto__']: rejected,
 };
+
+test('validation and executor filtering reject the same reserved names as the Python supervisor', () => {
+  for (const name of protectedKeys) {
+    for (const key of [name, name.toLowerCase()]) {
+      assert.throws(() => validateWorkerEnvMap({[key]: rejected}), {status: 400, code: 'WORKER_REQUEST_INVALID'}, key);
+    }
+  }
+  assert.deepEqual(safeWorkerExtraEnv(extraEnv), safe);
+});
 
 test('isolated worker environments merge valid names and protect host settings case-insensitively', t => {
   const root = scratch(t);

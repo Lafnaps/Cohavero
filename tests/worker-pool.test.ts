@@ -2858,7 +2858,9 @@ test('Worktree link validation preserves old batch hashes and enforces host poli
   assertLinksAllowed(['DEP'], ['dep'], 'win32');
   assert.throws(() => assertLinksAllowed(['DEP'], ['dep'], 'linux'));
   assert.equal(normalize().requestHash, 'b909c36de950f7896d13b86c36ab17b21ccf224296d716187bc19c5c795c97fd');
-  assert.equal(normalize(['deps'], []).requestHash, normalize().requestHash);
+  // Explicit linkIgnoredDirs: [] disables inherited defaults and must stay distinct from omission.
+  assert.notEqual(normalize(['deps'], []).requestHash, normalize().requestHash);
+  assert.equal(normalize(['deps'], []).requestHash, normalize(undefined, []).requestHash);
   assert.equal(normalize(['deps']).requestHash, normalize(undefined, ['deps']).requestHash);
   assert.notEqual(normalize(['deps']).requestHash, normalize().requestHash);
   const h = createHarness({execWorker: async () => { throw Error('unexpected launch'); }});

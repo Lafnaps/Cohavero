@@ -171,6 +171,7 @@ export const arPanels = {
   'checksV1.status.skipped': 'تم التخطي',
   'checksV1.status.inconclusive': 'نتيجة غير حاسمة',
   'checksV1.revisionMismatch': 'عدم تطابق المراجعة',
+  'checksV1.verifyCommandFailed': 'فشل أمر التحقق',
   'checksV1.colMetric': 'المقياس',
   'checksV1.colValue': 'القيمة',
   'checksV1.colBaseline': 'القيمة المرجعية',

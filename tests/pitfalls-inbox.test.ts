@@ -5,8 +5,10 @@ import test, {type TestContext} from 'node:test';
 import {
   MAX_PITFALL_TEXT_CHARS,
   PITFALL_STATUSES,
+  backfillPitfallsFromAuditRuns,
   backfillPitfallsFromWorkerRuns,
   computePitfallFingerprint,
+  ingestAuditFindingsPitfalls,
   ingestPitfalls,
   installPitfallsInboxSchema,
   listPitfallsInbox,
@@ -44,7 +46,7 @@ test('schema installation is repeatable and preserves rows and both indexes', t 
   const db = inbox(t);
   assert.deepEqual(PITFALL_STATUSES, ['pending', 'promoted', 'dismissed']);
   assert.deepEqual(listPitfallsInbox(db), {
-    items: [], counts: {pending: 0, promoted: 0, dismissed: 0, total: 0},
+    items: [], nextCursor: null, counts: {pending: 0, promoted: 0, dismissed: 0, total: 0},
   });
   const {items} = ingestPitfalls(db, report);
   installPitfallsInboxSchema(db);
@@ -104,6 +106,9 @@ test('credentials and host paths anywhere in the input are excluded before trunc
 test('fingerprints use a project separator and normalize only the specified trailing punctuation', () => {
   const expected = createHash('sha256').update('p1\0check the worktree before running tests').digest('hex');
   assert.equal(computePitfallFingerprint('p1', note), expected);
+  for (const tag of ['[P0] ', '[P1] ', '  [p2]']) {
+    assert.equal(computePitfallFingerprint('p1', tag + note), expected);
+  }
   assert.equal(computePitfallFingerprint('p1', ' CHECK\t the WORKTREE\nbefore running tests!;.  '), expected);
   assert.notEqual(computePitfallFingerprint('p1', note + '?'), expected);
   assert.notEqual(computePitfallFingerprint('p2', note), expected);
@@ -181,7 +186,7 @@ test('identical text in separate projects has independent identity, counts and r
   resolvePitfallInboxItem(db, {id: a.id, status: 'dismissed', nowIso: second});
   ingestPitfalls(db, {...report, sourceId: 'w2', nowIso: third});
   assert.deepEqual(listPitfallsInbox(db, {projectId: 'p2'}), {
-    items: [b], counts: {pending: 1, promoted: 0, dismissed: 0, total: 1},
+    items: [b], nextCursor: null, counts: {pending: 1, promoted: 0, dismissed: 0, total: 1},
   });
   assert.deepEqual(listPitfallsInbox(db).counts, {pending: 1, promoted: 0, dismissed: 1, total: 2});
 });
@@ -261,34 +266,106 @@ test('list filters rows by status and task but counts all statuses in the select
   const promoted = resolvePitfallInboxItem(db, {id: a.id, status: 'promoted'});
   const dismissed = resolvePitfallInboxItem(db, {id: b.id, status: 'dismissed'});
   assert.deepEqual(listPitfallsInbox(db, {status: 'all', projectId: null, taskId: null}), {
-    items: [c, d, dismissed, promoted], counts: {pending: 2, promoted: 1, dismissed: 1, total: 4},
+    items: [c, d, ...[dismissed, promoted].sort((a, b) => b.id.localeCompare(a.id))],
+    nextCursor: null, counts: {pending: 2, promoted: 1, dismissed: 1, total: 4},
   });
   assert.deepEqual(listPitfallsInbox(db, {status: 'promoted', projectId: 'p1', taskId: 't1', limit: 1}), {
-    items: [promoted], counts: {pending: 1, promoted: 1, dismissed: 1, total: 3},
+    items: [promoted], nextCursor: null, counts: {pending: 1, promoted: 1, dismissed: 1, total: 3},
   });
   assert.deepEqual(listPitfallsInbox(db, {status: 'pending', taskId: 't1'}), {
-    items: [d], counts: {pending: 2, promoted: 1, dismissed: 1, total: 4},
+    items: [d], nextCursor: null, counts: {pending: 2, promoted: 1, dismissed: 1, total: 4},
   });
   assert.deepEqual(listPitfallsInbox(db, {projectId: 'p1', taskId: 't2', status: 'dismissed'}), {
-    items: [], counts: {pending: 1, promoted: 1, dismissed: 1, total: 3},
+    items: [], nextCursor: null, counts: {pending: 1, promoted: 1, dismissed: 1, total: 3},
   });
   assert.deepEqual(listPitfallsInbox(db, {projectId: 'unknown'}), {
-    items: [], counts: {pending: 0, promoted: 0, dismissed: 0, total: 0},
+    items: [], nextCursor: null, counts: {pending: 0, promoted: 0, dismissed: 0, total: 0},
   });
 });
 
-test('list limits clamp to 1..200 with a default of 50 and stable rowid tie breaks', t => {
+test('list limits clamp to 1..200 with a default of 50 and stable ID tie breaks', t => {
   const db = inbox(t);
   for (let batch = 0; batch < 21; batch++) {
     const pitfalls = Array.from({length: 10}, (_, i) => 'Observation ' + (batch * 10 + i));
     ingestPitfalls(db, {...report, sourceId: 'run' + batch, pitfalls});
   }
   assert.equal(listPitfallsInbox(db).items.length, 50);
-  assert.deepEqual(listPitfallsInbox(db, {limit: 0}).items.map(r => r.text), ['Observation 209']);
+  const ids = db.prepare('SELECT id FROM pitfalls_inbox ORDER BY id DESC').all().map(row => row.id);
+  assert.deepEqual(listPitfallsInbox(db, {limit: 0}).items.map(r => r.id), ids.slice(0, 1));
   const page = listPitfallsInbox(db, {limit: 999});
   assert.equal(page.items.length, 200);
-  assert.equal(page.items.at(-1)?.text, 'Observation 10');
+  assert.deepEqual(page.items.map(row => row.id), ids.slice(0, 200));
   assert.equal(page.counts.total, 210);
+});
+
+test('cursor pages preserve all 60 items across timestamp ties, filter scopes and unrelated inserts', t => {
+  const db = inbox(t);
+  for (let i = 0; i < 6; i++) {
+    ingestPitfalls(db, {...report, sourceId: String(i), nowIso: i < 3 ? first : second,
+      pitfalls: Array.from({length: 10}, (_, j) => 'Observation ' + i + '-' + j)});
+  }
+  const expected = listPitfallsInbox(db, {limit: 100}).items;
+  const filter = {projectId: report.projectId, taskId: report.taskId, limit: 25};
+  const a = listPitfallsInbox(db, filter);
+  assert.ok(a.nextCursor);
+  const {lastSeenAt, id} = a.items.at(-1)!;
+  assert.deepEqual(JSON.parse(Buffer.from(a.nextCursor, 'base64url').toString()), {lastSeenAt, id});
+  ingestPitfalls(db, {...report, nowIso: third});
+  const b = listPitfallsInbox(db, {...filter, cursor: a.nextCursor});
+  assert.ok(b.nextCursor);
+  const c = listPitfallsInbox(db, {...filter, cursor: b.nextCursor});
+  assert.equal(c.nextCursor, null);
+  assert.deepEqual([a, b, c].map(page => page.items.length), [25, 25, 10]);
+  assert.deepEqual([...a.items, ...b.items, ...c.items], expected);
+  assert.equal(c.counts.total, 61);
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  for (const cursor of ['', ' ', '*', a.nextCursor + '=', encode(null), encode([]), encode({id}),
+    encode({lastSeenAt: '2026-02-31', id}), encode({lastSeenAt, id: ''}), encode({lastSeenAt, id, extra: 0})]) {
+    assert.throws(() => listPitfallsInbox(db, {cursor}), {status: 400, code: 'PITFALL_INVALID_CURSOR'});
+  }
+});
+
+test('audit chunks and marker commit together, with a 40 finding cap and no replay', t => {
+  const db = inbox(t);
+  const findings = Array.from({length: 41}, (_, i) => ({severity: 'P1', title: 'Finding ' + i}));
+  const ingest = () => ingestAuditFindingsPitfalls(db, {...report, sourceId: 'audit', findings});
+  db.exec(`CREATE TRIGGER reject_later_chunk BEFORE INSERT ON pitfalls_inbox
+    WHEN NEW.text = 'Finding 14' BEGIN SELECT RAISE(ABORT, 'rejected'); END; BEGIN;`);
+  assert.throws(ingest, /rejected/);
+  assert.equal(listPitfallsInbox(db).counts.total, 0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM pitfalls_inbox_audit_runs').get()?.n, 0);
+  db.exec('DROP TRIGGER reject_later_chunk');
+  assert.equal(ingest().inserted, 40);
+  db.exec('COMMIT');
+  assert.deepEqual(ingest(), {inserted: 0, deduplicated: 0});
+  const rows = listPitfallsInbox(db).items;
+  assert.equal(rows.length, 40);
+  assert.ok(rows.every(row => row.occurrencesCount === 1 && row.sourceLabel.endsWith('(P1)')));
+});
+
+test('audit backfill recovers only unprocessed completed verdicts and is idempotent', t => {
+  const db = inbox(t);
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), noBackfill);
+  db.exec(`CREATE TABLE audit_runs (id TEXT PRIMARY KEY, project_id TEXT, conversation_id TEXT, task_id TEXT,
+    status TEXT, verdict_json TEXT, finished_at TEXT, round_number INTEGER, model_label TEXT)`);
+  const add = db.prepare("INSERT INTO audit_runs VALUES (?, 'p1', 'c1', 't1', ?, ?, ?, 2, 'Review')");
+  const verdict = JSON.stringify({findings: [
+    {severity: 'P0', title: note}, {severity: 'P1', title: 'Second finding'},
+    {severity: 'P2', title: 'Ignore suggestion'}, {severity: 'P0', title: 'Avoid ~/scratch'},
+  ]});
+  add.run('earlier', 'completed', verdict, first);
+  add.run('later', 'completed', verdict, second);
+  add.run('cancelled', 'cancelled', verdict, third);
+  add.run('invalid', 'completed', '{', first);
+  add.run('empty', 'completed', '{"findings":[]}', first);
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 0), noBackfill);
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db, 1), {scanned: 1, inserted: 2, deduplicated: 0});
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), {scanned: 1, inserted: 0, deduplicated: 2});
+  assert.deepEqual(backfillPitfallsFromAuditRuns(db), noBackfill);
+  const rows = listPitfallsInbox(db).items;
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(row => row.occurrencesCount === 2 && row.sourceId === 'later' && row.lastSeenAt === second));
+  assert.equal(rows.find(row => row.text === note)?.sourceLabel, 'Audit R2 · Review (P0)');
 });
 
 test('backfill safely handles missing worker tables and pre-pitfall schemas', t => {

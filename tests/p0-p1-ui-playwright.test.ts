@@ -13,7 +13,7 @@ import {
   createTranslator, defaultCatalogLoader, getFormatter, I18nProvider, SUPPORTED_LOCALES,
   type CoreCatalog, type MessageEntryAny, type SupportedLocale,
 } from '../ui/i18n/index.ts';
-import {PitfallsInboxModal} from '../ui/pitfalls-inbox-modal.tsx';
+import {PitfallsInboxModal, PitfallsInboxPagination} from '../ui/pitfalls-inbox-modal.tsx';
 import {TaskCard} from '../ui/task-card-compact.tsx';
 import {WorkerBatchCard} from '../ui/worker-pool-card.tsx';
 
@@ -27,26 +27,39 @@ const config = {
   env: {BUILD_MODE: 'hidden-setting'},
 };
 const worker: WorkerCardItemSummary = {
-  workerId: 'build', label: 'Build', workspace: 'worktree', status: 'completed', engine: 'codex',
+  workerId: 'build', label: 'Build', workspace: 'read_only', status: 'completed', engine: 'codex',
   profile: 'default', model: 'small', branch: 'release', commitSha: sha, changedFilesCount: 1,
   scopeViolationsCount: 0, verifyOk: true, summary: 'Ready', errorMessage: null, transcriptAttachmentId: null,
   startedAt: date, finishedAt: date, role: 'code', revision, whitespaceOk: true, checksSummary, resolvedConfig: config,
 };
+function uncheckedWorker(status: WorkerCardItemSummary['status']): WorkerCardItemSummary {
+  const live = status === 'running' || status === 'stopping' || status === 'queued';
+  return {
+    ...worker, workerId: status, label: status, role: 'arch', status, finishedAt: live ? null : date,
+    revision: {...revision, actualSha: null, verified: false}, verifyOk: null, whitespaceOk: null,
+    checksSummary: null, resolvedConfig: null, summary: '',
+  };
+}
 const workers: WorkerCardItemSummary[] = [
   worker,
   {...worker, workerId: 'audit', label: 'Review', role: 'audit', status: 'failed', whitespaceOk: false,
     revision: {...revision, actualSha: 'ef'.repeat(20), verified: false}, checksSummary: {...checksSummary, revisionVerified: false}},
-  {...worker, workerId: 'arch', label: 'Design', role: 'arch', status: 'queued', whitespaceOk: null,
-    revision: {...revision, actualSha: null, verified: false}, checksSummary: null, resolvedConfig: null, verifyOk: null},
+  uncheckedWorker('queued'),
+  {...uncheckedWorker('running'), resolvedConfig: {...config, wslDistro: 'Linux'.repeat(16)}, whitespaceOk: true,
+    checksSummary: {...checksSummary, passed: 3, warned: 0}},
+  uncheckedWorker('stopping'),
+  uncheckedWorker('cancelled'),
+  uncheckedWorker('timeout'),
+  {...uncheckedWorker('failed'), revision: {...revision, verified: false}},
 ];
-const counts = {total: 3, completed: 1, failed: 1, running: 0, queued: 1, cancelled: 0};
+const counts = {total: workers.length, completed: 1, failed: 3, running: 2, queued: 1, cancelled: 1};
 const card: WorkerBatchCardSummary = {
   version: 1, batchId: 'batch', wakeOn: 'all', status: 'running', workers, ...counts, createdAt: date, finishedAt: null,
 };
 const batch: ActiveWorkerBatch = {
   batchId: 'batch', cardMessageId: null, conversationId: 'chat', chatTitle: 'Review', projectId: 'a',
   projectName: 'Alpha', entity: '', status: 'running', wakeOn: 'all', createdAt: date, counts,
-  workers: workers.map(w => ({...w, effort: 'high', wslDistro: null, createdAt: date})),
+  workers: workers.map(w => ({...w, effort: 'high', wslDistro: w.resolvedConfig?.wslDistro ?? null, createdAt: date})),
 };
 const report: StoredTaskCheckReport = {
   id: 'report', conversationId: 'chat', projectId: 'a', taskId: 'task', workerId: 'build', batchId: 'batch',
@@ -65,7 +78,15 @@ const task = {
   checkReports: [report, {...report, id: 'second', checkId: 'other', revisionVerified: false,
     status: 'warn', summary: '', durationMs: 96, metrics: [], artifactRefs: []}],
 };
+const hostFailures = [
+  {revisionVerified: false, verifyOk: true, key: 'checksV1.revisionMismatch', tone: 'warn'},
+  {revisionVerified: true, verifyOk: false, key: 'checksV1.verifyCommandFailed', tone: 'fail'},
+] as const;
+const rejectedTasks = hostFailures.map(({revisionVerified, verifyOk, key}) => ({
+  ...task, id: key, checks: [], checkReports: [{...report, revisionVerified, verifyOk}],
+}));
 const projects = [{id: 'a', name: 'Alpha'}];
+const cursor = 'next/+?&page=2 #';
 const empty = {items: [], counts: {pending: 0, promoted: 0, dismissed: 0, total: 0}};
 
 async function localized(locale: SupportedLocale) {
@@ -109,19 +130,21 @@ for (const locale of SUPPORTED_LOCALES) {
       for (const role of ['code', 'audit', 'arch'] as const) assert.ok(output.includes(t(`workers.role.${role}`)));
       assert.ok(output.includes(`status-completed" title="release · ${sha}"><bdi dir="ltr">abcd1234</bdi>`));
       assert.ok(output.includes(`status-failed" title="release · ${'ef'.repeat(20)}"><bdi dir="ltr">efefefef</bdi>`));
-      assert.ok(output.includes(`status-queued" title="release · ${sha}"><bdi dir="ltr">abcd1234</bdi>`));
+      assert.equal(output.split(`status-queued" title="release · ${sha}"><bdi dir="ltr">abcd1234</bdi></span>`).length - 1, 3);
+      assert.equal(output.split(`status-partial" title="release · ${sha}"><bdi dir="ltr">abcd1234</bdi><span>${t('workers.revisionUnverified')}</span>`).length - 1, 2);
+      assert.ok(output.includes(`status-failed" title="release · ${sha}"><bdi dir="ltr">abcd1234</bdi><span>${t('workers.revisionMutated')}</span>`));
       assert.equal(output.split(`<span>${t('workers.revisionMismatch')}</span>`).length, 2);
+      assert.ok(output.includes(`status-completed">${t('workers.whitespacePass')}`));
+      assert.ok(output.includes(`status-verify_failed">${t('workers.whitespaceFail')}`));
+      assert.ok(output.includes(`status-partial"><bdi dir="ltr">${t('workers.checksSummary', {passed: 2, total: 3})}`));
+      assert.ok(output.includes(t('workers.checksRevisionMismatch')));
+      assert.ok(output.includes('WSL: Linux'));
+      assert.ok(output.includes(t('taskTime.minutesOnly', {minutes: 15})));
+      assert.ok(output.includes(t('workers.telemetry.sec', {s: 90})));
+      assert.ok(output.includes(t('taskTime.minutesOnly', {minutes: 3})));
+      assert.ok(output.includes(t('workers.configEnvCount', {count: 2})));
+      assert.doesNotMatch(output, /BUILD_MODE|CACHE_MODE|hidden-setting/);
     }
-    assert.ok(html.includes(`status-completed">${t('workers.whitespacePass')}`));
-    assert.ok(html.includes(`status-verify_failed">${t('workers.whitespaceFail')}`));
-    assert.ok(html.includes(`status-partial"><bdi dir="ltr">${t('workers.checksSummary', {passed: 2, total: 3})}`));
-    assert.ok(html.includes(t('workers.checksRevisionMismatch')));
-    assert.ok(html.includes('WSL: Linux'));
-    assert.ok(html.includes(t('taskTime.minutesOnly', {minutes: 15})));
-    assert.ok(html.includes(t('workers.telemetry.sec', {s: 90})));
-    assert.ok(html.includes(t('taskTime.minutesOnly', {minutes: 3})));
-    assert.ok(html.includes(t('workers.configEnvCount', {count: 2})));
-    assert.doesNotMatch(html, /BUILD_MODE|CACHE_MODE|hidden-setting/);
     const variant = renderCard({...card, workers: [
       {...worker, checksSummary: {...checksSummary, schemaError: 'Invalid report', revisionVerified: false}},
       {...worker, workerId: 'failed', checksSummary: {...checksSummary, failed: 1, warned: 0}},
@@ -131,6 +154,20 @@ for (const locale of SUPPORTED_LOCALES) {
     assert.ok(!variant.includes(t('workers.checksRevisionMismatch')));
     assert.ok(variant.includes(`status-verify_failed"><bdi dir="ltr">${t('workers.checksSummary', {passed: 2, total: 3})}`));
     assert.ok(variant.includes(`status-completed"><bdi dir="ltr">${t('workers.checksSummary', {passed: 3, total: 3})}`));
+  });
+
+  test(`host failures exclude producer passes without hiding diagnostics (${locale})`, async () => {
+    const {t, fmt, render} = await localized(locale);
+    for (const [index, {tone, key}] of hostFailures.entries()) {
+      const html = render(h(TaskCard, {task: rejectedTasks[index]}));
+      assert.ok(html.includes(`<summary>${t('taskCard.checksHeading', {passed: 0, total: 1})}</summary>`));
+      assert.ok(html.includes(`task-check-pill status-pass">${t('checksV1.status.pass')}</span>`));
+      assert.ok(html.includes(`task-check-pill status-${tone}">${t(key)}</span>`));
+      assert.ok(html.includes(report.summary));
+      assert.ok(html.includes('<table class="task-check-metrics-table"'));
+      assert.ok(html.includes(fmt.number(12.25) + ' MB'));
+      assert.ok(html.includes(report.artifactRefs[0].path));
+    }
   });
 
   test(`task checks combine legacy and structured results with inert artifacts (${locale})`, async () => {
@@ -172,6 +209,20 @@ for (const locale of SUPPORTED_LOCALES) {
     assert.match(html, /<option value="" selected="">/);
     assert.match(html, /<option value="a"[^>]*>Alpha/);
   });
+
+  test(`pitfalls pagination hides exhausted cursors and localizes loading and retry states (${locale})`, async () => {
+    const {t, render} = await localized(locale);
+    const footer = (nextCursor?: string | null, loadingMore = false, loadError = false) =>
+      render(h(PitfallsInboxPagination, {nextCursor, loadingMore, loadError, onLoadMore() {}}));
+    for (const value of [undefined, null, '']) assert.equal(footer(value), '');
+    const busy = footer(cursor, true);
+    assert.match(busy, /<button type="button"[^>]*disabled/);
+    assert.ok(busy.includes(t('pitfallsInbox.loadingMore')));
+    const retry = footer(cursor, false, true);
+    assert.ok(retry.includes(`role="alert">${t('pitfallsInbox.loadError')}`));
+    assert.ok(retry.includes(t('pitfallsInbox.loadMore')));
+    assert.doesNotMatch(retry, /disabled|next\//);
+  });
 }
 
 async function bundleUi() {
@@ -188,27 +239,42 @@ async function bundleUi() {
     import ${ui('tasks-drawer.css')};
     import {I18nProvider, useI18n} from ${ui('i18n/index.ts')};
     import {WorkerBatchCard} from ${ui('worker-pool-card.tsx')};
+    import {ActiveWorkersModal} from ${ui('active-workers-monitor.tsx')};
     import {TaskCard} from ${ui('task-card-compact.tsx')};
     import {ToolsModal} from ${ui('tools-modal.tsx')};
     import {PitfallsInboxButton} from ${ui('pitfalls-inbox-button.tsx')};
 
-    async function api(path, body) {
+    async function request(path, body) {
       const {status, json} = await window.inboxRequest('/api' + path, body);
       const response = Response.json(json, {status});
       const data = await response.json();
       if (!response.ok) throw Object.assign(new Error(data.error), {status, code: data.code});
       return data;
     }
-    function App({card, task, projects}) {
+    function api(path, body) {
+      const response = request(path, body);
+      if (path.includes('&cursor=')) window.lastContinuation = response;
+      return response;
+    }
+    function App({card, batch, tasks, projects}) {
       const {t} = useI18n();
       const [open, setOpen] = useState(false);
+      const [monitor, setMonitor] = useState(false);
       return h('main', null,
         h('button', {onClick: () => setOpen(true)}, t('sidebar.tools')),
+        h('button', {onClick: () => setMonitor(true)}, t('workers.monitor.title')),
+        monitor && h(ActiveWorkersModal, {
+          api: async path => {
+            if (path !== '/worker-pool/active') throw new Error('Unexpected request');
+            return {batches: [batch], runtime: {activeGlobalCount: 2, maxConcurrentGlobal: 4, queuedCount: 1, activeAudits: 0}};
+          },
+          onClose: () => setMonitor(false),
+        }),
         h(ToolsModal, {open, onClose: () => setOpen(false), modelsTools: null, dataTools: null,
           projectTools: h(PitfallsInboxButton, {api, post: api, projects, defaultProjectId: 'a'})}),
         h(WorkerBatchCard, {value: card, chatId: 'chat'}),
         h('div', {className: 'task-workspace-panel', style: {maxWidth: '420px'}},
-          h('div', {className: 'result-drawer-body'}, h(TaskCard, {task})))
+          h('div', {className: 'result-drawer-body'}, tasks.map(task => h(TaskCard, {task, key: task.id}))))
       );
     }
     window.mountUi = ({locale, catalog, ...props}) => {
@@ -252,6 +318,15 @@ async function mockInbox(page: Page) {
   const writes: unknown[] = [];
   let release!: () => void;
   const waitForRelease = new Promise<void>(resolve => { release = resolve; });
+  let gate: Promise<number> | undefined;
+  function holdContinuation() {
+    let finish!: (status: number) => void;
+    gate = new Promise<number>(resolve => { finish = resolve; });
+    return finish;
+  }
+  function seedPages() {
+    for (let i = 2; i <= 55; i++) items.push({...pitfall, id: 'alpha-' + i, text: 'Alpha pitfall ' + i});
+  }
   type Decision = {status: PitfallStatus; kbTargetRef?: string | null};
   await page.exposeFunction('inboxRequest', async (path: string, body?: Decision) => {
     const {pathname, searchParams} = new URL(path, 'https://example.invalid');
@@ -264,8 +339,20 @@ async function mockInbox(page: Page) {
       const scoped = items.filter(item => !projectId || projectId === item.projectId);
       const counts = {...empty.counts, total: scoped.length};
       for (const item of scoped) counts[item.status]++;
+      const filtered = scoped.filter(item => status === 'all' || item.status === status);
+      if (searchParams.has('cursor')) {
+        assert.equal(searchParams.get('cursor'), cursor);
+        const held = gate;
+        gate = undefined;
+        if (held && await held !== 200) return {status: 503, json: {error: 'Internal details'}};
+        // Repeat the boundary row and simulate a new dismissed item between reads.
+        return {status: 200, json: {
+          items: filtered.slice(49), nextCursor: null,
+          counts: {...counts, dismissed: counts.dismissed + 1, total: counts.total + 1},
+        }};
+      }
       return {status: 200, json: {
-        items: scoped.filter(item => status === 'all' || item.status === status), counts,
+        items: filtered.slice(0, 50), counts, nextCursor: filtered.length > 50 ? cursor : null,
         projects: [{id: 'b&c', name: 'Beta'}],
       }};
     }
@@ -280,7 +367,7 @@ async function mockInbox(page: Page) {
     item.kbTargetRef = body.kbTargetRef || null;
     return {status: 200, json: {item}};
   });
-  return {reads, writes, release};
+  return {reads, writes, release, seedPages, holdContinuation};
 }
 
 async function assertFits(page: Page, selectors: string) {
@@ -290,7 +377,8 @@ async function assertFits(page: Page, selectors: string) {
 }
 
 const inboxSelectors = '.pitfalls-inbox-backdrop,.pitfalls-inbox-dialog,.pitfalls-inbox-head,.pitfalls-inbox-filters,' +
-  '.pitfalls-inbox-segments,.pitfalls-inbox-body,.pitfalls-inbox-list,.pitfalls-inbox-item,.pitfalls-inbox-meta,.pitfalls-inbox-actions';
+  '.pitfalls-inbox-segments,.pitfalls-inbox-body,.pitfalls-inbox-list,.pitfalls-inbox-item,.pitfalls-inbox-meta,' +
+  '.pitfalls-inbox-actions,.pitfalls-inbox-more';
 
 test('worker badges, structured checks and manual pitfall moderation in Chromium', async ctx => {
   const {chromium, expect} = await import('@playwright/test');
@@ -314,29 +402,76 @@ test('worker badges, structured checks and manual pitfall moderation in Chromium
         const errors: string[] = [];
         page.on('pageerror', err => errors.push(err.message));
         page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
-        const {reads, writes, release} = await mockInbox(page);
+        const {reads, writes, release, seedPages, holdContinuation} = await mockInbox(page);
         await page.setContent('<!doctype html><html><body><div id="root"></div></body></html>');
         await page.addStyleTag({content: css + '\n#root {overflow-y: auto}'});
         await page.addScriptTag({content: js});
-        await page.evaluate(props => (window as any).mountUi(props), {locale, catalog, card, task, projects});
+        await page.evaluate(props => (window as any).mountUi(props), {
+          locale, catalog, card, batch, tasks: [task, ...rejectedTasks], projects,
+        });
         await expect(page.locator('html')).toHaveAttribute('dir', locale === 'ar' ? 'rtl' : 'ltr');
-        const rows = page.locator('.worker-pool-row');
-        await expect(rows).toHaveCount(3);
-        await expect(rows.first().locator('.worker-pool-role')).toHaveText(t('workers.role.code'));
-        await expect(rows.first().locator('.worker-pool-revision bdi[dir=ltr]')).toHaveText('abcd1234');
-        await expect(rows.first()).toContainText(t('workers.whitespacePass'));
-        await expect(rows.first()).toContainText(t('workers.checksSummary', {passed: 2, total: 3}));
-        await expect(rows.nth(1)).toContainText(t('workers.revisionMismatch'));
-        await expect(rows.nth(1)).toContainText(t('workers.whitespaceFail'));
-        await page.locator('.task-checks summary').click();
-        const table = page.locator('.task-check-metrics-table');
+        async function checkWorkerRows(selector: string) {
+          const rows = page.locator(selector);
+          await expect(rows).toHaveCount(workers.length);
+          await expect(rows.first().locator('.worker-pool-role')).toHaveText(t('workers.role.code'));
+          await expect(rows.first().locator('.worker-pool-revision.status-completed bdi[dir=ltr]')).toHaveText('abcd1234');
+          await expect(rows.first()).toContainText(t('workers.whitespacePass'));
+          await expect(rows.first()).toContainText(t('workers.checksSummary', {passed: 2, total: 3}));
+          await expect(rows.nth(1).locator('.worker-pool-revision.status-failed span')).toHaveText(t('workers.revisionMismatch'));
+          await expect(rows.nth(1)).toContainText(t('workers.whitespaceFail'));
+          await expect(rows.nth(1)).toContainText(t('workers.checksRevisionMismatch'));
+          await expect(rows.locator('.worker-pool-revision.status-queued')).toHaveText(['abcd1234', 'abcd1234', 'abcd1234']);
+          await expect(rows.nth(3)).toContainText(t('workers.whitespacePass'));
+          await expect(rows.nth(3)).toContainText(t('workers.checksSummary', {passed: 3, total: 3}));
+          for (const index of [5, 6]) {
+            await expect(rows.nth(index).locator('.worker-pool-revision.status-partial span')).toHaveText(t('workers.revisionUnverified'));
+          }
+          await expect(rows.last().locator('.worker-pool-revision.status-failed span')).toHaveText(t('workers.revisionMutated'));
+          for (const index of [0, 1, 3]) {
+            const meta = rows.nth(index).locator('.worker-pool-config-meta');
+            await expect(meta).toBeVisible();
+            await expect(meta).toContainText('WSL: ' + workers[index].resolvedConfig!.wslDistro);
+            await expect(meta).toContainText(t('taskTime.minutesOnly', {minutes: 15}));
+            await expect(meta).toContainText(t('workers.telemetry.sec', {s: 90}));
+            await expect(meta).toContainText(t('taskTime.minutesOnly', {minutes: 3}));
+            await expect(meta).toContainText(t('workers.configEnvCount', {count: 2}));
+            assert.equal((await rows.nth(index).innerText()).match(/WSL:/g)?.length, 1);
+          }
+          const markup = await rows.evaluateAll(nodes => nodes.map(node => node.outerHTML).join(''));
+          assert.doesNotMatch(markup, /BUILD_MODE|CACHE_MODE|hidden-setting/);
+        }
+        await checkWorkerRows('.worker-pool-row');
+        await page.getByRole('button', {name: t('workers.monitor.title'), exact: true}).click();
+        const monitor = page.getByRole('dialog', {name: t('workers.monitor.title')});
+        await expect(monitor).toBeVisible();
+        await checkWorkerRows('.worker-monitor-batch li');
+        await assertFits(page, '.worker-monitor,.worker-monitor-body,.worker-monitor-batch,.worker-monitor-batch li,' +
+          '.worker-monitor-line,.worker-monitor-meta,.worker-pool-badge,.worker-pool-config-meta');
+        await page.keyboard.press('Escape');
+        await expect(monitor).toBeHidden();
+
+        const checks = page.locator('.task-checks');
+        await checks.first().locator('summary').click();
+        const table = checks.first().locator('.task-check-metrics-table');
         await expect(table).toBeVisible();
         await expect(table.locator('tbody tr').first().locator('td bdi[dir=ltr]')).toHaveText(
           [12.25, 13, -0.75].map(n => fmt.number(n) + ' MB'));
         await expect(table.locator('tbody tr').nth(1).locator('td')).toHaveText(['-', '-', '-']);
-        await expect(page.locator('.task-check-artifacts code')).toHaveText(report.artifactRefs[0].path);
+        await expect(checks.first().locator('.task-check-artifacts code')).toHaveText(report.artifactRefs[0].path);
+        for (const [index, {tone, key}] of hostFailures.entries()) {
+          const detail = checks.nth(index + 1);
+          await expect(detail.locator('summary')).toHaveText(t('taskCard.checksHeading', {passed: 0, total: 1}));
+          await detail.locator('summary').click();
+          await expect(detail.locator('.task-check-pill.status-pass')).toHaveText(t('checksV1.status.pass'));
+          await expect(detail.locator('.task-check-pill.status-' + tone)).toHaveText(t(key));
+          await expect(detail.locator('.task-check-report p')).toHaveText(report.summary);
+          await expect(detail.getByRole('table')).toBeVisible();
+          await expect(detail.getByRole('table')).toContainText(fmt.number(12.25) + ' MB');
+          await expect(detail.locator('.task-check-artifacts code')).toHaveText(report.artifactRefs[0].path);
+        }
         await assertFits(page, '.worker-pool-card,.worker-pool-row,.worker-pool-row-title,.worker-pool-config-meta,' +
-          '.task-card,.task-checks,.task-check-reports,.task-check-report,.task-check-header,.task-check-artifacts,.task-check-metrics-scroll');
+          '.task-card,.task-checks,.task-check-reports,.task-check-report,.task-check-header,.task-check-pill,' +
+          '.task-check-artifacts,.task-check-metrics-scroll');
 
         async function openInbox() {
           await page.getByRole('button', {name: t('sidebar.tools'), exact: true}).click();
@@ -423,6 +558,70 @@ test('worker badges, structured checks and manual pitfall moderation in Chromium
         await expect(items).toHaveCount(2);
         await page.mouse.click(2, 2);
         await expect(dialog).toBeHidden();
+
+        seedPages();
+        await openInbox();
+        await expect(items).toHaveCount(50);
+        const more = dialog.locator('.pitfalls-inbox-more');
+        await expect(more).toHaveAccessibleName(t('pitfallsInbox.loadMore'));
+        await page.keyboard.press('Shift+Tab');
+        await expect(more).toBeFocused();
+        await assertFits(page, inboxSelectors);
+        const fail = holdContinuation();
+        await page.keyboard.press('Enter');
+        await expect(more).toBeDisabled();
+        await expect(more).toHaveText(t('pitfallsInbox.loadingMore'));
+        const suffix = '&cursor=' + encodeURIComponent(cursor);
+        await expect.poll(() => reads.at(-1)).toBe('/api/pitfalls-inbox?status=pending&limit=50' + suffix);
+        fail(503);
+        await expect(dialog.getByRole('alert')).toHaveText(t('pitfallsInbox.loadError'));
+        await expect(items).toHaveCount(50);
+        await expect(more).toBeEnabled();
+        await expect(more).toBeFocused();
+        await page.keyboard.press('Space');
+        await expect(items).toHaveCount(56);
+        await expect(items.nth(50)).toBeFocused();
+        await expect(more).toHaveCount(0);
+        await expect(dialog.getByRole('alert')).toHaveCount(0);
+        await expect(items.nth(1)).toContainText('Beta');
+        await expect(items.last()).toContainText('Alpha pitfall 55');
+        await expect(segments.locator('bdi')).toHaveText(['56', '0', '1', '57']);
+        await assertFits(page, inboxSelectors);
+
+        await select.selectOption('a');
+        const alpha = '/api/pitfalls-inbox?status=pending&projectId=a&limit=50';
+        await expect(items).toHaveCount(50);
+        assert.equal(reads.at(-1), alpha);
+        await more.click();
+        await expect(items).toHaveCount(55);
+        assert.equal(reads.at(-1), alpha + suffix);
+        await expect(items.filter({hasText: 'Alpha pitfall 50'})).toHaveCount(1);
+        await expect(items.last()).toContainText('Alpha pitfall 55');
+        await segments.nth(1).click();
+        await expect(dialog.getByRole('status')).toHaveText(t('pitfallsInbox.empty'));
+        await expect(more).toHaveCount(0);
+        assert.equal(reads.at(-1), '/api/pitfalls-inbox?status=promoted&projectId=a&limit=50');
+        await segments.first().click();
+        await expect(items).toHaveCount(50);
+        for (const reset of ['refresh', 'project'] as const) {
+          const finish = holdContinuation();
+          await more.click();
+          await expect(more).toBeDisabled();
+          if (reset === 'refresh') await refresh.click();
+          else await select.selectOption('b&c');
+          await expect(dialog.locator('.pitfalls-inbox-body')).toHaveAttribute('aria-busy', 'false');
+          assert.equal(reads.at(-1), reset === 'refresh' ? alpha : '/api/pitfalls-inbox?status=pending&projectId=b%26c&limit=50');
+          finish(200);
+          await page.evaluate(async () => {
+            await (window as any).lastContinuation;
+            await new Promise(requestAnimationFrame);
+          });
+          await expect(items).toHaveCount(reset === 'refresh' ? 50 : 1);
+          if (reset === 'refresh') await expect(more).toBeEnabled();
+          else await expect(items.first()).toContainText('Beta');
+        }
+        await expect(more).toHaveCount(0);
+        await expect(segments.locator('bdi')).toHaveText(['1', '0', '0', '1']);
         assert.deepEqual(errors, []);
       });
     }

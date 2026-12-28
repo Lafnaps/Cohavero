@@ -172,6 +172,7 @@ export const enPanels = {
   'checksV1.status.skipped': 'Skipped',
   'checksV1.status.inconclusive': 'Inconclusive',
   'checksV1.revisionMismatch': 'Revision mismatch',
+  'checksV1.verifyCommandFailed': 'Verify command failed',
   'checksV1.colMetric': 'Metric',
   'checksV1.colValue': 'Value',
   'checksV1.colBaseline': 'Baseline',

@@ -1,9 +1,11 @@
 import {assertWslAllowed} from './worker-pool-wsl.ts';
 import {
-  installChecksV1Schema, parseChecksV1Payload, readChecksV1ReportFile, recordTaskCheckReports,
+  installChecksV1Schema, isSafeCheckText, parseChecksV1Payload, readChecksV1ReportFile, recordTaskCheckReports,
   summarizeChecksBundleForCard, type ValidatedChecksBundleV1,
 } from './checks-v1.ts';
-import {backfillPitfallsFromWorkerRuns, ingestPitfalls, installPitfallsInboxSchema} from './pitfalls-inbox.ts';
+import {
+  backfillPitfallsFromAuditRuns, backfillPitfallsFromWorkerRuns, ingestPitfalls, installPitfallsInboxSchema,
+} from './pitfalls-inbox.ts';
 import {resolveInheritedWorkerConfig, type ResolvedWorkerConfigSnapshot} from './worker-pool-defaults.ts';
 import {workerScratchBases, trackChildScratch} from './ephemeral-scratch.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
@@ -11,8 +13,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {Readable} from 'node:stream';
 import {createHash, randomUUID} from 'node:crypto';
-import type {ChildProcess} from 'node:child_process';
-import type {Config} from './config.ts';
+import {execFile, type ChildProcess} from 'node:child_process';
+import {promisify} from 'node:util';
+import {applyNonInteractiveGitEnv, type Config} from './config.ts';
 import type {Store} from './store.ts';
 import {dataLimits} from './data-limits.ts';
 import {receiveAttachment} from './attachment-storage.ts';
@@ -129,6 +132,7 @@ export interface WorkerPoolDeps {
   platform?: NodeJS.Platform;
   execWorker?: WorkerEngineExecutor;
   verifyRunner?: typeof runWorkerVerifyCommand;
+  resolveGitRepoRoot?: typeof resolveGitRepoRoot;
   createReadOnlyWorktree?: typeof createReadOnlyDetachedWorktree;
   verifyReadOnlyIntegrity?: typeof verifyReadOnlyWorktreeIntegrity;
   hostWhitespaceCheck?: typeof runHostWhitespaceCheck;
@@ -163,6 +167,7 @@ interface ActiveWorkerRuntime {
 
 interface PreparedWorkerItem {
   baseWorkdir: string;
+  readOnlySubdir: string;
   repoRoot: string | null;
   baseSha: string | null;
   revision: WorkerRevisionVerification | null;
@@ -318,6 +323,39 @@ function cardFallbackText(card: WorkerBatchCardSummary): string {
   return `Worker batch (${card.completed}/${card.total} completed, status=${card.status})`;
 }
 
+// The original repo-root resolver also reports WORKER_GIT_REPO_REQUIRED for
+// execution failures and bare repos. Only an explicit Git negative is safe.
+async function confirmNonGitWorkdir(cwd: string) {
+  try {
+    await promisify(execFile)('git', ['rev-parse', '--git-dir'], {
+      cwd, windowsHide: true, timeout: 10_000, encoding: 'utf8',
+      env: applyNonInteractiveGitEnv({...process.env, LC_ALL: 'C'}),
+    });
+  } catch (error: any) {
+    const diagnostic = error?.stderr?.trim();
+    if (error?.code === 128 && !error.killed && (
+      diagnostic === 'fatal: not a git repository (or any of the parent directories): .git' ||
+      /^fatal: not a git repository \(or any parent up to mount point .+\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/.test(diagnostic)
+    )) return;
+  }
+  throw Object.assign(new Error('Could not confirm a non-Git working directory.'),
+    {status: 500, code: 'WORKER_GIT_DETECTION_FAILED'});
+}
+
+function readOnlyCheckoutCwd(worktreePath: string | null, subdir: string, resolvedSha: string): string {
+  try {
+    if (worktreePath) {
+      const root = fs.realpathSync(worktreePath);
+      const targetCwd = subdir ? path.resolve(worktreePath, subdir) : worktreePath;
+      if (isWithinStorageRoot(root, targetCwd)) {
+        assertNoReparseInChain(targetCwd);
+        if (fs.lstatSync(targetCwd).isDirectory() && isWithinStorageRoot(root, fs.realpathSync(targetCwd))) return targetCwd;
+      }
+    }
+  } catch { /* Never pass filesystem diagnostics with host paths to the worker record. */ }
+  throw new Error(`Requested read-only working directory does not exist at revision ${resolvedSha}.`);
+}
+
 // Workers and verification tools can echo their environment in otherwise ordinary diagnostics.
 function workerOutputRedactor(env: Record<string, string>) {
   const values = [...new Set(Object.values(env).filter(Boolean))].sort((a, b) => b.length - a.length);
@@ -328,21 +366,23 @@ function workerOutputRedactor(env: Record<string, string>) {
 
 // Scrub producer text before either SQLite projection. Never substitute into
 // serialized JSON, where a short environment value could change a SHA or verdict.
-function redactCheckDiagnostics(bundle: ValidatedChecksBundleV1, redactEnv: (value: string) => string) {
-  const redact = (value: string) => redactWorkerSecrets(redactEnv(value));
-  for (const check of bundle.checks) {
-    check.summary = redact(check.summary);
-    for (const metric of check.metrics) {
-      metric.name = redact(metric.name);
-      if (metric.unit) metric.unit = redact(metric.unit);
-    }
-    for (const ref of check.artifactRefs ?? []) {
-      ref.label = redact(ref.label);
-      ref.path = redact(ref.path);
-    }
-    check.checkId = redactWorkerSecrets(check.checkId);
+function redactCheckDiagnostics(bundle: ValidatedChecksBundleV1, redactEnv: (value: string) => string): ValidatedChecksBundleV1 {
+  const exposed = (value: string) => redactEnv(value) !== value;
+  if (bundle.schemaError) {
+    bundle.schemaError = isSafeCheckText(bundle.schemaError) ? redactEnv(bundle.schemaError) : 'Cannot read report file';
   }
-  bundle.revisionMismatches = bundle.revisionMismatches.map(redactWorkerSecrets);
+  for (const check of bundle.checks) {
+    // Rewriting identifiers can merge checks or invalidate revisionMismatches.
+    if (exposed(check.checkId) || check.metrics.some(m => exposed(m.name) || (m.unit && exposed(m.unit))) ||
+        check.artifactRefs?.some(ref => exposed(ref.label) || exposed(ref.path))) {
+      return {
+        version: 1, checks: [], revisionVerified: false, revisionMismatches: [],
+        schemaError: 'Report exposed protected environment value', hasFailure: true,
+      };
+    }
+    check.summary = redactEnv(check.summary);
+  }
+  return bundle;
 }
 
 function buildWorkerPrompt(item: NormalizedWorkerItemRequest, workspaceMode: WorkerWorkspaceMode): string {
@@ -1010,16 +1050,29 @@ export class WorkerPoolService {
       });
 
       let repoRoot: string | null = null;
+      const resolveRepo = this.deps.resolveGitRepoRoot ?? resolveGitRepoRoot;
       try {
-        repoRoot = await resolveGitRepoRoot(effectiveWorkdir);
+        repoRoot = await resolveRepo(effectiveWorkdir);
+        if (!repoRoot) throw Object.assign(new Error('Missing Git repository root.'), {code: 'WORKER_GIT_DETECTION_FAILED'});
       } catch (error: any) {
         if (item.workspace !== 'read_only' || item.baseRefExplicit || error?.code !== 'WORKER_GIT_REPO_REQUIRED') throw error;
+        if (resolveRepo === resolveGitRepoRoot) await confirmNonGitWorkdir(effectiveWorkdir);
       }
       // Once Git is detected, even an implicit HEAD must resolve to a commit.
       const baseSha = repoRoot ? await resolveGitBaseCommit(repoRoot, item.baseRef) : null;
+      let readOnlySubdir = '';
+      if (repoRoot && item.workspace === 'read_only') {
+        try {
+          readOnlySubdir = path.relative(repoRoot, fs.realpathSync(effectiveWorkdir));
+          if (readOnlySubdir.startsWith('..') || path.isAbsolute(readOnlySubdir)) throw new Error();
+        } catch {
+          throw Object.assign(new Error('Invalid read-only working directory for this repository.'),
+            {status: 400, code: 'WORKER_REQUEST_INVALID'});
+        }
+      }
       preparedWorkers.push({
         normalized: {...request, ...effective, role: role ?? undefined},
-        baseWorkdir: effectiveWorkdir, repoRoot, baseSha, contextEngines,
+        baseWorkdir: effectiveWorkdir, readOnlySubdir, repoRoot, baseSha, contextEngines,
         resolvedConfig: snapshot, resolvedEnv,
         revision: item.workspace === 'read_only' && baseSha
           ? {requestedRef: item.baseRef, resolvedSha: baseSha, actualSha: null, verified: false}
@@ -1683,7 +1736,6 @@ export class WorkerPoolService {
       closeScratch = trackChildScratch(this.deps.cfg, this.deps.store.get(item.conversationId),
         runtime.scratchRoot, runtime.workerId, 'worker-pool');
       // Prepare git worktree BEFORE spawn jitter so jitter regulates actual provider CLI launches (P2-01).
-      let execCwd = item.baseWorkdir || item.normalized.workdir || '';
       const scratchBase = path.dirname(path.dirname(runtime.scratchRoot));
       if (item.normalized.workspace === 'worktree') {
         if (!runtime.repoRoot || !runtime.baseSha || !runtime.branchName) {
@@ -1712,18 +1764,17 @@ export class WorkerPoolService {
         runtime.worktreePath = (await runtime.readOnlyCheckout).worktreePath;
       }
       if (runtime.worktreePath && runtime.repoRoot) {
-        execCwd = runtime.worktreePath;
         try {
           this.deps.store.db
             .prepare('UPDATE worker_runs SET worktree_path = ? WHERE id = ?')
-            .run(execCwd, runtime.workerId);
+            .run(runtime.worktreePath, runtime.workerId);
         } catch (error) {
           if (item.normalized.linkIgnoredDirs?.length) throw error;
         }
         if (item.normalized.linkIgnoredDirs?.length) {
           assertLinksAllowed(item.normalized.linkIgnoredDirs, this.deps.cfg.workerPool?.allowedWorktreeLinkDirs, this.deps.platform);
           attached = await attachWorktreeIgnoredDirLinks({
-            repoRoot: runtime.repoRoot, worktreePath: execCwd, scratchRoot: runtime.scratchRoot, dirs: item.normalized.linkIgnoredDirs,
+            repoRoot: runtime.repoRoot, worktreePath: runtime.worktreePath, scratchRoot: runtime.scratchRoot, dirs: item.normalized.linkIgnoredDirs,
           });
         }
       }
@@ -1753,6 +1804,9 @@ export class WorkerPoolService {
       const toolIdleTimeoutMs = Math.min(timeoutMs, item.resolvedConfig.toolIdleTimeoutSeconds * 1000);
       const prompt = buildWorkerPrompt(item.normalized, item.normalized.workspace) +
         collectWorkerContext(this.deps.cfg, this.deps.store.get(item.conversationId), target.engine, item.normalized, runtime.scratchRoot);
+      const execCwd = revision
+        ? readOnlyCheckoutCwd(runtime.worktreePath, item.readOnlySubdir, revision.resolvedSha)
+        : runtime.worktreePath ?? item.baseWorkdir;
       const execRes = await this.execWithTelemetry(runtime, {
         batchId: runtime.batchId,
         workerId: runtime.workerId,
@@ -1921,7 +1975,7 @@ export class WorkerPoolService {
           if (reportPath) {
             try { fs.unlinkSync(reportPath); } catch { /* Missing or left for scratch cleanup. */ }
           }
-          if (checksReport) redactCheckDiagnostics(checksReport, redactEnv);
+          if (checksReport) checksReport = redactCheckDiagnostics(checksReport, redactEnv);
 
           changedFiles = postVerify.changedFiles;
           diffStat = postVerify.diffStat;
@@ -2306,6 +2360,8 @@ export class WorkerPoolService {
             recordTaskCheckReports(this.deps.store.db, {
               conversationId: pf.conversationId, projectId: pf.projectId, taskId: pf.taskId,
               workerId: pf.workerId, batchId: pf.batchId, expectedHeadSha: pf.checksExpectedHeadSha,
+              verifyOk: Boolean(pf.verifyResult && pf.verifyResult.exitCode === 0 &&
+                !pf.verifyResult.timedOut && !pf.verifyResult.aborted),
               bundle: pf.checksReport, nowIso: pf.finishedAt,
             });
           }
@@ -3078,6 +3134,9 @@ export class WorkerPoolService {
       `);
       backfillPitfallsFromWorkerRuns(this.deps.store.db, 500);
     } catch { /* Inbox recovery must not block worker reconciliation. */ }
+    try {
+      backfillPitfallsFromAuditRuns(this.deps.store.db, 500);
+    } catch { /* The audit inbox can be retried independently on restart. */ }
 
     for (const dir of pruneDirs) {
       void pruneGitWorktrees(dir).catch(() => {});

@@ -32,18 +32,36 @@ async function runGit(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): 
   return {stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '')};
 }
 
-export async function resolveGitRepoRoot(dir: string): Promise<string> {
+export async function resolveGitRepoRoot(dir: string, {exec = runGit}: {exec?: typeof runGit} = {}): Promise<string> {
+  let top: string;
   try {
-    const {stdout} = await runGit(dir, ['rev-parse', '--show-toplevel']);
-    const top = stdout.trim();
-    if (!top) throw new Error('empty');
+    const {stdout} = await exec(dir, ['rev-parse', '--show-toplevel']);
+    top = stdout.trim();
+  } catch (error) {
+    // Only a definitive negative permits implicit read-only jobs to use the original directory.
+    const err = error as {code?: unknown; killed?: boolean; signal?: unknown; stderr?: string} | null;
+    if (typeof err?.code === 'number' && Number.isInteger(err.code) && err.code > 0 &&
+        !err.killed && err.signal == null && typeof err.stderr === 'string' &&
+        /^\s*(?:fatal:\s*)?not a git repository\b/i.test(err.stderr) &&
+        !/dubious ownership|permission denied|access (?:is )?denied/i.test(err.stderr)) {
+      throw Object.assign(new Error('Directory is not a Git repository (required for workspace="worktree")'), {
+        status: 400, code: 'WORKER_GIT_REPO_REQUIRED',
+      });
+    }
+    throw gitDetectionFailed();
+  }
+  if (!top) throw gitDetectionFailed();
+  try {
     return fs.realpathSync(top);
   } catch {
-    throw Object.assign(
-      new Error(`Directory is not a Git repository (required for workspace="worktree"): ${dir}`),
-      {status: 400, code: 'WORKER_GIT_REPO_REQUIRED'},
-    );
+    throw gitDetectionFailed();
   }
+}
+
+function gitDetectionFailed() {
+  return Object.assign(new Error('Could not determine the Git repository root'), {
+    status: 503, code: 'WORKER_GIT_DETECTION_FAILED',
+  });
 }
 
 export async function resolveGitBaseCommit(repoDir: string, baseRef: string): Promise<string> {
@@ -115,8 +133,8 @@ export async function createReadOnlyDetachedWorktree(params: {
     throw Object.assign(new Error('Expected a commit object'), {status: 400, code: 'WORKER_INVALID_BASE_REF'});
   }
   const resolvedTarget = prepareWorktreePath(worktreeRootBase, worktreePath);
-  await runGit(repoRoot, ['worktree', 'add', '--detach', resolvedTarget, baseSha]);
   try {
+    await runGit(repoRoot, ['worktree', 'add', '--detach', resolvedTarget, baseSha]);
     const {stdout} = await runGit(resolvedTarget, ['rev-parse', 'HEAD']);
     if (stdout.trim().toLowerCase() !== baseSha) {
       throw Object.assign(new Error('Detached worktree HEAD differs from the requested revision'), {
@@ -125,9 +143,15 @@ export async function createReadOnlyDetachedWorktree(params: {
     }
     return {repoRoot, worktreePath: resolvedTarget, baseSha};
   } catch (error) {
-    await removeWorkerWorktree({repoRoot, worktreePath: resolvedTarget, branchName: null, deleteBranch: false});
+    await cleanupPartialWorktree(repoRoot, resolvedTarget);
     throw error;
   }
+}
+
+async function cleanupPartialWorktree(repoRoot: string, worktreePath: string) {
+  // A checkout hook can fail after registration. A failed -b does not prove branch ownership.
+  await removeWorkerWorktree({repoRoot, worktreePath, branchName: null, deleteBranch: false});
+  await pruneGitWorktrees(repoRoot);
 }
 
 export async function createWorkerWorktree(params: {
@@ -145,7 +169,12 @@ export async function createWorkerWorktree(params: {
     });
   }
   const resolvedTarget = prepareWorktreePath(worktreeRootBase, worktreePath);
-  await runGit(repoRoot, ['worktree', 'add', '-b', branchName, resolvedTarget, baseSha]);
+  try {
+    await runGit(repoRoot, ['worktree', 'add', '-b', branchName, resolvedTarget, baseSha]);
+  } catch (error) {
+    await cleanupPartialWorktree(repoRoot, resolvedTarget);
+    throw error;
+  }
   return {
     repoRoot,
     worktreePath: resolvedTarget,
@@ -354,7 +383,7 @@ async function workingTreeDiffNames(worktreePath: string, baseSha: string): Prom
   // With index refresh disabled, --name-only can report timestamp-only changes.
   // --exit-code asks Git to check content and returns 1 for a real difference.
   try {
-    const {stdout} = await runGit(worktreePath, [...READ_ONLY_DIFF, '--name-only', '-z', '--exit-code', baseSha, '--']);
+    const {stdout} = await runGit(worktreePath, [...READ_ONLY_DIFF, '--no-renames', '--name-only', '-z', '--exit-code', baseSha, '--']);
     return stdout;
   } catch (error) {
     const {code, stdout} = error as {code?: number; stdout?: string};
@@ -369,14 +398,14 @@ async function readWorktreeState(worktreePath: string, baseSha: string, verified
     // ignore rule. Limit untracked discovery, but keep every diff unrestricted.
     readWorktreeStatus(worktreePath, verifiedLinks),
     workingTreeDiffNames(worktreePath, baseSha),
-    runGit(worktreePath, [...READ_ONLY_DIFF, '--cached', '--name-only', '-z', baseSha, '--']),
+    runGit(worktreePath, [...READ_ONLY_DIFF, '--cached', '--no-renames', '--name-only', '-z', baseSha, '--']),
     runGit(worktreePath, ['rev-parse', 'HEAD']),
   ]);
 
   const headSha = headRes.stdout.trim().toLowerCase();
   const committedDiffRes =
     headSha && headSha !== baseSha
-      ? await runGit(worktreePath, [...READ_ONLY_DIFF, '--name-only', '-z', `${baseSha}..${headSha}`, '--'])
+      ? await runGit(worktreePath, [...READ_ONLY_DIFF, '--no-renames', '--name-only', '-z', `${baseSha}..${headSha}`, '--'])
       : {stdout: ''};
 
   const allChanged = Array.from(
@@ -519,37 +548,65 @@ export interface HostWhitespaceCheckResult {
 }
 
 const MAX_WHITESPACE_OUTPUT_BYTES = 16 * 1024;
-const MAX_UNTRACKED_TEXT_BYTES = 4 * 1024 * 1024;
+const MAX_UNTRACKED_TEXT_BYTES = 64 * 1024 * 1024;
+const BINARY_PROBE_BYTES = 8192;
 
-async function checkUntrackedWhitespace(root: string, rel: string): Promise<string> {
+async function checkUntrackedWhitespace(root: string, rel: string, remainingBytes: number): Promise<string> {
   const file = path.resolve(root, rel);
   if (!isWithinStorageRoot(root, file)) throw new Error('Untracked path escapes worktree');
   assertNoReparseInChain(path.dirname(file));
   const stat = await fs.promises.lstat(file);
-  if (!stat.isFile() || stat.size > MAX_UNTRACKED_TEXT_BYTES) return '';
-  const data = await fs.promises.readFile(file);
-  if (data.subarray(0, 8192).includes(0)) return '';
+  if (!stat.isFile()) return '';
 
-  const text = data.toString('utf8');
   let output = '';
   let crlf: boolean | undefined;
   let mixed = false;
-  let start = 0;
-  for (let n = 1; start < text.length && output.length < MAX_WHITESPACE_OUTPUT_BYTES; n++) {
-    const lf = text.indexOf('\n', start);
-    const hasCR = lf > start && text[lf - 1] === '\r';
-    const end = lf < 0 ? text.length : lf;
-    const line = text.slice(start, hasCR ? end - 1 : end);
-    if (/[ \t]\r?$/.test(line)) output += `${rel}:${n}: trailing whitespace.\n`;
-    if (/^(?:<{7}|={7}|>{7})(?: |$)/.test(line)) output += `${rel}:${n}: leftover conflict marker.\n`;
-    if (lf < 0) break;
+  let n = 1;
+  function report(message: string) {
+    if (remainingBytes <= 0) return;
+    const diagnostic = `${rel}:${n}: ${message}.\n`;
+    output += diagnostic;
+    remainingBytes -= Buffer.byteLength(diagnostic);
+  }
+
+  function checkLine(raw: string, terminated: boolean) {
+    const hasCR = terminated && raw.endsWith('\r');
+    const line = hasCR ? raw.slice(0, -1) : raw;
+    if (/[ \t]\r?$/.test(line)) report('trailing whitespace');
+    if (/^(?:<{7}|={7}|>{7})(?: |$)/.test(line)) report('leftover conflict marker');
+    if (!terminated) return;
     if (crlf !== undefined && crlf !== hasCR && !mixed) {
-      output += `${rel}:${n}: mixed CRLF/LF line endings.\n`;
+      report('mixed CRLF/LF line endings');
       mixed = true;
     }
     crlf = hasCR;
-    start = lf + 1;
+    n++;
   }
+
+  let pending = '';
+  let bytes = 0;
+  const stream = fs.createReadStream(file, {highWaterMark: 64 * 1024});
+  for await (const chunk of stream) {
+    if (bytes < BINARY_PROBE_BYTES && chunk.subarray(0, BINARY_PROBE_BYTES - bytes).includes(0)) return '';
+    bytes += chunk.length;
+    if (bytes >= BINARY_PROBE_BYTES && (stat.size > MAX_UNTRACKED_TEXT_BYTES || bytes > MAX_UNTRACKED_TEXT_BYTES)) {
+      return `${rel}: file exceeds whitespace inspection size limit.\n`;
+    }
+    // All checks are ASCII. A one-byte mapping keeps split UTF-8 sequences opaque.
+    const text = pending + chunk.toString('latin1');
+    let start = 0;
+    while (remainingBytes > 0) {
+      const lf = text.indexOf('\n', start);
+      if (lf < 0) break;
+      checkLine(text.slice(start, lf), true);
+      start = lf + 1;
+    }
+    if (remainingBytes <= 0 && bytes >= BINARY_PROBE_BYTES) return output;
+    // Only the marker and its delimiter, and whitespace before a possible CR, can matter.
+    pending = text.slice(start);
+    if (pending.length > 11) pending = pending.slice(0, 8) + pending.slice(-3);
+  }
+  if (pending && remainingBytes > 0) checkLine(pending, false);
   return output;
 }
 
@@ -577,12 +634,14 @@ export async function runHostWhitespaceCheck(params: {
   }
   try {
     const {untracked} = await readWorktreeStatus(worktreePath, verifiedLinks);
+    let remainingBytes = MAX_WHITESPACE_OUTPUT_BYTES - Buffer.byteLength(output);
     for (const rel of untracked) {
-      if (output.length >= MAX_WHITESPACE_OUTPUT_BYTES) break;
-      const issues = await checkUntrackedWhitespace(worktreePath, rel);
+      if (remainingBytes <= 0) break;
+      const issues = await checkUntrackedWhitespace(worktreePath, rel, remainingBytes);
       if (issues) {
         ok = false;
         output += issues;
+        remainingBytes -= Buffer.byteLength(issues);
       }
     }
   } catch (error) {

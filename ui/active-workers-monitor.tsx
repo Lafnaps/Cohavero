@@ -4,7 +4,9 @@ import type {ActiveWorker, ActiveWorkerBatch, ActiveWorkersSnapshot} from '../sr
 import {useI18n} from './i18n/index';
 import {ResourceRefresh} from './resource-refresh';
 import {workerHint} from './worker-activity';
-import {formatElapsed, WorkerIdentityBadges, workerStatusLabel, WorkerTelemetryLine} from './worker-pool-card';
+import {
+  formatElapsed, WorkerCheckBadges, WorkerConfigMeta, WorkerIdentityBadges, workerStatusLabel, WorkerTelemetryLine,
+} from './worker-pool-card';
 import './active-workers-monitor.css';
 
 interface MonitorProps {
@@ -57,6 +59,7 @@ export function BatchList({batches, busyId, cancel, onOpenChat}: {
               <strong><bdi>{w.label}</bdi></strong>
               <span className={'worker-pool-badge status-'+w.status}>{workerStatusLabel(w.status,t)}</span>
               <WorkerIdentityBadges worker={w} pending={wLive || w.status === 'queued'} />
+              <WorkerCheckBadges worker={w} />
               <bdi className="worker-elapsed" dir="ltr">{formatElapsed(w.startedAt || w.createdAt,w.finishedAt,nowMs,i18n)}</bdi>
               {canCancel && <button type="button" disabled={!!busyId} className="worker-cancel" onClick={()=>cancel(batch,w)}>
                 {busyId === w.workerId ? t('workers.cancelling') : t('workers.cancelOne')}
@@ -64,9 +67,10 @@ export function BatchList({batches, busyId, cancel, onOpenChat}: {
             </div>
             <div className="worker-monitor-meta">
               {metadata && <bdi className="bidi-ltr" dir="ltr">{metadata}</bdi>}
-              {w.wslDistro && <bdi className="worker-wsl bidi-ltr" dir="ltr">WSL: {w.wslDistro}</bdi>}
+              {w.wslDistro && !w.resolvedConfig?.wslDistro && <bdi className="worker-wsl bidi-ltr" dir="ltr">WSL: {w.wslDistro}</bdi>}
               {w.errorMessage && <span>{t('workers.monitor.details')}</span>}
             </div>
+            {w.resolvedConfig && <WorkerConfigMeta config={w.resolvedConfig} />}
             {wLive && w.telemetry && <WorkerTelemetryLine telemetry={w.telemetry} nowMs={nowMs} />}
           </li>;
         })}</ul>

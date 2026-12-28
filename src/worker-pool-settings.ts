@@ -23,6 +23,7 @@ import type { Engine, Profile } from './types.ts';
 import type { SidecarAuditService } from './sidecar-audit.ts';
 import { assertNoReparseInChain } from './storage-routing.ts';
 import type { WorkerPoolService } from './worker-pool.ts';
+import type { WorkerDefaultsLayer, WorkerRole, WorkerScopedDefaultsConfig } from './worker-pool-defaults.ts';
 import { inspectWorkerPoolProfileQuotas, type ProfileQuotaSchedulingSummary } from './worker-pool-scheduler.ts';
 import {
   DEFAULT_WSL_CODEX_PATH,
@@ -77,8 +78,17 @@ export interface WorkerPoolRuntimeStats {
   shuttingDown: boolean;
 }
 
+type PublicWorkerDefaultsLayer = Omit<WorkerDefaultsLayer, 'env'> & { env?: never; envKeys?: string[] };
+type PublicWorkerScopedDefaults = PublicWorkerDefaultsLayer & {
+  roleDefaults?: Partial<Record<WorkerRole, PublicWorkerDefaultsLayer>>;
+};
+export type PublicWorkerPoolConfig = Omit<NormalizedWorkerPoolSettings, 'defaults' | 'projectDefaults'> & {
+  defaults?: PublicWorkerScopedDefaults;
+  projectDefaults?: Record<string, PublicWorkerScopedDefaults>;
+};
+
 export interface WorkerPoolSettingsSnapshot {
-  workerPool: NormalizedWorkerPoolSettings;
+  workerPool: PublicWorkerPoolConfig;
   auditMaxConcurrentGlobal: number;
   configSha256: string;
   configFileName: string | null;
@@ -87,7 +97,7 @@ export interface WorkerPoolSettingsSnapshot {
   persistedToFile: boolean;
   diskDiffersFromLive: boolean;
   diskSettings: {
-    workerPool: NormalizedWorkerPoolSettings;
+    workerPool: PublicWorkerPoolConfig;
     auditMaxConcurrentGlobal: number;
   } | null;
   discoveredProfiles: DiscoveredWorkerProfile[];
@@ -186,6 +196,32 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
     ...(raw?.projectDefaults !== undefined && { projectDefaults: structuredClone(raw.projectDefaults) }),
     profiles,
     disallowedProfiles,
+  };
+}
+
+// Only redact responses. Persistence and change detection need the complete environment maps.
+function redactWorkerPoolDefaultsForApi(pool: NormalizedWorkerPoolSettings): PublicWorkerPoolConfig {
+  function publicLayer({ env, ...fields }: WorkerDefaultsLayer): PublicWorkerDefaultsLayer {
+    return env === undefined ? fields : { ...fields, envKeys: Object.keys(env).sort() };
+  }
+
+  function publicScope({ roleDefaults, ...layer }: WorkerScopedDefaultsConfig): PublicWorkerScopedDefaults {
+    const result: PublicWorkerScopedDefaults = publicLayer(layer);
+    if (roleDefaults) {
+      result.roleDefaults = Object.fromEntries(
+        Object.entries(roleDefaults).map(([role, values]) => [role, publicLayer(values)]),
+      );
+    }
+    return result;
+  }
+
+  const { defaults, projectDefaults, ...fields } = pool;
+  return {
+    ...fields,
+    ...(defaults && { defaults: publicScope(defaults) }),
+    ...(projectDefaults && {
+      projectDefaults: Object.fromEntries(Object.entries(projectDefaults).map(([id, scope]) => [id, publicScope(scope)])),
+    }),
   };
 }
 
@@ -359,14 +395,16 @@ export function readWorkerPoolSettingsSnapshot(deps: WorkerPoolSettingsDeps): Wo
           if (liveDigest !== diskDigest) {
             diskDiffersFromLive = true;
             diskSettings = {
-              workerPool: diskWp,
+              workerPool: redactWorkerPoolDefaultsForApi(diskWp),
               auditMaxConcurrentGlobal: diskAuditMax,
             };
           }
         }
       } catch (err: any) {
         writable = false;
-        writableReason = `Could not read config.json: ${String(err?.message || err)}`;
+        // JSON syntax errors can include a snippet of the file, including environment values.
+        writableReason = err instanceof SyntaxError ? 'config.json is not valid JSON.' :
+          `Could not read config.json: ${String(err?.message || err)}`;
       }
     }
   } else if (deps.cfg.testMode) {
@@ -418,7 +456,7 @@ export function readWorkerPoolSettingsSnapshot(deps: WorkerPoolSettingsDeps): Wo
   };
 
   return {
-    workerPool: effectiveWorkerPool,
+    workerPool: redactWorkerPoolDefaultsForApi(effectiveWorkerPool),
     auditMaxConcurrentGlobal: effectiveAuditMax,
     configSha256,
     configFileName: configFile ? path.basename(configFile) : null,
@@ -577,9 +615,9 @@ export async function applyWorkerPoolSettingsUpdate(
             let liveObj: any;
             try {
               liveObj = JSON.parse(stripUtf8Bom(liveBytes.toString('utf8')));
-            } catch (err: any) {
+            } catch {
               throw Object.assign(
-                new Error(`config.json on disk is not valid JSON: ${String(err?.message || err)}`),
+                new Error('config.json on disk is not valid JSON.'),
                 {
                   status: 409,
                   code: 'CONFIG_FILE_UNSAFE',

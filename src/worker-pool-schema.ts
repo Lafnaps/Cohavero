@@ -773,21 +773,27 @@ export function normalizeStartWorkersRequest(
     wakeOn,
     workdir: batchWorkdir,
     baseRef: batchBaseRef,
+    ...(raw.baseRef !== undefined && batchBaseRef === 'HEAD' && {baseRefExplicit: true}),
+    ...(raw.linkIgnoredDirs !== undefined && !batchLinks.length && {linkIgnoredDirsExplicit: true}),
     ...batchDefaults,
     workers: workers.map((w) => ({
       label: w.label,
       goal: w.goal,
       prompt: w.prompt,
       engine: w.engine,
+      ...(w.engineExplicit && w.engine === 'auto' && {engineExplicit: true}),
       profile: w.profile,
+      ...(w.profileExplicit && w.profile === 'auto' && {profileExplicit: true}),
       model: w.model,
       effort: w.effort,
       workspace: w.workspace,
       workdir: w.workdir,
       baseRef: w.baseRef,
+      ...(w.baseRefExplicit && w.baseRef === 'HEAD' && {baseRefExplicit: true}),
       allowedPaths: w.allowedPaths,
       verifyCommand: w.verifyCommand,
       ...(w.linkIgnoredDirs?.length && {linkIgnoredDirs: w.linkIgnoredDirs}),
+      ...(w.linkIgnoredDirsExplicit && !w.linkIgnoredDirs?.length && {linkIgnoredDirsExplicit: true}),
       wslDistro: w.wslDistro,
       verifyTimeoutSeconds: w.verifyTimeoutSeconds,
       idleTimeoutSeconds: w.idleTimeoutSeconds,
@@ -824,9 +830,11 @@ export function computeLegacyWorkerBatchHash(
   normalized: NormalizedWorkersBatchRequest,
   storedTimeouts: readonly number[],
 ): string | null {
-  const hasDefaults = (w: WorkerRequestDefaults) =>
-    w.role !== undefined || w.env !== undefined || w.checkWhitespace !== undefined;
-  if (hasDefaults(normalized) || normalized.workers.some(w => hasDefaults(w) || w.linkIgnoredDirs?.length || w.wslDistro ||
+  const hasDefaults = (w: NormalizedWorkersBatchRequest | NormalizedWorkerItemRequest) =>
+    w.role !== undefined || w.env !== undefined || w.checkWhitespace !== undefined ||
+    (w.baseRefExplicit && w.baseRef === 'HEAD') || w.linkIgnoredDirsExplicit;
+  if (hasDefaults(normalized) || normalized.workers.some(w => hasDefaults(w) ||
+      (w.engineExplicit && w.engine === 'auto') || (w.profileExplicit && w.profile === 'auto') || w.linkIgnoredDirs?.length || w.wslDistro ||
       w.verifyTimeoutSeconds !== undefined || w.idleTimeoutSeconds !== undefined || w.toolIdleTimeoutSeconds !== undefined)) return null;
   if (storedTimeouts.length !== normalized.workers.length) return null;
   const legacyWorkers = normalized.workers.map((w, idx) => ({

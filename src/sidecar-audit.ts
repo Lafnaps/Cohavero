@@ -1,5 +1,5 @@
 import {normalizeWorkerContext} from './worker-context-input.ts';
-import {ingestPitfalls, installPitfallsInboxSchema} from './pitfalls-inbox.ts';
+import {backfillPitfallsFromAuditRuns, ingestAuditFindingsPitfalls, installPitfallsInboxSchema} from './pitfalls-inbox.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
 import {resolveAuditScratchRoot, trackChildScratch} from './ephemeral-scratch.ts';
 import fs from 'node:fs';
@@ -1183,6 +1183,9 @@ export class SidecarAuditService {
    * from G152 (G153-P1-01).
    */
   reconcileStaleOnStartup(): number {
+    try {
+      backfillPitfallsFromAuditRuns(this.deps.store.db, 500);
+    } catch { /* Inbox recovery must not block audit reconciliation. */ }
     const stale = this.deps.store.db
       .prepare("SELECT * FROM audit_runs WHERE status IN ('running', 'stopping')")
       .all()
@@ -1284,16 +1287,11 @@ export class SidecarAuditService {
       const updated = this.get(pf.auditId);
       if (status === 'completed' && updated?.verdict?.findings?.length) {
         try {
-          const pitfalls = updated.verdict.findings
-            .filter(f => f.severity === 'P0' || f.severity === 'P1')
-            .map(f => `[${f.severity}] ${f.title}`);
-          if (pitfalls.length) {
-            ingestPitfalls(this.deps.store.db, {
-              projectId: updated.projectId, conversationId: updated.conversationId, taskId: updated.taskId,
-              sourceKind: 'audit', sourceId: updated.id, sourceLabel: `Audit R${updated.roundNumber} · ${updated.modelLabel}`,
-              pitfalls, nowIso: pf.finishedAt,
-            });
-          }
+          ingestAuditFindingsPitfalls(this.deps.store.db, {
+            projectId: updated.projectId, conversationId: updated.conversationId, taskId: updated.taskId,
+            sourceId: updated.id, sourceLabel: `Audit R${updated.roundNumber} · ${updated.modelLabel}`,
+            findings: updated.verdict.findings, nowIso: pf.finishedAt,
+          });
         } catch { /* A moderation failure must not prevent audit finalization. */ }
       }
       if (updated) {

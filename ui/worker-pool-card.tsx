@@ -4,6 +4,7 @@ import type {
   WorkerBatchCardSummary,
   WorkerCardItemSummary,
   WorkerLiveTelemetry,
+  WorkerRevisionVerification,
   WorkerRunStatus,
 } from '../src/worker-pool-schema';
 import {useI18n, type I18nContextValue, type I18nFormatter} from './i18n/index.ts';
@@ -226,19 +227,29 @@ export function ActiveWorkersHeaderChip({
   );
 }
 
+function revisionBadge(revision: WorkerRevisionVerification, pending: boolean, t: I18nContextValue['t']) {
+  const {actualSha, resolvedSha} = revision;
+  if (pending) return {sha: resolvedSha, tone: 'queued'};
+  if (revision.verified) return {sha: actualSha ?? resolvedSha, tone: 'completed'};
+  if (actualSha === null) return {sha: resolvedSha, tone: 'partial', label: t('workers.revisionUnverified')};
+  return {
+    sha: actualSha, tone: 'failed',
+    label: actualSha === resolvedSha ? t('workers.revisionMutated') : t('workers.revisionMismatch'),
+  };
+}
+
 export function WorkerIdentityBadges({worker: {role, revision}, pending}: {
   worker: Pick<WorkerCardItemSummary, 'role' | 'revision'>;
   pending: boolean;
 }) {
   const {t} = useI18n();
-  const sha = revision && (revision.actualSha || revision.resolvedSha);
-  const tone = revision?.verified ? 'completed' : pending ? 'queued' : 'failed';
+  const badge = revision && revisionBadge(revision, pending, t);
   return <>
     {role && <span className="worker-pool-badge worker-pool-role">{t(`workers.role.${role}`)}</span>}
-    {revision && sha && (
-      <span className={`worker-pool-badge worker-pool-revision status-${tone}`} title={`${revision.requestedRef} · ${sha}`}>
-        <bdi dir="ltr">{sha.slice(0, 8)}</bdi>
-        {tone === 'failed' && <span>{t('workers.revisionMismatch')}</span>}
+    {revision && badge && (
+      <span className={`worker-pool-badge worker-pool-revision status-${badge.tone}`} title={`${revision.requestedRef} · ${badge.sha}`}>
+        <bdi dir="ltr">{badge.sha.slice(0, 8)}</bdi>
+        {badge.label && <span>{badge.label}</span>}
       </span>
     )}
   </>;
@@ -258,7 +269,21 @@ function WorkerChecksBadge({checks}: {checks: NonNullable<WorkerCardItemSummary[
   </span>;
 }
 
-function WorkerConfigMeta({config}: {config: NonNullable<WorkerCardItemSummary['resolvedConfig']>}) {
+export function WorkerCheckBadges({worker: {whitespaceOk, checksSummary}}: {
+  worker: Pick<WorkerCardItemSummary, 'whitespaceOk' | 'checksSummary'>;
+}) {
+  const {t} = useI18n();
+  return <>
+    {whitespaceOk != null && (
+      <span className={`worker-pool-badge ${whitespaceOk ? 'status-completed' : 'status-verify_failed'}`}>
+        {whitespaceOk ? t('workers.whitespacePass') : t('workers.whitespaceFail')}
+      </span>
+    )}
+    {checksSummary && <WorkerChecksBadge checks={checksSummary} />}
+  </>;
+}
+
+export function WorkerConfigMeta({config}: {config: NonNullable<WorkerCardItemSummary['resolvedConfig']>}) {
   const {t, fmt} = useI18n();
   const limit = (seconds: number) => seconds > 0 && seconds % 60 === 0
     ? t('taskTime.minutesOnly', {minutes: fmt.number(seconds / 60)})
@@ -268,7 +293,7 @@ function WorkerConfigMeta({config}: {config: NonNullable<WorkerCardItemSummary['
     <span>{t('workers.configTimeout')} <bdi dir="ltr">{limit(config.timeoutSeconds)}</bdi></span>
     <span>{t('workers.configIdle')} <bdi dir="ltr">{limit(config.idleTimeoutSeconds)}</bdi></span>
     <span>{t('workers.configToolIdle')} <bdi dir="ltr">{limit(config.toolIdleTimeoutSeconds)}</bdi></span>
-    {config.envKeys.length > 0 && <bdi dir="ltr">{t('workers.configEnvCount', {count: config.envKeys.length})}</bdi>}
+    <bdi dir="ltr">{t('workers.configEnvCount', {count: config.envKeys.length})}</bdi>
   </div>;
 }
 
@@ -452,12 +477,7 @@ export function WorkerBatchCard({
                         {w.verifyOk ? t('workers.verifyPass') : t('workers.verifyFail')}
                       </span>
                     )}
-                    {w.whitespaceOk != null && (
-                      <span className={`worker-pool-badge ${w.whitespaceOk ? 'status-completed' : 'status-verify_failed'}`}>
-                        {w.whitespaceOk ? t('workers.whitespacePass') : t('workers.whitespaceFail')}
-                      </span>
-                    )}
-                    {w.checksSummary && <WorkerChecksBadge checks={w.checksSummary} />}
+                    <WorkerCheckBadges worker={w} />
                   </div>
                   <div className="worker-pool-actions">
                     {w.transcriptAttachmentId && (
