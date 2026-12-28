@@ -4,6 +4,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import type {Engine} from './types.ts';
 import {redactAuditSecrets} from './sidecar-audit-schema.ts';
 import type {HostWhitespaceCheckResult} from './worker-pool-git.ts';
+import {summarizeChecksBundleForCard, type ValidatedChecksBundleV1} from './checks-v1.ts';
 import {
   validateWorkerEnvMap,
   validateWorkerRole,
@@ -141,11 +142,14 @@ export interface WorkerRevisionVerification {
   verified: boolean;
 }
 
+export type WorkerChecksCardSummary = ReturnType<typeof summarizeChecksBundleForCard>;
+
 export interface WorkerRunRecord {
   role?: WorkerRole | null;
   revision?: WorkerRevisionVerification | null;
   resolvedConfig?: ResolvedWorkerConfigSnapshot | null;
   whitespaceCheck?: HostWhitespaceCheckResult | null;
+  checksReport?: ValidatedChecksBundleV1 | null;
   id: string;
   batchId: string;
   conversationId: string;
@@ -206,6 +210,7 @@ export interface WorkerCardItemSummary {
   resolvedConfig?: Pick<ResolvedWorkerConfigSnapshot,
     'role' | 'wslDistro' | 'checkWhitespace' | 'timeoutSeconds' | 'idleTimeoutSeconds' | 'toolIdleTimeoutSeconds' | 'envKeys'> | null;
   whitespaceOk?: boolean | null;
+  checksSummary?: WorkerChecksCardSummary | null;
   telemetry?: WorkerLiveTelemetry | null;
   workerId: string;
   label: string;
@@ -255,7 +260,7 @@ export interface ActiveWorkerPoolSummary {
 }
 
 export interface ActiveWorker extends Pick<WorkerCardItemSummary,
-  'workerId' | 'label' | 'workspace' | 'status' | 'engine' | 'profile' | 'model' | 'errorMessage' | 'startedAt' | 'finishedAt' | 'telemetry'> {
+  'workerId' | 'label' | 'workspace' | 'status' | 'engine' | 'profile' | 'model' | 'errorMessage' | 'startedAt' | 'finishedAt' | 'telemetry' | 'role' | 'revision'> {
   effort: string;
   wslDistro: string | null;
   createdAt: string;
@@ -439,7 +444,7 @@ export function installWorkerPoolSchema(db: DatabaseSync): void {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name = 'learned_pitfalls_json'").get()) {
     db.exec("ALTER TABLE worker_runs ADD COLUMN learned_pitfalls_json TEXT NOT NULL DEFAULT '[]'");
   }
-  for (const column of ['revision_json', 'resolved_config_json', 'whitespace_check_json']) {
+  for (const column of ['revision_json', 'resolved_config_json', 'whitespace_check_json', 'checks_report_json']) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name = ?").get(column)) {
       db.exec(`ALTER TABLE worker_runs ADD COLUMN ${column} TEXT`);
     }
@@ -923,6 +928,7 @@ export function buildWorkerBatchCardSummary(
         envKeys: w.resolvedConfig.envKeys,
       } : null,
       whitespaceOk: w.whitespaceCheck?.ok ?? null,
+      checksSummary: w.checksReport ? summarizeChecksBundleForCard(w.checksReport) : null,
       label: w.label,
       workspace: w.workspaceMode,
       status: w.status,
@@ -933,7 +939,15 @@ export function buildWorkerBatchCardSummary(
       commitSha: w.commitSha,
       changedFilesCount: w.changedFiles.length,
       scopeViolationsCount: w.scopeViolations.length,
-      verifyOk: w.verifyResult ? w.verifyResult.exitCode === 0 && !w.verifyResult.timedOut && !w.verifyResult.aborted : null,
+      verifyOk: w.verifyResult
+        ? w.verifyResult.exitCode === 0 &&
+          !w.verifyResult.timedOut &&
+          !w.verifyResult.aborted &&
+          (!w.checksReport ||
+            (w.checksReport.schemaError === null &&
+              !w.checksReport.hasFailure &&
+              w.checksReport.revisionMismatches.length === 0))
+        : null,
       summary: w.summary.slice(0, 400),
       errorMessage: w.errorMessage,
       transcriptAttachmentId: w.transcriptAttachmentId,
