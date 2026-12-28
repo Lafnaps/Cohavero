@@ -67,6 +67,7 @@ export interface StoredTaskCheckReport {
   headSha: string;
   expectedHeadSha: string | null;
   revisionVerified: boolean;
+  verifyOk?: boolean;
   status: CheckStatusV1;
   durationMs: number;
   metrics: CheckMetricV1[];
@@ -341,7 +342,7 @@ export function recordTaskCheckReports(db: DatabaseSync, params: {
   return reports;
 }
 
-type CheckRow = Omit<StoredTaskCheckReport, 'revisionVerified' | 'metrics' | 'artifactRefs'> & {
+type CheckRow = Omit<StoredTaskCheckReport, 'revisionVerified' | 'verifyOk' | 'metrics' | 'artifactRefs'> & {
   revisionVerified: number;
   metrics: string;
   artifactRefs: string;

@@ -260,7 +260,7 @@ export interface ActiveWorkerPoolSummary {
 }
 
 export interface ActiveWorker extends Pick<WorkerCardItemSummary,
-  'workerId' | 'label' | 'workspace' | 'status' | 'engine' | 'profile' | 'model' | 'errorMessage' | 'startedAt' | 'finishedAt' | 'telemetry' | 'role' | 'revision'> {
+  'workerId' | 'label' | 'workspace' | 'status' | 'engine' | 'profile' | 'model' | 'errorMessage' | 'startedAt' | 'finishedAt' | 'telemetry' | 'role' | 'revision' | 'resolvedConfig' | 'whitespaceOk' | 'checksSummary'> {
   effort: string;
   wslDistro: string | null;
   createdAt: string;

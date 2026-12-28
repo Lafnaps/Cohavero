@@ -39,6 +39,7 @@ export interface PitfallsInboxCounts {
 export interface PitfallsInboxListResult {
   items: PitfallInboxRecord[];
   counts: PitfallsInboxCounts;
+  nextCursor?: string | null;
 }
 
 export function installPitfallsInboxSchema(db: DatabaseSync): void {
