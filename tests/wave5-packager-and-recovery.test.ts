@@ -8,6 +8,8 @@ import {execFileSync} from 'node:child_process';
 import {RELEASE_REGISTRY, buildCompactRelease, classifyTrackedScripts} from '../scripts/package_compact_release.mjs';
 
 const REPO = path.resolve('.');
+// Isolated worktrees can link to a shared read-only dependency directory.
+const dependencies = fs.realpathSync.native(path.join(REPO, 'node_modules'));
 
 test('Wave 5 explicit release registry classifies 100% of tracked scripts and fails closed on unclassified or missing files', () => {
   const tracked = execFileSync('git', ['-C', REPO, 'ls-files'], {encoding: 'utf8'})
@@ -17,9 +19,19 @@ test('Wave 5 explicit release registry classifies 100% of tracked scripts and fa
 
   assert.equal(classified.serviceCompiled.length, 3);
   assert.equal(classified.opsCli.length, 0);
-  assert.equal(classified.devExcluded.length, 5);
+  assert.equal(classified.devExcluded.length, 10);
+  assert.deepEqual(classified.devExcluded, classified.devExcluded.toSorted());
   assert.ok(classified.devExcluded.includes('scripts/check-public-hygiene.mjs'));
   assert.ok(classified.devExcluded.includes('scripts/playwright-i18n-matrix.mjs'));
+  for (const script of [
+    'scripts/code-health.mjs',
+    'scripts/coverage-diff.mjs',
+    'scripts/gen-helpers-index.mjs',
+    'scripts/task-context.mjs',
+    'scripts/verify-worker.mjs',
+  ]) {
+    assert.ok(classified.devExcluded.includes(script), script);
+  }
   assert.ok(classified.serviceCompiled.includes('scripts/engine-smoke.ts'));
   assert.ok(classified.serviceCompiled.includes('scripts/managed-cache-quarantine.ts'));
   assert.ok(classified.serviceRuntime.includes('scripts/Emergency-Run.ps1'));
@@ -42,7 +54,7 @@ test('Wave 5 explicit release registry classifies 100% of tracked scripts and fa
   );
 });
 
-test('Wave 5 packager builds 10 service entrypoints with retired one-off ops CLIs absent', async () => {
+test('Wave 5 packager builds 8 service entrypoints without dev scripts or retired ops CLIs', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cohavero-w5-pkg-'));
   try {
     const mainDir = path.join(root, 'main-compact');
@@ -52,7 +64,7 @@ test('Wave 5 packager builds 10 service entrypoints with retired one-off ops CLI
       source: REPO,
       destination: mainDir,
       opsDestination: opsDir,
-      dependencies: path.join(REPO, 'node_modules'),
+      dependencies,
       fixture: true,
     });
 
@@ -65,6 +77,10 @@ test('Wave 5 packager builds 10 service entrypoints with retired one-off ops CLI
     assert.equal(fs.existsSync(path.join(mainDir, 'scripts/engine-smoke.ts')), true);
     assert.equal(fs.existsSync(path.join(mainDir, 'scripts/managed-cache-quarantine.ts')), true);
     assert.equal(fs.existsSync(path.join(mainDir, 'scripts/maintenance_recovery_validation.py')), true);
+    for (const script of RELEASE_REGISTRY.devExcludedScripts) {
+      assert.equal(fs.existsSync(path.join(mainDir, script)), false, `main package must not contain ${script}`);
+      assert.equal(fs.existsSync(path.join(opsDir, script)), false, `ops bundle must not contain ${script}`);
+    }
     for (const retired of [
       'scripts/migrate-history-content.ts',
       'scripts/import-history-catalog.ts',
@@ -127,7 +143,7 @@ test('Wave 5 pair packaging preflights both destinations and keeps main package 
           source: REPO,
           destination: mainA,
           opsDestination: occupiedOps,
-          dependencies: path.join(REPO, 'node_modules'),
+          dependencies,
           fixture: true,
         }),
       /Ops bundle destination exists/,
@@ -144,7 +160,7 @@ test('Wave 5 pair packaging preflights both destinations and keeps main package 
           source: REPO,
           destination: mainB,
           opsDestination: raceOps,
-          dependencies: path.join(REPO, 'node_modules'),
+          dependencies,
           fixture: true,
           _beforeOpsBundle: () => {
             fs.mkdirSync(raceOps, {recursive: true});
@@ -178,7 +194,7 @@ test('Wave 5 pair packaging preflights both destinations and keeps main package 
             source: REPO,
             destination: dest,
             opsDestination: opsDest,
-            dependencies: path.join(REPO, 'node_modules'),
+            dependencies,
             fixture: true,
           }),
         /Ops bundle destination must be distinct from compact release destination/,
@@ -195,7 +211,7 @@ test('Wave 5 pair packaging preflights both destinations and keeps main package 
       source: REPO,
       destination: sibMain,
       opsDestination: sibOps,
-      dependencies: path.join(REPO, 'node_modules'),
+      dependencies,
       fixture: true,
     });
     assert.equal(sibRes.compiledEntrypoints, 8);

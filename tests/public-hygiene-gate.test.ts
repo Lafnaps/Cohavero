@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 // @ts-expect-error ESM .mjs script without .d.ts
-import {scanDirectoryTree, scanGitRef} from '../scripts/check-public-hygiene.mjs';
+import {ignoredLinkExclusions, scanDirectoryTree, scanGitRef, scanWorkingTree} from '../scripts/check-public-hygiene.mjs';
+// @ts-expect-error ESM .mjs script without .d.ts
+import {capture} from '../scripts/coverage-diff.mjs';
 
 function makeTmpDir(prefix: string) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -20,7 +22,7 @@ function writeText(root: string, rel: string, content: string) {
 function git(cwd: string, args: string[]) {
   return execFileSync('git', args, {
     cwd,
-    encoding: 'utf8',
+    stdio: 'ignore',
     env: {
       ...process.env,
       GIT_AUTHOR_NAME: 'Test Author',
@@ -124,6 +126,116 @@ test('public hygiene gate catches Cyrillic, TS unicode escapes, long dashes, per
     assert.ok(byKey.has('unverified-binary:public/unknown.bin'));
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('working tree inspects modified and untracked files, skips ignored artifacts and flags links', () => {
+  const dir = makeTmpDir('cohavero-hygiene-tree-');
+  try {
+    git(dir, ['init', '-b', 'main']);
+    writeText(dir, 'src/tracked.ts', '// Clean\n');
+    writeText(dir, 'removed.ts', '// Clean\n');
+    git(dir, ['add', 'src/tracked.ts', 'removed.ts']);
+    fs.unlinkSync(path.join(dir, 'removed.ts'));
+    writeText(dir, '.gitignore', 'dist/\nsrc/tracked.ts\n');
+    writeText(dir, 'dist/artifact.gz', 'ignored build output');
+    const clean = scanWorkingTree(dir);
+    assert.equal(clean.stats.mode, 'working-tree');
+    assert.equal(clean.stats.skippedEntries, 1);
+    assert.equal(clean.stats.scannedTextFiles, 2);
+    assert.equal(clean.ok, true, JSON.stringify(clean.findings));
+    const cli = capture(process.execPath, [
+      path.resolve(import.meta.dirname, '../scripts/check-public-hygiene.mjs'), '--repo', dir, '--working-tree',
+    ], dir);
+    assert.equal(cli.exitCode, 0);
+    assert.deepEqual(JSON.parse(cli.stdout), clean);
+    assert.deepEqual(scanDirectoryTree(dir).findings, [
+      {rule: 'forbidden-artifact-type', path: 'dist/artifact.gz', detail: '.gz'},
+    ]);
+
+    writeText(dir, 'src/tracked.ts', `// ${RU_WORD}\n`);
+    writeText(dir, 'new file.ts', `// ${EM_DASH}\n`);
+    fs.symlinkSync(path.join(dir, 'src'), path.join(dir, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    const res = scanWorkingTree(dir, {checkDashes: true});
+    assert.equal(res.ok, false);
+    assert.deepEqual(new Set(res.findings), new Set([
+      {rule: 'cyrillic', path: 'src/tracked.ts', line: 1},
+      {rule: 'long-dash', path: 'new file.ts', line: 1},
+      {rule: 'symlink-in-repo', path: 'linked'},
+    ]));
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('only explicitly allowed, ignored and wholly untracked root links can be excluded', () => {
+  const temp = makeTmpDir('cohavero-hygiene-links-');
+  try {
+    const dir = path.join(temp, 'repo');
+    const deps = path.join(temp, 'deps');
+    const link = (name: string) => fs.symlinkSync(deps, path.join(dir, name), 'junction');
+    const options = {allowIgnoredLinks: ['node_modules']};
+    const exclusions = (tracked: string[]) => ignoredLinkExclusions(dir, tracked, options.allowIgnoredLinks);
+    const reject = (name: string) => {
+      const report = scanWorkingTree(dir, options);
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.findings, [{rule: 'symlink-in-repo', path: name}]);
+    };
+    writeText(deps, 'outside.zip', 'must never be scanned');
+    writeText(dir, '.gitignore', 'node_modules/\n');
+    git(dir, ['init', '-q']);
+    git(dir, ['add', '.gitignore']);
+    link('node_modules');
+    for (const mode of ['true', 'false']) {
+      git(dir, ['config', 'core.symlinks', mode]);
+      assert.deepEqual(exclusions([]), [':(exclude,top,literal)node_modules']);
+      assert.deepEqual(exclusions(['node_modules']), []);
+      assert.deepEqual(exclusions(['node_modules/tracked.ts']), []);
+      const report = scanWorkingTree(dir, options);
+      assert.equal(report.ok, true, JSON.stringify(report.findings));
+      assert.equal(report.stats.totalEntries, 1);
+      link('linked');
+      reject('linked');
+      fs.unlinkSync(path.join(dir, 'linked'));
+      writeText(dir, '.gitignore', '!node_modules\n!node_modules/\n');
+      assert.deepEqual(exclusions([]), []);
+      reject('node_modules');
+      writeText(dir, '.gitignore', 'node_modules/\n');
+    }
+
+    const cli = (...args: string[]) => capture(process.execPath, [
+      path.resolve(import.meta.dirname, '../scripts/check-public-hygiene.mjs'), '--working-tree', ...args,
+    ], dir);
+    for (const name of ['', '.', '..', '../linked', 'a/b', 'a\\b', '*', 'x'.repeat(65)]) {
+      assert.throws(() => scanWorkingTree(dir, {allowIgnoredLinks: [name]}), /Invalid ignored link name/);
+    }
+    assert.throws(() => scanWorkingTree(dir, {allowIgnoredLinks: 'node_modules'}), /array/);
+    assert.equal(cli('--allow-ignored-link', '..').exitCode, 2);
+    link('deps-2');
+    writeText(dir, '.gitignore', 'node_modules/\ndeps-2/\n');
+    const both = cli('--allow-ignored-link', 'node_modules', '--allow-ignored-link', 'deps-2');
+    assert.equal(both.exitCode, 0);
+    assert.equal(JSON.parse(both.stdout).stats.totalEntries, 1);
+    fs.unlinkSync(path.join(dir, 'deps-2'));
+
+    const blob = capture('git', ['hash-object', '-w', '.gitignore'], dir);
+    assert.equal(blob.exitCode, 0);
+    git(dir, ['update-index', '--add', '--cacheinfo', '120000', blob.stdout.trim(), 'node_modules']);
+    reject('node_modules');
+    fs.unlinkSync(path.join(dir, 'node_modules'));
+    writeText(dir, 'node_modules', 'materialized link target');
+    reject('node_modules');
+    fs.unlinkSync(path.join(dir, 'node_modules'));
+    link('node_modules');
+    git(dir, ['update-index', '--force-remove', 'node_modules']);
+    git(dir, ['update-index', '--add', '--cacheinfo', '100644', blob.stdout.trim(), 'node_modules/tracked.ts']);
+    reject('node_modules');
+    fs.unlinkSync(path.join(dir, 'node_modules'));
+    writeText(dir, 'node_modules/tracked.ts', 'export {};');
+    assert.deepEqual(exclusions([]), []);
+    assert.equal(scanWorkingTree(dir, options).ok, true);
+  } finally {
+    fs.rmSync(temp, {recursive: true, force: true});
   }
 });
 

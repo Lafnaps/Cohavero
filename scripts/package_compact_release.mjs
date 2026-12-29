@@ -106,10 +106,15 @@ export const RELEASE_REGISTRY=Object.freeze({
   ]),
   devExcludedScripts:Object.freeze([
     'scripts/check-public-hygiene.mjs',
+    'scripts/code-health.mjs',
+    'scripts/coverage-diff.mjs',
+    'scripts/gen-helpers-index.mjs',
     'scripts/package_compact_release.mjs',
     'scripts/playwright-i18n-matrix.mjs',
     'scripts/run-tests.mjs',
+    'scripts/task-context.mjs',
     'scripts/test-loader.mjs',
+    'scripts/verify-worker.mjs',
   ]),
 });
 

@@ -6,6 +6,7 @@
  * Modes:
  *   --ref <git-ref>          Inspect files by exact Git OID from <git-ref> (default: HEAD).
  *   --working-tree           Inspect tracked + untracked non-ignored files in working tree.
+ *   --allow-ignored-link <name>  Allow an ignored, untracked root link (repeatable).
  *   --dir <path>             Inspect an unpacked directory (source ZIP, dist/, release).
  *   --manifest <json-path>   Optional expected file list when scanning --dir without .git.
  *   --check-dashes           Fail on em-dash / en-dash punctuation in public text files.
@@ -15,7 +16,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {capture} from './coverage-diff.mjs';
 
 export const ALLOWED_RU_LOCALE_FILES = new Set([
   'ui/i18n/locales/ru/core.ts',
@@ -278,10 +279,16 @@ function inspectBuffer(relPath, buf, options, stats, findings) {
 }
 
 function git(repoPath, args, encoding = 'utf8') {
-  return execFileSync('git', ['-C', repoPath, ...args], {
-    encoding,
-    maxBuffer: 256 * 1024 * 1024,
-  });
+  const command = ['-C', repoPath, ...args];
+  try {
+    return execFileSync('git', command, {encoding, maxBuffer: 256 * 1024 * 1024});
+  } catch (error) {
+    if (process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+    // Restricted workers may require file-backed output for Git blobs too.
+    const result = capture('git', command, repoPath, encoding === 'buffer' ? null : encoding);
+    if (result.exitCode !== 0) throw new Error('Cannot read Git reference');
+    return result.stdout;
+  }
 }
 
 export function scanGitRef(repoPath, ref = 'HEAD', options = {}) {
@@ -327,6 +334,83 @@ export function scanGitRef(repoPath, ref = 'HEAD', options = {}) {
     inspectBuffer(relPath, buf, options, stats, findings);
   }
 
+  return {ok: findings.length === 0, stats, findings};
+}
+
+function ignoredLinkName(name) {
+  if (typeof name !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(name) || name === '.' || name === '..') {
+    throw new Error('Invalid ignored link name');
+  }
+  return name;
+}
+
+// Only untracked discovery may use these pathspecs. A directory-only ignore
+// rule can match the trailing slash even when Git lists the link itself.
+export function ignoredLinkExclusions(root, tracked, names = []) {
+  if (!Array.isArray(names)) throw new Error('Expected an array of ignored link names');
+  const excludes = [];
+  for (const name of new Set(names)) {
+    ignoredLinkName(name);
+    if (tracked.some(file => file === name || file.startsWith(name + '/'))) continue;
+    if (!fs.lstatSync(path.join(root, name), {throwIfNoEntry: false})?.isSymbolicLink()) continue;
+    if (capture('git', ['-C', root, 'check-ignore', '-q', '--', name + '/'], root).exitCode === 0) {
+      excludes.push(':(exclude,top,literal)' + name);
+    }
+  }
+  return excludes;
+}
+
+export function scanWorkingTree(repoPath, options = {}) {
+  const root = path.resolve(repoPath);
+  // Use the worker's file-backed capture because restricted Windows workers can deny pipes.
+  function list(...args) {
+    const {exitCode, stdout} = capture('git', ['-C', root, 'ls-files', ...args], root);
+    if (exitCode !== 0) throw new Error('Cannot list working tree files');
+    return stdout.split('\0').filter(Boolean);
+  }
+  // Keep the entire index. With core.symlinks=false a 120000 entry may
+  // appear on disk as a regular file containing the link target.
+  const links = new Set();
+  const cached = list('--cached', '-z', '--stage').map(entry => {
+    const file = entry.slice(entry.indexOf('\t') + 1);
+    if (entry.startsWith('120000 ')) links.add(file);
+    return file;
+  });
+  const excludes = ignoredLinkExclusions(root, cached, options.allowIgnoredLinks);
+  const others = list('--others', '--exclude-standard', '-z', '--', '.', ...excludes);
+  const entries = new Set([...cached, ...others]);
+  const findings = [];
+  const stats = {
+    mode: 'working-tree',
+    repoPath: root,
+    totalEntries: entries.size,
+    scannedTextFiles: 0,
+    checkedBinaries: 0,
+    skippedEntries: 0,
+    verifiedAssets: [],
+  };
+
+  for (const relPath of entries) {
+    if (links.has(relPath)) continue;
+    // A tracked directory can be replaced by a link, and Git can list children of Windows junctions.
+    let prefix = '';
+    for (const part of relPath.split('/')) {
+      prefix = prefix ? prefix + '/' + part : part;
+      const full = path.join(root, prefix);
+      const stat = fs.lstatSync(full, {throwIfNoEntry: false});
+      if (stat?.isDirectory() && prefix !== relPath) continue;
+      if (stat?.isSymbolicLink()) {
+        links.add(prefix);
+      } else if (stat?.isFile() && prefix === relPath) {
+        inspectBuffer(relPath, fs.readFileSync(full), options, stats, findings);
+      } else {
+        // Deleted tracked files and non-regular entries have no working-tree contents to inspect.
+        stats.skippedEntries++;
+      }
+      break;
+    }
+  }
+  for (const link of links) findings.push({rule: 'symlink-in-repo', path: link});
   return {ok: findings.length === 0, stats, findings};
 }
 
@@ -397,6 +481,7 @@ function parseArgs(argv) {
     manifestPath: null,
     checkDashes: false,
     workingTree: false,
+    allowIgnoredLinks: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -406,19 +491,19 @@ function parseArgs(argv) {
     else if (a === '--manifest' && argv[i + 1]) opts.manifestPath = path.resolve(argv[++i]);
     else if (a === '--check-dashes') opts.checkDashes = true;
     else if (a === '--working-tree') opts.workingTree = true;
+    else if (a === '--allow-ignored-link') opts.allowIgnoredLinks.push(ignoredLinkName(argv[++i]));
     else throw new Error(`Unknown argument: ${a}`);
   }
   return opts;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (import.meta.main) {
   try {
     const opts = parseArgs(process.argv.slice(2));
     const res = opts.dir
       ? scanDirectoryTree(opts.dir, opts)
       : opts.workingTree
-        ? scanDirectoryTree(opts.repo, opts)
+        ? scanWorkingTree(opts.repo, opts)
         : scanGitRef(opts.repo, opts.ref, opts);
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exitCode = 1;

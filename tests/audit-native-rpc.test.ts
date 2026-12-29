@@ -166,7 +166,7 @@ for (const mode of ["ok", "error", "timeout", "bad-init"])
           }
         });
       }
-      send(data: string) {
+      override send(data: string) {
         super.send(data);
         const request = JSON.parse(data);
         if (request.id !== undefined)

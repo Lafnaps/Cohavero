@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "guardedFiles": {
+    "src/manager.ts": 850,
+    "src/task-disposition.ts": 800,
+    "src/workspace-mail.ts": 500,
+    "src/manager-chat-routes.ts": 600,
+    "ui/use-chat-composer.ts": 280,
+    "ui/split-pane.tsx": 450
+  },
+  "sizeThresholds": {
+    "prodWarnLoc": 900,
+    "prodHighLoc": 1200,
+    "testWarnLoc": 1500,
+    "maxDiffGrowthLoc": 150
+  },
+  "uiRuntimeSrcAllowlist": [
+    "src/codex-speed.ts",
+    "src/continuation-notice.ts",
+    "src/document-links.ts",
+    "src/effort.ts",
+    "src/lane-availability.ts",
+    "src/lane-view.ts",
+    "src/model-catalog-helpers.ts",
+    "src/progress-order.ts",
+    "src/public-progress.ts",
+    "src/server-i18n-schema.ts",
+    "src/task-limits.ts",
+    "src/workspace-summary.ts"
+  ],
+  "rawSpawnAllowedFiles": [
+    "src/account-rpc.ts",
+    "src/claude-sdk.ts",
+    "src/codex.ts",
+    "src/gemini-cli-catalog.ts",
+    "src/gemini.ts",
+    "src/live-model-catalog.ts",
+    "src/process-lifecycle.ts",
+    "src/quota-refresh.ts",
+    "src/sidecar-audit.ts",
+    "src/worker-pool-exec.ts",
+    "src/worker-pool-git.ts"
+  ],
+  "knownRuntimeCycles": [
+    [
+      "src/checks-v1.ts",
+      "src/config.ts",
+      "src/storage-routing.ts",
+      "src/worker-pool-defaults.ts",
+      "src/worker-pool-schema.ts"
+    ],
+    [
+      "src/harness-history/pagination.ts",
+      "src/harness-history/repository.ts",
+      "src/harness-workflow/native-record-projection.ts"
+    ],
+    [
+      "src/harness-workflow/artifact-read.ts",
+      "src/harness-workflow/canonical-search.ts",
+      "src/harness-workflow/conversation-history-view.ts",
+      "src/search-index.ts",
+      "src/workspace-insights.ts"
+    ],
+    [
+      "src/manual-self-continue.ts",
+      "src/task-disposition.ts"
+    ],
+    [
+      "src/native-archive-storage.ts",
+      "src/storage-codec.ts"
+    ],
+    [
+      "ui/current-session-state.ts",
+      "ui/lane-status-view.ts"
+    ]
+  ]
+}

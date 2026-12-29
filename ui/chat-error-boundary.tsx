@@ -22,26 +22,26 @@ interface ChatErrorBoundaryState {
  * so an unexpected render failure in one pane never whitescreens the workspace.
  */
 export class ChatErrorBoundary extends React.Component<ChatErrorBoundaryProps, ChatErrorBoundaryState> {
-  state: ChatErrorBoundaryState = {hasError: false, message: ''};
+  override state: ChatErrorBoundaryState = {hasError: false, message: ''};
 
   static getDerivedStateFromError(error: unknown): ChatErrorBoundaryState {
     const msg = error instanceof Error ? error.message : String(error || getActiveI18n().t('errBoundary.unknown'));
     return {hasError: true, message: msg};
   }
 
-  componentDidCatch(error: unknown) {
+  override componentDidCatch(error: unknown) {
     try {
       console.error(`[ChatErrorBoundary:${this.props.paneLabel}]`, error);
     } catch {}
   }
 
-  componentDidUpdate(prevProps: ChatErrorBoundaryProps) {
+  override componentDidUpdate(prevProps: ChatErrorBoundaryProps) {
     if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
       this.setState({hasError: false, message: ''});
     }
   }
 
-  render() {
+  override render() {
     if (this.state.hasError) {
       return (
         <section

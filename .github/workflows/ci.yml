@@ -37,6 +37,12 @@ jobs:
       - name: Public hygiene gate
         run: npm run check:public
 
+      - name: Helpers index gate
+        run: npm run check:helpers
+
+      - name: Code health gate
+        run: npm run check:health
+
       - name: Typecheck
         run: npm run typecheck
 

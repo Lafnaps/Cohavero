@@ -1,0 +1,701 @@
+{
+  "schemaVersion": 1,
+  "axes": [
+    {
+      "id": "engines",
+      "description": "Compare native history, binding changes, child teardown and account selection across engines.",
+      "entries": [
+        {
+          "id": "codex",
+          "files": [
+            "src/codex.ts",
+            "src/quota.ts",
+            "src/manager-account-ops.ts",
+            "src/native-session-verify.ts",
+            "src/switch-engine.ts",
+            "src/session-rotate.ts",
+            "src/config.ts",
+            "src/process-lifecycle.ts"
+          ],
+          "testFiles": [
+            "tests/switch-and-rotate-missing-session.test.ts",
+            "tests/g190-non-interactive-git-and-kill-tree.test.ts",
+            "tests/quota.test.ts"
+          ],
+          "policies": {
+            "native_session_verify": "required",
+            "switch_and_rotate": "required",
+            "non_interactive_git_and_teardown": "required",
+            "quota_or_profile_handling": "required"
+          },
+          "witnesses": {
+            "native_session_verify": {
+              "testFile": "tests/switch-and-rotate-missing-session.test.ts",
+              "match": "Codex saved session rejects"
+            },
+            "switch_and_rotate": {
+              "testFile": "tests/switch-and-rotate-missing-session.test.ts",
+              "match": "rotation recovers a missing file and preserves unstarted"
+            },
+            "non_interactive_git_and_teardown": {
+              "testFile": "tests/g190-non-interactive-git-and-kill-tree.test.ts",
+              "match": "CodexAgent fail defers callbacks.exit until confirmed OS exit"
+            },
+            "quota_or_profile_handling": {
+              "testFile": "tests/switch-and-rotate-missing-session.test.ts",
+              "match": "account selection stays local when Gemini profiles alias each other"
+            }
+          },
+          "notes": "Check compressed siblings and session identity before restoring a saved binding."
+        },
+        {
+          "id": "claude",
+          "files": [
+            "src/claude-sdk.ts",
+            "src/manager-account-ops.ts",
+            "src/native-session-verify.ts",
+            "src/switch-engine.ts",
+            "src/session-rotate.ts",
+            "src/config.ts",
+            "src/process-lifecycle.ts"
+          ],
+          "testFiles": [
+            "tests/claude-sdk-and-verify.test.ts",
+            "tests/switch-and-rotate-missing-session.test.ts",
+            "tests/g190-non-interactive-git-and-kill-tree.test.ts"
+          ],
+          "policies": {
+            "native_session_verify": "required",
+            "switch_and_rotate": "required",
+            "non_interactive_git_and_teardown": "required",
+            "quota_or_profile_handling": "required"
+          },
+          "witnesses": {
+            "native_session_verify": {
+              "testFile": "tests/claude-sdk-and-verify.test.ts",
+              "match": "Claude verification, recovery and SDK resume agree on"
+            },
+            "switch_and_rotate": {
+              "testFile": "tests/switch-and-rotate-missing-session.test.ts",
+              "match": "rotation recovers a missing file and preserves unstarted"
+            },
+            "non_interactive_git_and_teardown": {
+              "testFile": "tests/g190-non-interactive-git-and-kill-tree.test.ts",
+              "match": "ClaudeAgent spawnClaudeCodeProcess hook routes teardown through killProcessTree"
+            },
+            "quota_or_profile_handling": {
+              "testFile": "tests/switch-and-rotate-missing-session.test.ts",
+              "match": "account selection stays local when Gemini profiles alias each other"
+            }
+          },
+          "notes": "Cover both transcript layouts and the SDK child process hook."
+        },
+        {
+          "id": "gemini",
+          "files": [
+            "src/gemini.ts",
+            "src/gemini-profiles.ts",
+            "src/capacity.ts",
+            "src/native-session-verify.ts",
+            "src/switch-engine.ts",
+            "src/session-rotate.ts",
+            "src/config.ts",
+            "src/process-lifecycle.ts"
+          ],
+          "testFiles": [
+            "tests/switch-and-rotate-missing-session.test.ts",
+            "tests/switch-engine-gemini.test.ts",
+            "tests/g190-non-interactive-git-and-kill-tree.test.ts",
+            "tests/gemini-quota-capacity.test.ts"
+          ],
+          "policies": {
+            "native_session_verify": "required",
+            "switch_and_rotate": "required",
+            "non_interactive_git_and_teardown": "required",
+            "quota_or_profile_handling": "required"
+          },
+          "witnesses": {
+            "native_session_verify": {
+              "testFile": "tests/switch-and-rotate-missing-session.test.ts",
+              "match": "Gemini database validation rejects"
+            },
+            "switch_and_rotate": {
+              "testFile": "tests/switch-engine-gemini.test.ts",
+              "match": "executeSwitchEngine to Gemini normalizes CLI variant"
+            },
+            "non_interactive_git_and_teardown": {
+              "testFile": "tests/g190-non-interactive-git-and-kill-tree.test.ts",
+              "match": "GeminiAgent close terminates an unresponsive peer and its detached grandchild on Windows"
+            },
+            "quota_or_profile_handling": {
+              "testFile": "tests/gemini-quota-capacity.test.ts",
+              "match": "geminiBucketForModel and relevantWindows isolate Gemini vs 3p buckets"
+            }
+          },
+          "notes": "Recheck the profile root at commit and keep model buckets separate."
+        }
+      ]
+    },
+    {
+      "id": "locales",
+      "description": "Check i18n catalog keys, server parameters and direction in each supported locale.",
+      "entries": [
+        {
+          "id": "en",
+          "files": [
+            "ui/i18n/locales/en/core.ts",
+            "ui/i18n/locales/en/dialogs.ts",
+            "ui/i18n/locales/en/extras.ts",
+            "ui/i18n/locales/en/panels.ts",
+            "ui/i18n/locales/en/secondary.ts",
+            "ui/i18n/server-locales/en.ts",
+            "ui/i18n/help-locales/en.ts",
+            "ui/i18n/index.ts",
+            "ui/i18n/registry.ts",
+            "src/server-i18n-schema.ts"
+          ],
+          "testFiles": [
+            "tests/i18n-integrity.test.ts",
+            "tests/server-i18n.test.ts",
+            "tests/worker-and-peer-collapse.test.ts",
+            "tests/help-i18n.test.ts"
+          ],
+          "policies": {
+            "core_catalog_parity": "required",
+            "server_locale_parity": "required",
+            "rtl_or_layout": "required"
+          },
+          "witnesses": {
+            "core_catalog_parity": {
+              "testFile": "tests/i18n-integrity.test.ts",
+              "match": "i18n catalogs have 100% key parity, matching placeholders, and complete CLDR plural categories"
+            },
+            "server_locale_parity": {
+              "testFile": "tests/server-i18n.test.ts",
+              "match": "schema, placeholders, actual core engine and plural categories"
+            },
+            "rtl_or_layout": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "{locale: 'en' as const, dir: 'ltr', viewport:"
+            }
+          },
+          "notes": "English defines the reference keys and default LTR copy."
+        },
+        {
+          "id": "ru",
+          "files": [
+            "ui/i18n/locales/ru/core.ts",
+            "ui/i18n/locales/ru/dialogs.ts",
+            "ui/i18n/locales/ru/extras.ts",
+            "ui/i18n/locales/ru/panels.ts",
+            "ui/i18n/locales/ru/secondary.ts",
+            "ui/i18n/server-locales/ru.ts",
+            "ui/i18n/help-locales/ru.ts",
+            "ui/i18n/index.ts",
+            "ui/i18n/registry.ts",
+            "src/server-i18n-schema.ts"
+          ],
+          "testFiles": [
+            "tests/i18n-integrity.test.ts",
+            "tests/server-i18n.test.ts",
+            "tests/worker-and-peer-collapse.test.ts",
+            "tests/help-i18n.test.ts"
+          ],
+          "policies": {
+            "core_catalog_parity": "required",
+            "server_locale_parity": "required",
+            "rtl_or_layout": "required"
+          },
+          "witnesses": {
+            "core_catalog_parity": {
+              "testFile": "tests/i18n-integrity.test.ts",
+              "match": "i18n catalogs have 100% key parity, matching placeholders, and complete CLDR plural categories"
+            },
+            "server_locale_parity": {
+              "testFile": "tests/server-i18n.test.ts",
+              "match": "schema, placeholders, actual core engine and plural categories"
+            },
+            "rtl_or_layout": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "{locale: 'ru' as const, dir: 'ltr', viewport:"
+            }
+          },
+          "notes": "Check plural forms and longer labels on the desktop layout."
+        },
+        {
+          "id": "ar",
+          "files": [
+            "ui/i18n/locales/ar/core.ts",
+            "ui/i18n/locales/ar/dialogs.ts",
+            "ui/i18n/locales/ar/extras.ts",
+            "ui/i18n/locales/ar/panels.ts",
+            "ui/i18n/locales/ar/secondary.ts",
+            "ui/i18n/server-locales/ar.ts",
+            "ui/i18n/help-locales/ar.ts",
+            "ui/i18n/index.ts",
+            "ui/i18n/registry.ts",
+            "src/server-i18n-schema.ts"
+          ],
+          "testFiles": [
+            "tests/i18n-integrity.test.ts",
+            "tests/server-i18n.test.ts",
+            "tests/worker-and-peer-collapse.test.ts",
+            "tests/help-i18n.test.ts"
+          ],
+          "policies": {
+            "core_catalog_parity": "required",
+            "server_locale_parity": "required",
+            "rtl_or_layout": "required"
+          },
+          "witnesses": {
+            "core_catalog_parity": {
+              "testFile": "tests/i18n-integrity.test.ts",
+              "match": "i18n catalogs have 100% key parity, matching placeholders, and complete CLDR plural categories"
+            },
+            "server_locale_parity": {
+              "testFile": "tests/server-i18n.test.ts",
+              "match": "schema, placeholders, actual core engine and plural categories"
+            },
+            "rtl_or_layout": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "{locale: 'ar' as const, dir: 'rtl', viewport:"
+            }
+          },
+          "notes": "Exercise RTL borders and wrapping at mobile width."
+        },
+        {
+          "id": "zh-CN",
+          "files": [
+            "ui/i18n/locales/zh-CN/core.ts",
+            "ui/i18n/locales/zh-CN/dialogs.ts",
+            "ui/i18n/locales/zh-CN/extras.ts",
+            "ui/i18n/locales/zh-CN/panels.ts",
+            "ui/i18n/locales/zh-CN/secondary.ts",
+            "ui/i18n/server-locales/zh-CN.ts",
+            "ui/i18n/help-locales/zh-CN.ts",
+            "ui/i18n/index.ts",
+            "ui/i18n/registry.ts",
+            "src/server-i18n-schema.ts"
+          ],
+          "testFiles": [
+            "tests/i18n-integrity.test.ts",
+            "tests/server-i18n.test.ts",
+            "tests/worker-and-peer-collapse.test.ts",
+            "tests/help-i18n.test.ts"
+          ],
+          "policies": {
+            "core_catalog_parity": "required",
+            "server_locale_parity": "required",
+            "rtl_or_layout": "required"
+          },
+          "witnesses": {
+            "core_catalog_parity": {
+              "testFile": "tests/i18n-integrity.test.ts",
+              "match": "i18n catalogs have 100% key parity, matching placeholders, and complete CLDR plural categories"
+            },
+            "server_locale_parity": {
+              "testFile": "tests/server-i18n.test.ts",
+              "match": "schema, placeholders, actual core engine and plural categories"
+            },
+            "rtl_or_layout": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "{locale: 'zh-CN' as const, dir: 'ltr', viewport:"
+            }
+          },
+          "notes": "Check narrow LTR wrapping and single-category plurals."
+        }
+      ]
+    },
+    {
+      "id": "ui_message_surfaces",
+      "description": "Compare message content, controls, collapse and viewport geometry wherever messages appear.",
+      "entries": [
+        {
+          "id": "primary_chat",
+          "files": [
+            "ui/main.tsx",
+            "ui/active-request-bar.tsx",
+            "ui/chat-message-item.tsx",
+            "ui/system-message.tsx",
+            "ui/chat-composer.tsx"
+          ],
+          "testFiles": [
+            "tests/worker-and-peer-collapse.test.ts",
+            "tests/ui-tasks-queue-components.test.ts"
+          ],
+          "policies": {
+            "message_rendering": "required",
+            "controls_and_collapse": "required",
+            "mobile_or_rtl_geometry": "required"
+          },
+          "witnesses": {
+            "message_rendering": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "Peer messages collapse to 3-line SystemMessage cards across all 4 locales"
+            },
+            "controls_and_collapse": {
+              "testFile": "tests/ui-tasks-queue-components.test.ts",
+              "match": "ActiveRequestBar uses centered inline SVG chevrons"
+            },
+            "mobile_or_rtl_geometry": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "peer cards match 3-line SystemMessage layout across LTR/RTL and mobile"
+            }
+          },
+          "notes": "Review the main list, active request and shared peer card together."
+        },
+        {
+          "id": "split_pane",
+          "files": [
+            "ui/split-pane.tsx",
+            "ui/split-pane-toolbar.tsx",
+            "ui/chat-message-item.tsx",
+            "ui/system-message.tsx",
+            "ui/chat-composer.tsx"
+          ],
+          "testFiles": [
+            "tests/seq105-architecture-simplification.test.ts",
+            "tests/seq117-wave-b-ui-session-and-composer.test.ts",
+            "tests/mobile-viewport-layout.test.ts"
+          ],
+          "policies": {
+            "message_rendering": "required",
+            "controls_and_collapse": "required",
+            "mobile_or_rtl_geometry": "required"
+          },
+          "witnesses": {
+            "message_rendering": {
+              "testFile": "tests/seq105-architecture-simplification.test.ts",
+              "match": "Primary and SplitPane share unified composer, message item, pending inputs, and instanceId sync"
+            },
+            "controls_and_collapse": {
+              "testFile": "tests/seq117-wave-b-ui-session-and-composer.test.ts",
+              "match": "SplitPane drops \"1 step\" and mounts WorkElapsed"
+            },
+            "mobile_or_rtl_geometry": {
+              "testFile": "tests/mobile-viewport-layout.test.ts",
+              "match": "assert.match(splitPaneTsx, /className=\"composer-aux-stack\"/)"
+            }
+          },
+          "notes": "Keep compact controls aligned with the primary composer in short viewports."
+        },
+        {
+          "id": "native_messages",
+          "files": [
+            "ui/native-messages.tsx",
+            "ui/native-messages.css",
+            "ui/system-message.tsx",
+            "ui/system-message.css"
+          ],
+          "testFiles": [
+            "tests/worker-and-peer-collapse.test.ts"
+          ],
+          "policies": {
+            "message_rendering": "required",
+            "controls_and_collapse": "required",
+            "mobile_or_rtl_geometry": "required"
+          },
+          "witnesses": {
+            "message_rendering": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "native peer image must not duplicate"
+            },
+            "controls_and_collapse": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "NativeMessages collapses peer"
+            },
+            "mobile_or_rtl_geometry": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "peer cards match 3-line SystemMessage layout across LTR/RTL and mobile"
+            }
+          },
+          "notes": "Native SSR checks content and collapse. Browser geometry covers the shared SystemMessage card."
+        },
+        {
+          "id": "mobile_viewport",
+          "files": [
+            "ui/viewport.ts",
+            "ui/theme.css",
+            "ui/base.css",
+            "ui/system-message.css",
+            "ui/active-request-bar.css"
+          ],
+          "testFiles": [
+            "tests/worker-and-peer-collapse.test.ts",
+            "tests/mobile-viewport-layout.test.ts"
+          ],
+          "policies": {
+            "message_rendering": "required",
+            "controls_and_collapse": "required",
+            "mobile_or_rtl_geometry": "required"
+          },
+          "witnesses": {
+            "message_rendering": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "peer cards match 3-line SystemMessage layout across LTR/RTL and mobile"
+            },
+            "controls_and_collapse": {
+              "testFile": "tests/worker-and-peer-collapse.test.ts",
+              "match": "zero horizontal overflow while expanded"
+            },
+            "mobile_or_rtl_geometry": {
+              "testFile": "tests/mobile-viewport-layout.test.ts",
+              "match": "resolveViewportUpdate and mountVisibleViewport preserve insets across partial keyboard changes"
+            }
+          },
+          "notes": "Check keyboard, rotation and expansion in narrow layouts."
+        }
+      ]
+    },
+    {
+      "id": "http_and_documents",
+      "description": "Review HTTP security, protected paths, redaction and caching from ingress through downloads and reports.",
+      "entries": [
+        {
+          "id": "manager_api",
+          "files": [
+            "src/manager.ts",
+            "src/http-security.ts",
+            "src/manager-internal-routes.ts",
+            "src/manager-read-routes.ts",
+            "src/http.ts"
+          ],
+          "testFiles": [
+            "tests/seq118-security-and-busy-hardening.test.ts",
+            "tests/g121-model-picker.test.ts"
+          ],
+          "policies": {
+            "security_headers_or_origin": "required",
+            "protected_paths_and_redaction": "required",
+            "no_store_or_cache_contract": "required"
+          },
+          "witnesses": {
+            "security_headers_or_origin": {
+              "testFile": "tests/seq118-security-and-busy-hardening.test.ts",
+              "match": "http-security Host/Origin/trustProxy/TLS/hop-by-hop/CSRF/token unit matrix"
+            },
+            "protected_paths_and_redaction": {
+              "testFile": "tests/seq118-security-and-busy-hardening.test.ts",
+              "match": "assert.equal(outsidePub.status, 403"
+            },
+            "no_store_or_cache_contract": {
+              "testFile": "tests/g121-model-picker.test.ts",
+              "match": "real HTTP GET /api/model-catalog enforces Cache-Control: no-store"
+            }
+          },
+          "notes": "Guard direct access and reject publication outside project roots."
+        },
+        {
+          "id": "web_proxy",
+          "files": [
+            "src/web.ts",
+            "src/web-proxy.ts",
+            "src/http-security.ts"
+          ],
+          "testFiles": [
+            "tests/seq118-security-and-busy-hardening.test.ts",
+            "tests/seq113-phase2-simplification.test.ts"
+          ],
+          "policies": {
+            "security_headers_or_origin": "required",
+            "protected_paths_and_redaction": "required",
+            "no_store_or_cache_contract": "required"
+          },
+          "witnesses": {
+            "security_headers_or_origin": {
+              "testFile": "tests/seq118-security-and-busy-hardening.test.ts",
+              "match": "assert.equal(sameOriginApi.headers.get('x-frame-options'), 'DENY')"
+            },
+            "protected_paths_and_redaction": {
+              "testFile": "tests/seq118-security-and-busy-hardening.test.ts",
+              "match": "assert.equal(webProxiedHealth.status, 403)"
+            },
+            "no_store_or_cache_contract": {
+              "testFile": "tests/seq113-phase2-simplification.test.ts",
+              "match": "assert.equal(progRes.headers.get('cache-control'), 'no-store')"
+            }
+          },
+          "notes": "Strip hop-by-hop headers, block internal routes and preserve upstream cache policy."
+        },
+        {
+          "id": "document_reader",
+          "files": [
+            "src/document-reader.ts",
+            "src/document-links.ts",
+            "src/web.ts"
+          ],
+          "testFiles": [
+            "tests/web-only-runtime.test.ts",
+            "tests/document-links.test.ts"
+          ],
+          "policies": {
+            "security_headers_or_origin": "required",
+            "protected_paths_and_redaction": "required",
+            "no_store_or_cache_contract": "required"
+          },
+          "witnesses": {
+            "security_headers_or_origin": {
+              "testFile": "tests/web-only-runtime.test.ts",
+              "match": "response.headers.get('x-content-type-options'),'nosniff'"
+            },
+            "protected_paths_and_redaction": {
+              "testFile": "tests/document-links.test.ts",
+              "match": "download metadata and open enforce protected paths, staging isolation, root and file boundaries"
+            },
+            "no_store_or_cache_contract": {
+              "testFile": "tests/web-only-runtime.test.ts",
+              "match": "response.headers.get('cache-control'),'no-store'"
+            }
+          },
+          "notes": "Check GET and HEAD against the same physical path and descriptor restrictions."
+        },
+        {
+          "id": "checks_and_pitfalls",
+          "files": [
+            "src/checks-v1.ts",
+            "src/pitfalls-inbox.ts",
+            "src/manager-conversation-read-routes.ts",
+            "src/manager-workspace-routes.ts"
+          ],
+          "testFiles": [
+            "tests/seq118-security-and-busy-hardening.test.ts",
+            "tests/checks-v1-and-pitfalls-wiring.test.ts",
+            "tests/checks-v1.test.ts",
+            "tests/pitfalls-inbox.test.ts"
+          ],
+          "policies": {
+            "security_headers_or_origin": "required",
+            "protected_paths_and_redaction": "required",
+            "no_store_or_cache_contract": "required"
+          },
+          "witnesses": {
+            "security_headers_or_origin": {
+              "testFile": "tests/seq118-security-and-busy-hardening.test.ts",
+              "match": "live HTTP web.ts + manager.ts security gates"
+            },
+            "protected_paths_and_redaction": {
+              "testFile": "tests/checks-v1-and-pitfalls-wiring.test.ts",
+              "match": "protected identifiers and host paths fail closed across worker storage and every read surface"
+            },
+            "no_store_or_cache_contract": {
+              "testFile": "tests/checks-v1-and-pitfalls-wiring.test.ts",
+              "match": "assert.equal(checks.headers['Cache-Control'], 'no-store')"
+            }
+          },
+          "notes": "Routes inherit manager request checks. Screen producer text before storing or displaying it."
+        }
+      ]
+    },
+    {
+      "id": "workflow_and_isolation",
+      "description": "Review Stop, unknown delivery, transactional writes and worktree isolation at each mutation boundary.",
+      "entries": [
+        {
+          "id": "stop_and_noreplay",
+          "files": [
+            "src/lane-availability.ts",
+            "src/owner-stop-store.ts",
+            "src/dispatch-policy.ts",
+            "src/lane-action-guards.ts",
+            "src/owner-input.ts",
+            "src/delivery.ts",
+            "src/manager-dispatch-loop.ts"
+          ],
+          "testFiles": [
+            "tests/audit-g76-fixes.test.ts",
+            "tests/seq116-variant1-blocking-override.test.ts",
+            "tests/owner-input.test.ts",
+            "tests/manual-parent-wake.test.ts"
+          ],
+          "policies": {
+            "stop_and_unknown_guard": "required",
+            "cas_or_transaction_guard": "required",
+            "worktree_and_scope_guard": "not_applicable"
+          },
+          "witnesses": {
+            "stop_and_unknown_guard": {
+              "testFile": "tests/audit-g76-fixes.test.ts",
+              "match": "Stop + UNKNOWN preserves both stop and unknown facts"
+            },
+            "cas_or_transaction_guard": {
+              "testFile": "tests/seq116-variant1-blocking-override.test.ts",
+              "match": "ALWAYS wins inside cancel_and_send transaction"
+            }
+          },
+          "notes": "Do not replay uncertain sends. Lane admission owns no worktree."
+        },
+        {
+          "id": "sqlite_cas_and_busy",
+          "files": [
+            "src/store.ts",
+            "src/command-errors.ts",
+            "src/workspace-mail.ts",
+            "src/workflow/mail-lifecycle.ts",
+            "src/manager-workspace-routes.ts"
+          ],
+          "testFiles": [
+            "tests/web-only-runtime.test.ts",
+            "tests/seq118-security-and-busy-hardening.test.ts",
+            "tests/seq116-variant1-blocking-override.test.ts",
+            "tests/workspace-mail.test.ts"
+          ],
+          "policies": {
+            "stop_and_unknown_guard": "required",
+            "cas_or_transaction_guard": "required",
+            "worktree_and_scope_guard": "not_applicable"
+          },
+          "witnesses": {
+            "stop_and_unknown_guard": {
+              "testFile": "tests/web-only-runtime.test.ts",
+              "match": "writer contention holds queued input, repeated ticks and Stop/UNKNOWN do not send"
+            },
+            "cas_or_transaction_guard": {
+              "testFile": "tests/seq118-security-and-busy-hardening.test.ts",
+              "match": "BEGIN IMMEDIATE contention yields unified 503 SQLITE_BUSY"
+            }
+          },
+          "notes": "Keep conflicts distinct from uncertain delivery. Filesystem ownership belongs to the pool."
+        },
+        {
+          "id": "worker_pool_isolation",
+          "files": [
+            "src/worker-pool.ts",
+            "src/worker-pool-git.ts",
+            "src/worker-pool-links.ts",
+            "src/worker-pool-exec.ts",
+            "src/worker-pool-settings.ts",
+            "src/worker-pool-defaults.ts",
+            "src/worker-pool-scheduler.ts"
+          ],
+          "testFiles": [
+            "tests/worker-pool.test.ts",
+            "tests/checks-v1-and-pitfalls-wiring.test.ts",
+            "tests/worker-pool-ro-and-verify-hygiene.test.ts",
+            "tests/worker-pool-settings.test.ts",
+            "tests/worker-pool-defaults.test.ts"
+          ],
+          "policies": {
+            "stop_and_unknown_guard": "required",
+            "cas_or_transaction_guard": "required",
+            "worktree_and_scope_guard": "required"
+          },
+          "witnesses": {
+            "stop_and_unknown_guard": {
+              "testFile": "tests/worker-pool.test.ts",
+              "match": "owner Stop aborts running workers, revokes wakes, and prevents post-Stop wake admission"
+            },
+            "cas_or_transaction_guard": {
+              "testFile": "tests/checks-v1-and-pitfalls-wiring.test.ts",
+              "match": "a finalization retry rolls back then records the worker, checks and pitfalls exactly once"
+            },
+            "worktree_and_scope_guard": {
+              "testFile": "tests/worker-pool.test.ts",
+              "match": "parallel worktrees, enforces allowedPaths fail-closed"
+            }
+          },
+          "notes": "Check cancellation, finalization and linked dependency integrity before accepting changes."
+        }
+      ]
+    }
+  ]
+}

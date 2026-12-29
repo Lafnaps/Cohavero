@@ -5,11 +5,11 @@ class PanelErrorClass extends React.Component<
   { children: React.ReactNode; t: I18nContextValue['t'] },
   { failed: boolean }
 > {
-  state = { failed: false };
+  override state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
   }
-  render() {
+  override render() {
     if (!this.state.failed) return this.props.children;
     const { t } = this.props;
     return (

@@ -41,7 +41,7 @@ export function requestedTier(speed: CodexSpeed, catalog: SpeedCatalog): string 
 // Constructed only before turn/start is handed to the transport. Never infer
 // non-delivery from a native error, timeout or missing turn/start receipt.
 export class CodexTurnNotSubmitted extends Error {
-  readonly cause?: unknown;
+  override readonly cause?: unknown;
   readonly permanentPreSubmitRejection: boolean;
   readonly code?: string;
   readonly status?: number;

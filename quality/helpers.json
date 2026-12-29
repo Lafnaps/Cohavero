@@ -1,0 +1,643 @@
+{
+  "schemaVersion": 1,
+  "tokenBudget": 3500,
+  "helpers": [
+    {
+      "name": "validOwnerStop",
+      "symbol": "validOwnerStop",
+      "file": "src/lane-availability.ts",
+      "layer": "shared",
+      "topics": [
+        "stop",
+        "cas",
+        "workflow"
+      ],
+      "use": "Validate a persisted Stop record",
+      "invariant": "Consecutive revisions and matching action",
+      "exclude": "Binding the record to a lane"
+    },
+    {
+      "name": "classifyLaneStop",
+      "symbol": "classifyLaneStop",
+      "file": "src/lane-availability.ts",
+      "layer": "shared",
+      "topics": [
+        "stop",
+        "unknown",
+        "workflow"
+      ],
+      "use": "Project lane and project Stop together",
+      "invariant": "Bad bindings produce unknown eligibility",
+      "exclude": "Granting permission to dispatch"
+    },
+    {
+      "name": "ownerStopTransition",
+      "symbol": "ownerStopTransition",
+      "file": "src/lane-availability.ts",
+      "layer": "shared",
+      "topics": [
+        "stop",
+        "cas",
+        "workflow"
+      ],
+      "use": "Compute a Stop or resume transition",
+      "invariant": "Deduplicate operations and check expected revision",
+      "exclude": "Persisting without a transaction"
+    },
+    {
+      "name": "stripInvisibleUrlChars",
+      "symbol": "stripInvisibleUrlChars",
+      "file": "src/document-links.ts",
+      "layer": "shared",
+      "topics": [
+        "documents",
+        "security",
+        "links"
+      ],
+      "use": "Normalize a pasted URL",
+      "invariant": "Remove encoded and literal invisible marks",
+      "exclude": "Authorizing file access"
+    },
+    {
+      "name": "progressOrder",
+      "symbol": "progressOrder",
+      "file": "src/progress-order.ts",
+      "layer": "shared",
+      "topics": [
+        "progress",
+        "messages"
+      ],
+      "use": "Sort progress across feeds",
+      "invariant": "Break timestamp ties by order then ID",
+      "exclude": "Checking turn ownership"
+    },
+    {
+      "name": "progressRequestTurn",
+      "symbol": "progressRequestTurn",
+      "file": "src/public-progress.ts",
+      "layer": "shared",
+      "topics": [
+        "progress",
+        "messages"
+      ],
+      "use": "Find the parent request turn",
+      "invariant": "Conflicting scopes yield no turn",
+      "exclude": "Guessing from adjacent rows"
+    },
+    {
+      "name": "readServerMessage",
+      "symbol": "readServerMessage",
+      "file": "src/server-i18n-schema.ts",
+      "layer": "shared",
+      "topics": [
+        "i18n",
+        "security",
+        "errors"
+      ],
+      "use": "Read a localized wire message",
+      "invariant": "Validate descriptors for the selected channel",
+      "exclude": "Displaying arbitrary server keys"
+    },
+    {
+      "name": "Owner message predicate",
+      "symbol": "ownerInput",
+      "file": "src/dispatch-policy.ts",
+      "layer": "core",
+      "topics": [
+        "workflow",
+        "dispatch",
+        "admission"
+      ],
+      "use": "Identify owner-authored input",
+      "invariant": "Exclude synthetic and delegated dispatch",
+      "exclude": "Validating an HTTP payload"
+    },
+    {
+      "name": "deliveryMode",
+      "symbol": "deliveryMode",
+      "file": "src/delivery.ts",
+      "layer": "core",
+      "topics": [
+        "workflow",
+        "delivery",
+        "queue"
+      ],
+      "use": "Normalize delivery aliases",
+      "invariant": "Reject unknown modes before enqueue",
+      "exclude": "Choosing whether a lane can run"
+    },
+    {
+      "name": "isUncertainDeliveryError",
+      "symbol": "isUncertainDeliveryError",
+      "file": "src/command-errors.ts",
+      "layer": "core",
+      "topics": [
+        "unknown",
+        "noreplay",
+        "delivery",
+        "errors"
+      ],
+      "use": "Detect unknown delivery",
+      "invariant": "Inspect own data fields only",
+      "exclude": "Automatic retry after a possible send"
+    },
+    {
+      "name": "tryAttachmentOrBusyRejection",
+      "symbol": "tryAttachmentOrBusyRejection",
+      "file": "src/command-errors.ts",
+      "layer": "core",
+      "topics": [
+        "sqlite",
+        "busy",
+        "attachments",
+        "errors"
+      ],
+      "use": "Map attachment and SQLite errors",
+      "invariant": "Preserve typed rejections and handle null",
+      "exclude": "Masking unrelated errors"
+    },
+    {
+      "name": "evaluateLaneAction",
+      "symbol": "evaluateLaneAction",
+      "file": "src/lane-action-guards.ts",
+      "layer": "core",
+      "topics": [
+        "workflow",
+        "stop",
+        "guards"
+      ],
+      "use": "Project available lane actions",
+      "invariant": "Use one decision for UI and routes",
+      "exclude": "Treating a stale projection as authority"
+    },
+    {
+      "name": "assertLaneActionAllowed",
+      "symbol": "assertLaneActionAllowed",
+      "file": "src/lane-action-guards.ts",
+      "layer": "core",
+      "topics": [
+        "workflow",
+        "stop",
+        "guards",
+        "cas"
+      ],
+      "use": "Enforce an action before mutation",
+      "invariant": "Recheck with a current snapshot",
+      "exclude": "Skipping transactional guards"
+    },
+    {
+      "name": "parseChecksV1Payload",
+      "symbol": "parseChecksV1Payload",
+      "file": "src/checks-v1.ts",
+      "layer": "core",
+      "topics": [
+        "checks",
+        "security",
+        "revision"
+      ],
+      "use": "Validate producer JSON and revisions",
+      "invariant": "Bound input and require evidence for verified HEAD",
+      "exclude": "Trusting producer success alone"
+    },
+    {
+      "name": "resolveInheritedWorkerConfig",
+      "symbol": "resolveInheritedWorkerConfig",
+      "file": "src/worker-pool-defaults.ts",
+      "layer": "core",
+      "topics": [
+        "workers",
+        "defaults",
+        "isolation"
+      ],
+      "use": "Merge scoped worker defaults",
+      "invariant": "Retain the source of each resolved setting",
+      "exclude": "Reading live scheduling capacity"
+    },
+    {
+      "name": "validateWorkerEnvMap",
+      "symbol": "validateWorkerEnvMap",
+      "file": "src/worker-pool-defaults.ts",
+      "layer": "core",
+      "topics": [
+        "workers",
+        "security",
+        "env"
+      ],
+      "use": "Validate worker environment overrides",
+      "invariant": "Reject forbidden keys and case collisions",
+      "exclude": "Passing the full host environment"
+    },
+    {
+      "name": "containsSensitiveText",
+      "symbol": "containsSensitiveText",
+      "file": "src/worker-context-input.ts",
+      "layer": "core",
+      "topics": [
+        "workers",
+        "security",
+        "redaction"
+      ],
+      "use": "Screen worker context before delivery",
+      "invariant": "Check the full text before truncating",
+      "exclude": "Rewriting text for display"
+    },
+    {
+      "name": "redactAuditSecrets",
+      "symbol": "redactAuditSecrets",
+      "file": "src/sidecar-audit-schema.ts",
+      "layer": "core",
+      "topics": [
+        "audit",
+        "security",
+        "redaction"
+      ],
+      "use": "Mask known secrets in audit prose",
+      "invariant": "Replace recognized credential patterns",
+      "exclude": "Certifying arbitrary text as safe"
+    },
+    {
+      "name": "chooseProfile",
+      "symbol": "chooseProfile",
+      "file": "src/quota.ts",
+      "layer": "core",
+      "topics": [
+        "quota",
+        "profiles",
+        "engines"
+      ],
+      "use": "Choose within a profile pool",
+      "invariant": "Exclude auth and model failures",
+      "exclude": "Changing the owner's pool"
+    },
+    {
+      "name": "applyNonInteractiveGitEnv",
+      "symbol": "applyNonInteractiveGitEnv",
+      "file": "src/config.ts",
+      "layer": "adapter",
+      "topics": [
+        "process",
+        "git",
+        "workers"
+      ],
+      "use": "Prepare a child environment for Git",
+      "invariant": "Normalize prompt controls on a private copy",
+      "exclude": "Mutating the parent environment"
+    },
+    {
+      "name": "killProcessTree",
+      "symbol": "killProcessTree",
+      "file": "src/process-lifecycle.ts",
+      "layer": "adapter",
+      "topics": [
+        "process",
+        "teardown",
+        "workers"
+      ],
+      "use": "Terminate a child and its descendants",
+      "invariant": "Preserve process identity checks",
+      "exclude": "Signalling an unverified PID"
+    },
+    {
+      "name": "guardPostExitPipeClose",
+      "symbol": "guardPostExitPipeClose",
+      "file": "src/process-lifecycle.ts",
+      "layer": "adapter",
+      "topics": [
+        "process",
+        "teardown",
+        "pipes"
+      ],
+      "use": "Bound draining inherited pipes",
+      "invariant": "Wait for exit before forcing pipe cleanup",
+      "exclude": "Replacing a running process timeout"
+    },
+    {
+      "name": "verifySavedNativeSessionAsync",
+      "symbol": "verifySavedNativeSessionAsync",
+      "file": "src/native-session-verify.ts",
+      "layer": "adapter",
+      "topics": [
+        "engines",
+        "session",
+        "switch",
+        "rotate"
+      ],
+      "use": "Verify saved native history",
+      "invariant": "Recheck identity after reading data",
+      "exclude": "Assuming existence proves validity"
+    },
+    {
+      "name": "recheckVerifiedReceiptSync",
+      "symbol": "recheckVerifiedReceiptSync",
+      "file": "src/native-session-verify.ts",
+      "layer": "adapter",
+      "topics": [
+        "engines",
+        "session",
+        "switch",
+        "rotate",
+        "cas"
+      ],
+      "use": "Revalidate a receipt at commit",
+      "invariant": "Reject changed files or profile binding",
+      "exclude": "Initial content verification"
+    },
+    {
+      "name": "confirmedMissing",
+      "symbol": "confirmedMissing",
+      "file": "src/native-session-verify.ts",
+      "layer": "adapter",
+      "topics": [
+        "engines",
+        "session",
+        "rotate",
+        "recovery"
+      ],
+      "use": "Gate missing-history recovery",
+      "invariant": "Only explicit missing evidence qualifies",
+      "exclude": "Invalid or ambiguous history"
+    },
+    {
+      "name": "assertNoReparseInChain",
+      "symbol": "assertNoReparseInChain",
+      "file": "src/storage-routing.ts",
+      "layer": "adapter",
+      "topics": [
+        "security",
+        "storage",
+        "paths"
+      ],
+      "use": "Check storage ancestors",
+      "invariant": "Reject links along the inspected chain",
+      "exclude": "Proving containment by itself"
+    },
+    {
+      "name": "isProtectedPath",
+      "symbol": "isProtectedPath",
+      "file": "src/document-reader.ts",
+      "layer": "adapter",
+      "topics": [
+        "security",
+        "documents",
+        "paths"
+      ],
+      "use": "Screen segments and sensitive filenames",
+      "invariant": "Apply protected-name rules before disclosure",
+      "exclude": "Resolving symlinks or authorizing reads"
+    },
+    {
+      "name": "safeProjectFile",
+      "symbol": "safeProjectFile",
+      "file": "src/document-reader.ts",
+      "layer": "adapter",
+      "topics": [
+        "security",
+        "documents",
+        "paths"
+      ],
+      "use": "Resolve a project-relative file",
+      "invariant": "Enforce physical boundaries and protected paths",
+      "exclude": "Opening arbitrary absolute targets"
+    },
+    {
+      "name": "openDocumentDownload",
+      "symbol": "openDocumentDownload",
+      "file": "src/document-reader.ts",
+      "layer": "adapter",
+      "topics": [
+        "security",
+        "documents",
+        "download"
+      ],
+      "use": "Open a bounded document for download",
+      "invariant": "Use the checked descriptor and close it",
+      "exclude": "Reopening by the supplied path"
+    },
+    {
+      "name": "readChecksV1ReportFile",
+      "symbol": "readChecksV1ReportFile",
+      "file": "src/checks-v1.ts",
+      "layer": "adapter",
+      "topics": [
+        "checks",
+        "security",
+        "workers"
+      ],
+      "use": "Read a verification report from disk",
+      "invariant": "Reject links and bound descriptor reads",
+      "exclude": "Treating a missing report as a pass"
+    },
+    {
+      "name": "inspectWorktreeChanges",
+      "symbol": "inspectWorktreeChanges",
+      "file": "src/worker-pool-git.ts",
+      "layer": "adapter",
+      "topics": [
+        "workers",
+        "isolation",
+        "git",
+        "allowedpaths"
+      ],
+      "use": "Check tracked and untracked changes",
+      "invariant": "Report scope violations and escaping links",
+      "exclude": "Approving a batch with missing scope"
+    },
+    {
+      "name": "applyWorkerPoolSettingsUpdate",
+      "symbol": "applyWorkerPoolSettingsUpdate",
+      "file": "src/worker-pool-settings.ts",
+      "layer": "adapter",
+      "topics": [
+        "workers",
+        "settings",
+        "cas",
+        "quota"
+      ],
+      "use": "Commit worker settings",
+      "invariant": "Check the configuration revision under lock",
+      "exclude": "Overwriting a concurrent update"
+    },
+    {
+      "name": "isLaneEffectivelyStopped",
+      "symbol": "isLaneEffectivelyStopped",
+      "file": "src/owner-stop-store.ts",
+      "layer": "adapter",
+      "topics": [
+        "stop",
+        "workflow",
+        "sqlite"
+      ],
+      "use": "Read effective Stop from lane and project",
+      "invariant": "Include release and owner pause",
+      "exclude": "Clearing UNKNOWN or admitting a turn"
+    },
+    {
+      "name": "parseWorkRow",
+      "symbol": "parseWorkRow",
+      "file": "src/workflow/work-row.ts",
+      "layer": "adapter",
+      "topics": [
+        "sqlite",
+        "workflow",
+        "mail"
+      ],
+      "use": "Hydrate workspace work",
+      "invariant": "SQL status overrides legacy JSON",
+      "exclude": "Taking status from serialized data"
+    },
+    {
+      "name": "Owner request parser",
+      "symbol": "ownerInput",
+      "file": "src/owner-input.ts",
+      "layer": "route",
+      "topics": [
+        "http",
+        "delivery",
+        "validation"
+      ],
+      "use": "Validate an owner message payload",
+      "invariant": "Check ID, text, attachments and overrides",
+      "exclude": "Determining whether a turn may run"
+    },
+    {
+      "name": "checkManagerRequestSecurity",
+      "symbol": "checkManagerRequestSecurity",
+      "file": "src/http-security.ts",
+      "layer": "route",
+      "topics": [
+        "security",
+        "http",
+        "manager"
+      ],
+      "use": "Guard direct manager requests",
+      "invariant": "Enforce the loopback boundary",
+      "exclude": "Public web entry points"
+    },
+    {
+      "name": "checkWebRequestSecurity",
+      "symbol": "checkWebRequestSecurity",
+      "file": "src/http-security.ts",
+      "layer": "route",
+      "topics": [
+        "security",
+        "http",
+        "proxy"
+      ],
+      "use": "Gate web requests",
+      "invariant": "Validate host, origin and proxy trust",
+      "exclude": "Trusting forwarded headers by default"
+    },
+    {
+      "name": "stripHopByHopHeaders",
+      "symbol": "stripHopByHopHeaders",
+      "file": "src/http-security.ts",
+      "layer": "route",
+      "topics": [
+        "security",
+        "http",
+        "proxy"
+      ],
+      "use": "Filter proxy headers",
+      "invariant": "Include names nominated by Connection",
+      "exclude": "Blindly forwarding upstream headers"
+    },
+    {
+      "name": "webSecurityHeaders",
+      "symbol": "webSecurityHeaders",
+      "file": "src/http-security.ts",
+      "layer": "route",
+      "topics": [
+        "security",
+        "http",
+        "csp"
+      ],
+      "use": "Build response protections",
+      "invariant": "Select policy by HTML and TLS context",
+      "exclude": "Replacing download sandbox headers"
+    },
+    {
+      "name": "browserStorage",
+      "symbol": "browserStorage",
+      "file": "ui/local-store.ts",
+      "layer": "ui",
+      "topics": [
+        "storage",
+        "drafts",
+        "browser"
+      ],
+      "use": "Persist UI state through LocalStore",
+      "invariant": "Handle unavailable storage and warn on failure",
+      "exclude": "Assuming cached writes are durable"
+    },
+    {
+      "name": "useI18n",
+      "symbol": "useI18n",
+      "file": "ui/i18n/index.ts",
+      "layer": "ui",
+      "topics": [
+        "i18n",
+        "locales",
+        "rtl"
+      ],
+      "use": "Translate within React components",
+      "invariant": "Read the active locale from context",
+      "exclude": "Calling hooks in plain functions"
+    },
+    {
+      "name": "resolveViewportUpdate",
+      "symbol": "resolveViewportUpdate",
+      "file": "ui/viewport.ts",
+      "layer": "ui",
+      "topics": [
+        "mobile",
+        "viewport",
+        "layout"
+      ],
+      "use": "Compute viewport changes",
+      "invariant": "Account for zoom and keyboard insets",
+      "exclude": "Writing styles during render"
+    },
+    {
+      "name": "ExecutionClock",
+      "symbol": "ExecutionClock",
+      "file": "ui/execution-clock.ts",
+      "layer": "ui",
+      "topics": [
+        "time",
+        "execution",
+        "timer"
+      ],
+      "use": "Share elapsed time across controls",
+      "invariant": "Advance server time using a monotonic sample",
+      "exclude": "Inferring a missing start time"
+    },
+    {
+      "name": "SystemMessage",
+      "symbol": "SystemMessage",
+      "file": "ui/system-message.tsx",
+      "layer": "ui",
+      "topics": [
+        "messages",
+        "collapse",
+        "chat"
+      ],
+      "use": "Render collapsible service and peer messages",
+      "invariant": "Keep long bodies out of the collapsed DOM",
+      "exclude": "Rendering owner messages as service text"
+    },
+    {
+      "name": "partitionPendingItems",
+      "symbol": "partitionPendingItems",
+      "file": "ui/active-request-bar.tsx",
+      "layer": "ui",
+      "topics": [
+        "messages",
+        "queue",
+        "controls"
+      ],
+      "use": "Separate owner and system items",
+      "invariant": "Use explicit ownership or direct user origin",
+      "exclude": "Classifying by visible author labels"
+    }
+  ]
+}
