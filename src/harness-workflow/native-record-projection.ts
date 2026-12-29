@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
-import {canonical,type HistoryRepository} from '../harness-history/repository.ts';
+import {canonical} from '../harness-history/canonical.ts';
+import type {HistoryRepository} from '../harness-history/repository.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import type {Ref} from '../harness-history/types.ts';
 

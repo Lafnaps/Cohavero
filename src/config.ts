@@ -16,7 +16,7 @@ import {
   MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
   DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
-} from './worker-pool-schema.ts';
+} from './worker-pool-constants.ts';
 import {
   validateProjectDefaultsMap,
   validateWorkerScopedDefaults,

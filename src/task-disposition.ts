@@ -10,7 +10,7 @@ import type {Work, WorkspaceMail} from './workspace-mail.ts';
 import type {ContinuationMode, Conversation, Message, SettingsIdentity} from './types.ts';
 import type {UserTaskInspection} from './owner-task-list.ts';
 import {nextQueued} from './delivery.ts';
-import {latestOwnerInstructionId} from './manual-self-continue.ts';
+import {latestOwnerInstructionId} from './owner-instruction.ts';
 import {settingsIdentity} from './execution-settings.ts';
 import {buildMissingReportDetails, type GeminiApiErrorInfo, type GeminiApiErrorKind} from './gemini-api-error.ts';
 import {resolveMessageOriginCode, SYSTEM_SENDER_TASK} from './system-facts.ts';

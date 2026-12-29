@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import type { Ref, Message, MessageVersion, SourceOccurrence, ReplyLink, Observation,
   ProjectProjection, Conversation, Scope, HistoryPage, ObservationPage } from './types.ts';
+import {canonical,fail} from './canonical.ts';
 import {keysetPage,type PageOptions} from './pagination.ts';
 import {installNativeIdentity,logicalIdentity,logicalIdentities,logicalIdentityRefKey} from './native-identity.ts';
 import {installStorageReferenceRevision, bumpStorageReferenceRevision} from '../storage-reference-revision.ts';
@@ -10,21 +11,8 @@ import {installNativeArchives} from './native-archive-registry.ts';
 import {installNativeEventProjection} from '../harness-workflow/native-record-projection.ts';
 import {readColdItem,queryColdByAuxKey,queryColdByConversation,coldMaxOrigRowid,mainColdBinding,openBoundColdStore} from '../cold-history.ts';
 
+export {canonical,fail};
 export const CONTRACT_VERSION = '0.1.1' as const;
-export function fail(message: string, status = 409): never {
-  throw Object.assign(new Error(message), {status});
-}
-export function canonical(value: unknown): string {
-  function ordered(v: any): any {
-    if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
-    if (typeof v === 'number' && Number.isFinite(v)) return v;
-    if (Array.isArray(v)) return v.map(ordered);
-    if (v && typeof v === 'object' && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null))
-      return Object.fromEntries(Object.keys(v).sort().map(k => [k, ordered(v[k])]));
-    return fail('Non-JSON value in history payload', 400);
-  }
-  return JSON.stringify(ordered(value));
-}
 export function assertRef(ref: Ref): void {
   if (!ref || typeof ref.namespace !== 'string' || !ref.namespace || typeof ref.id !== 'string' || !ref.id ||
     ref.namespace.length > 2048 || ref.id.length > 8192) fail('Invalid history reference', 400);

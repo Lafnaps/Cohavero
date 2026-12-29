@@ -13,7 +13,7 @@ import {
   MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   isWslDistro,
   parseWorktreeLinkDirs,
-} from './worker-pool-schema.ts';
+} from './worker-pool-constants.ts';
 
 export type WorkerRole = 'code' | 'audit' | 'arch';
 export const WORKER_ROLES = ['code', 'audit', 'arch'] as const;

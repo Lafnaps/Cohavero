@@ -41,37 +41,5 @@
     "src/worker-pool-exec.ts",
     "src/worker-pool-git.ts"
   ],
-  "knownRuntimeCycles": [
-    [
-      "src/checks-v1.ts",
-      "src/config.ts",
-      "src/storage-routing.ts",
-      "src/worker-pool-defaults.ts",
-      "src/worker-pool-schema.ts"
-    ],
-    [
-      "src/harness-history/pagination.ts",
-      "src/harness-history/repository.ts",
-      "src/harness-workflow/native-record-projection.ts"
-    ],
-    [
-      "src/harness-workflow/artifact-read.ts",
-      "src/harness-workflow/canonical-search.ts",
-      "src/harness-workflow/conversation-history-view.ts",
-      "src/search-index.ts",
-      "src/workspace-insights.ts"
-    ],
-    [
-      "src/manual-self-continue.ts",
-      "src/task-disposition.ts"
-    ],
-    [
-      "src/native-archive-storage.ts",
-      "src/storage-codec.ts"
-    ],
-    [
-      "ui/current-session-state.ts",
-      "ui/lane-status-view.ts"
-    ]
-  ]
+  "knownRuntimeCycles": []
 }

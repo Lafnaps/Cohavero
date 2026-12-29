@@ -2,10 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Store } from "./store.ts";
 import type { WorkspaceMail } from "./workspace-mail.ts";
 import type { EntitySpec, Profile } from "./types.ts";
-import { SearchIndex, publicMessage, transcriptMessage } from "./search-index.ts";
+import { SearchIndex } from "./search-index.ts";
 import { UnreadTracker } from "./unread-tracker.ts";
 
-export { publicMessage, transcriptMessage, SearchIndex, UnreadTracker };
+export { publicMessage, transcriptMessage } from "./message-transcript-format.ts";
+export { SearchIndex, UnreadTracker };
 
 /**
  * Facade pairing two decoupled subsystems:

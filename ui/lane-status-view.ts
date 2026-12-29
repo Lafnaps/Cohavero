@@ -1,6 +1,6 @@
 import {onlyWorkerWait, workerLabel} from './worker-activity';
 import {projectLaneView, type LaneView, type BlockingIncomingWorkOverrideActions} from '../src/lane-view';
-import {currentCapability, checkedCurrentSession, currentSessionForChat, currentSessionPhase} from './current-session-state';
+import {currentCapability, checkedCurrentSession, currentSessionForChat, currentSessionPhase} from './current-session-helpers';
 import {nativeChildrenState, workspaceChildrenState} from './native-children-state';
 import {getActiveI18n, translateServerKey, type I18nContextValue} from './i18n/index.ts';
 import {validateServerParams} from './i18n/server-locales/schema.ts';
@@ -220,9 +220,9 @@ export function localizeLaneLabel(lane: LaneView, i18n: Pick<I18nContextValue, '
     case 'needs_check':
       return t('status.needsCheck');
     case 'stopped_needs_check':
-      return locale === 'en' ? lane.label : `${t('status.stopped')} · ${t('status.needsCheck')}`;
+      return locale === 'en' ? lane.label : `${t('status.stopped')} \u00b7 ${t('status.needsCheck')}`;
     case 'error_needs_check':
-      return locale === 'en' ? lane.label : `${t('status.failed')} · ${t('status.needsCheck')}`;
+      return locale === 'en' ? lane.label : `${t('status.failed')} \u00b7 ${t('status.needsCheck')}`;
     case 'incoming_decision_needed':
       return t('decision.label', {entity: p.entity || ''});
     case 'waiting_you':

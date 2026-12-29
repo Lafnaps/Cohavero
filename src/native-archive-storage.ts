@@ -5,7 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {Readable} from 'node:stream';
 import {finished} from 'node:stream/promises';
 import {checkContentOperation,type ContentOptions} from './content-storage.ts';
-import {inspectEncodedFile,readStorageRange} from './storage-codec.ts';
+import {inspectEncodedFile,readBlockRange} from './storage-block-codec.ts';
 
 /** Artifact/range identity is separate from its whole archive's identity. */
 export interface NativeArchiveRef {
@@ -499,7 +499,7 @@ export function readNativeArchiveRange(ref:NativeArchiveRef,offset:number,length
   if(ref.sealed&&ref.file.endsWith('.cvo')){
     const encoded=inspectCompressedArchive(ref);
     if(length===0)return Buffer.alloc(0);
-    const bytes=readStorageRange(ref.file,encoded,ref.archiveOffset+offset,length);
+    const bytes=readBlockRange(ref.file,encoded,ref.archiveOffset+offset,length);
     if(offset===0&&length===ref.logicalBytes&&hash(bytes)!==ref.logicalSha256)fail('range checksum');
     return bytes;
   }
@@ -512,7 +512,7 @@ export function createNativeArchiveReadStream(ref:NativeArchiveRef):Readable {
     return Readable.from((async function*(){
       const encoded=inspectCompressedArchive(ref),h=createHash('sha256');
       for(let at=0;at<ref.logicalBytes;at+=65536){
-        const b=readStorageRange(ref.file,encoded,ref.archiveOffset+at,Math.min(65536,ref.logicalBytes-at));
+        const b=readBlockRange(ref.file,encoded,ref.archiveOffset+at,Math.min(65536,ref.logicalBytes-at));
         h.update(b);yield b;
       }
       if(h.digest('hex')!==ref.logicalSha256)fail('archive range checksum');
@@ -528,7 +528,7 @@ export function verifyNativeArchive(ref:NativeArchiveRef,options:ContentOptions=
     const encoded=inspectCompressedArchive(ref),h=createHash('sha256');
     for(let at=0;at<ref.logicalBytes;at+=1024*1024){
       checkContentOperation(options);
-      h.update(readStorageRange(ref.file,encoded,ref.archiveOffset+at,Math.min(1024*1024,ref.logicalBytes-at)));
+      h.update(readBlockRange(ref.file,encoded,ref.archiveOffset+at,Math.min(1024*1024,ref.logicalBytes-at)));
     }
     const sha256=h.digest('hex');if(sha256!==ref.logicalSha256)fail('archive range checksum');
     return {verified:true as const,bytes:ref.logicalBytes,sha256};

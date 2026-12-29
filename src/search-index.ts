@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Store } from "./store.ts";
 import type { WorkspaceMail } from "./workspace-mail.ts";
 import type { EntitySpec, Profile } from "./types.ts";
+import { publicMessage } from "./message-transcript-format.ts";
 import { allDurableMessageRevisions } from "./history-revision.ts";
 import { parseWorkRow, type RawWorkRow } from "./workflow/work-row.ts";
 import { CanonicalSearchProjection } from "./harness-workflow/canonical-search.ts";
@@ -18,73 +19,7 @@ import {
 const digest = (v: unknown) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
-export function publicMessage(text: string) {
-  // A resumed RUN may prepend its bootstrap to the owner's actual message.
-  text = text.replace(/^[\s\S]*?\[AgentWorkspace message_id=[^\]]+\]\r?\n/, "");
-  if (
-    /^<(environment_context|permissions instructions|system-reminder)>/.test(
-      text,
-    )
-  )
-    return "";
-  if (text.includes("RUN_KIT_LAUNCH:") && text.length > 1000) return "";
-  return text;
-}
-
-export function transcriptMessage(row: any, includeImages = false) {
-  let role = "",
-    text = "",
-    phase = "";
-  if (row.type === "response_item" && row.payload?.type === "message") {
-    role = row.payload.role;
-    phase = row.payload.phase || "";
-    text = (row.payload.content || [])
-      .filter((x: any) =>
-        ["input_text", "output_text", "text"].includes(x.type),
-      )
-      .map((x: any) => x.text || "")
-      .join("\n");
-  } else if (["assistant", "user"].includes(row.type) && row.message) {
-    role = row.type;
-    const content = row.message.content;
-    text =
-      typeof content === "string"
-        ? content
-        : (content || [])
-            .filter((x: any) => x.type === "text")
-            .map((x: any) => x.text)
-            .join("\n");
-    if (
-      Array.isArray(content) &&
-      content.some((x: any) => x.type === "tool_use")
-    )
-      phase = "commentary";
-  }
-  const originalText = text;
-  text = publicMessage(text);
-  const images: string[] = [];
-  if (includeImages && (!originalText || text)) {
-    const content = row.payload?.content || row.message?.content;
-    for (const block of Array.isArray(content) ? content : []) {
-      const src =
-        block.type === "input_image"
-          ? block.image_url
-          : block.type === "image" && block.source?.type === "base64"
-            ? "data:" + block.source.media_type + ";base64," + block.source.data
-            : "";
-      if (
-        typeof src === "string" &&
-        /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\r\n]+$/.test(src) &&
-        src.length <= 4 * 1024 * 1024 &&
-        images.length < 16
-      )
-        images.push(src);
-    }
-  }
-  return ["user", "assistant"].includes(role) && (text || images.length)
-    ? { role, text, phase, createdAt: row.timestamp || "", ...(includeImages ? { images } : {}) }
-    : null;
-}
+export { publicMessage, transcriptMessage } from "./message-transcript-format.ts";
 
 /**
  * FTS5 search index (`ux_documents` + `ux_search`) and context/entry lookup,

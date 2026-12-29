@@ -1,5 +1,5 @@
 import type {DatabaseSync,SQLInputValue} from 'node:sqlite';
-import {canonical,fail} from './repository.ts';
+import {canonical,fail} from './canonical.ts';
 export type PageOptions={after?:string;limit?:number};
 export type Page<T>={items:T[];hasMore:boolean;nextCursor:string|null};
 /** SQL/table/key identifiers are fixed by the repository; only bound values come from callers. */

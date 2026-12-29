@@ -3,7 +3,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import type {Ref} from '../harness-history/types.ts';
-import {transcriptMessage} from '../workspace-insights.ts';
+import {transcriptMessage} from '../message-transcript-format.ts';
 import {readStorageRange, type StorageRef} from '../storage-codec.ts';
 import {readColdItem} from '../cold-history.ts';
 import {reconstructNativeEventPayload} from './native-record-projection.ts';
