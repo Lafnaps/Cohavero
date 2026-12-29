@@ -660,6 +660,7 @@
           "id": "worker_pool_isolation",
           "files": [
             "src/worker-pool.ts",
+            "src/worker-pool-store.ts",
             "src/worker-pool-git.ts",
             "src/worker-pool-links.ts",
             "src/worker-pool-exec.ts",
@@ -669,6 +670,7 @@
           ],
           "testFiles": [
             "tests/worker-pool.test.ts",
+            "tests/worker-pool-store.test.ts",
             "tests/checks-v1-and-pitfalls-wiring.test.ts",
             "tests/worker-pool-ro-and-verify-hygiene.test.ts",
             "tests/worker-pool-settings.test.ts",
