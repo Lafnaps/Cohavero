@@ -12,13 +12,14 @@ type Props = {
   attachmentCount?: number;
   attachments?: React.ReactNode;
   afterText?: React.ReactNode;
+  allowTechnicalCollapse?: boolean;
 };
 
 // Presentation only. Neither expansion nor storage changes a read receipt or ID.
 export function SystemMessage(props: Props) {
   const {t} = useI18n();
   const storageKey = 'aw-system-message-v1:' + JSON.stringify([props.source, props.messageId]);
-  if(/^Sealed operation verified\s*$/i.test(props.text.trim()))
+  if(props.allowTechnicalCollapse !== false && /^Sealed operation verified\s*$/i.test(props.text.trim()))
     return <LazyDetails className="system-message system-message-technical" summary={t('sysmsg.sealedSummary')}>{()=> <>{props.children}{props.afterText}{props.attachments}</>}</LazyDetails>;
   return <SystemMessageBody key={storageKey} {...props} storageKey={storageKey}/>;
 }
@@ -70,7 +71,7 @@ function SystemMessageBody({storageKey, text, children, attachmentCount = 0, att
   const [long, setLong] = useState(false);
   // Small notices keep their inline formatting; only substantial bodies need
   // a plain compact preview and deferred Markdown construction.
-  const compact = text.length > 200 || hasAtLeastNewlines(text, 3);
+  const compact = text.length > 200 || hasAtLeastNewlines(text.trimEnd(), 3);
   const {preview, truncated} = compact && !expanded ? collapsedSystemPreview(text) : {preview: text, truncated: false};
   const content = useRef<HTMLDivElement>(null), contentId = useId();
   useEffect(() => {
@@ -86,6 +87,7 @@ function SystemMessageBody({storageKey, text, children, attachmentCount = 0, att
   }, [text, expanded, compact, truncated]);
   const collapsed = compact && !expanded;
   const formatted = !truncated && /[`*_#\[<>]|^\s*[-+>]\s/m.test(preview);
+  const multiLineClip = !truncated && hasAtLeastNewlines(preview.trimEnd(), 3);
   function toggle() {
     const next = !expanded;
     browserStorage.setItem(storageKey, next ? 'open' : 'closed');
@@ -96,7 +98,7 @@ function SystemMessageBody({storageKey, text, children, attachmentCount = 0, att
       inert={collapsed} aria-hidden={collapsed || undefined}>{collapsed ? preview : children}</div>
     {/* Clipped links/buttons are inert. Assistive reading gets the bounded preview until expanded. */}
     {collapsed && <span className="system-message-readable">{preview}</span>}
-    {(expanded || truncated || (compact && (long || formatted))) && <button type="button" className="system-message-toggle" aria-expanded={expanded}
+    {(expanded || truncated || (compact && (long || formatted || multiLineClip))) && <button type="button" className="system-message-toggle" aria-expanded={expanded}
       aria-controls={contentId} onClick={toggle}>{expanded ? t('sysmsg.collapse') : t('sysmsg.expand')}</button>}
     {afterText}
     {attachmentCount > 0 && (expanded ? attachments : <details className="system-message-attachments">

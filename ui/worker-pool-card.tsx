@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import type {
   ActiveWorkerPoolSummary,
   WorkerBatchCardSummary,
@@ -297,6 +297,19 @@ export function WorkerConfigMeta({config}: {config: NonNullable<WorkerCardItemSu
   </div>;
 }
 
+export function isWorkerBatchActive(
+  value: Pick<WorkerBatchCardSummary, 'status' | 'running' | 'queued' | 'workers'>,
+): boolean {
+  if (value.status === 'running' || value.status === 'stopping') return true;
+  if ((value.running ?? 0) > 0 || (value.queued ?? 0) > 0) return true;
+  return (
+    Array.isArray(value.workers) &&
+    value.workers.some(
+      (w) => w.status === 'queued' || w.status === 'running' || w.status === 'stopping',
+    )
+  );
+}
+
 export function WorkerBatchCard({
   value,
   chatId,
@@ -310,12 +323,25 @@ export function WorkerBatchCard({
 }) {
   const i18n = useI18n();
   const {t} = i18n;
-  const isLive = value.status === 'running' || value.status === 'stopping';
-  const hasAttention = value.failed > 0 || value.status === 'failed' || value.status === 'partial';
-  const [open, setOpen] = useState<boolean>(isLive || hasAttention);
+  const isLive = isWorkerBatchActive(value);
+  const [open, setOpen] = useState<boolean>(isLive);
+  const prevLiveRef = useRef<{batchId: string; isLive: boolean}>({batchId: value.batchId, isLive});
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const prev = prevLiveRef.current;
+    if (prev.batchId !== value.batchId) {
+      prevLiveRef.current = {batchId: value.batchId, isLive};
+      setOpen(isLive);
+      return;
+    }
+    if (prev.isLive && !isLive) {
+      setOpen(false);
+    }
+    prevLiveRef.current = {batchId: value.batchId, isLive};
+  }, [value.batchId, isLive]);
 
   useEffect(() => {
     if (!isLive) return;

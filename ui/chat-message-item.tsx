@@ -1,6 +1,6 @@
 import React from 'react';
 import {isEmptyFinalTurnMessage} from '../src/lane-view';
-import {MessageContent} from './workbench';
+import {compactMail, MessageContent} from './workbench';
 import {ProgressTime} from './chat-progress';
 import {MessageModelSignature} from './message-model-signature';
 import {FileAttachment} from './image-preview';
@@ -127,6 +127,10 @@ export function ChatMessageItem({
 }: ChatMessageItemProps) {
   const {t} = useI18n();
   const text = m.displayText || m.text || '';
+  const isPeer = !isSystem && !isChild && presentation.kind === 'peer';
+  const useCollapsibleCard = Boolean(systemSource && (isSystem || isPeer));
+  const peerMail = isPeer ? compactMail(text, recipientSlug, recipientAliases) : null;
+  const collapsiblePreviewText = peerMail ? peerMail.body : text;
   const attachmentsNode = m.attachments?.length > 0 && (
     <div className="attachments">
       {m.attachments.map((aid: string) => (
@@ -163,18 +167,19 @@ export function ChatMessageItem({
         )}
       </div>
       <div className="message-body" dir="auto">
-        {isSystem && systemSource ? (
+        {useCollapsibleCard && systemSource ? (
           <SystemMessage
             source={systemSource}
             messageId={m.id}
-            text={text}
+            text={collapsiblePreviewText}
+            allowTechnicalCollapse={isSystem}
             attachmentCount={m.attachments?.length || 0}
             attachments={attachmentsNode}
             afterText={resultSeen}
           >
             <MessageContent
               text={text}
-              peer={false}
+              peer={isPeer}
               recipient={recipientSlug}
               recipientAliases={recipientAliases}
             />
@@ -197,8 +202,8 @@ export function ChatMessageItem({
             recipientAliases={recipientAliases}
           />
         )}
-        {!isSystem && resultSeen}
-        {!isSystem && attachmentsNode}
+        {!useCollapsibleCard && resultSeen}
+        {!useCollapsibleCard && attachmentsNode}
         {isEmptyFinalTurnMessage(m, allMessages) && (
           <div
             className="turn-empty-final-outcome"

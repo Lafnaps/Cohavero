@@ -2435,11 +2435,15 @@ body dialog.document-preview {
 }
 body .file-preview-frame > header, body .document-preview header { background: #0d1828; border-bottom-color: #8ab6e020; }
 body .file-download:hover { background: var(--control-hover-paint); }
-body .message.system:has(.system-message):not(.message-cancelled) {
+body .message.system:has(.system-message):not(.message-cancelled),
+body .message.peer:has(.system-message):not(.message-cancelled) {
   background: var(--card-paint);
   border: 1px solid #8cb6e022;
-  border-left: 3px solid var(--accent);
+  border-inline-start: 3px solid var(--accent);
   border-radius: 10px;
+}
+body .message.peer:has(.system-message):not(.message-cancelled) {
+  border-inline-start-color: #997ab4;
 }
 body .system-message-toggle, body .system-message-attachments > summary { color: var(--accent); }
 body .conversation-column .work-elapsed > button:hover { background: var(--control-paint); color: var(--ink); border-radius: 8px; }

@@ -1,5 +1,10 @@
-.message.system:has(.system-message):not(.message-cancelled) { background:#182630; border-inline-start:2px solid #526c7a; border-radius:4px; padding:8px 10px; }
-.message.system:has(.system-message) > .message-author { color:#abc0cb; margin-bottom:4px; }
+.message.system:has(.system-message):not(.message-cancelled),
+.message.peer:has(.system-message):not(.message-cancelled) { background:#182630; border-inline-start:2px solid #526c7a; border-radius:4px; padding:8px 10px; }
+.message.peer:has(.system-message):not(.message-cancelled) { border-inline-start-color:#997ab4; }
+.message.system:has(.system-message) > .message-author,
+.message.peer:has(.system-message) > .message-author { margin-bottom:4px; }
+.message.system:has(.system-message) > .message-author { color:#abc0cb; }
+.message.peer:has(.system-message):not(.message-cancelled) > .message-body { border-inline-start:0; padding-inline-start:0; }
 .system-message { position:relative; min-width:0; overflow-anchor:none; }
 .system-message-content { display:flow-root; line-height:1.45; overflow-wrap:anywhere; }
 .message .system-message-content > :first-child { margin-top:0; }
