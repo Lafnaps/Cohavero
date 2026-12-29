@@ -3,7 +3,7 @@ import {createPortal} from 'react-dom';
 import type {SwitchEngineOptionsView, SwitchEngineResult} from '../src/switch-engine';
 import type {Engine} from '../src/types';
 import {engineLabel} from './gemini-state';
-import {containModalTab} from './modal-focus';
+import {loadDialogModelCatalog, ModelAndEffortFields, useImeSafeDialogProps, useModalDialogLifecycle} from './engine-dialog-shared';
 import {
   applySavedSessionChangedError,
   applySavedSessionUnavailableError,
@@ -11,13 +11,9 @@ import {
   submitEngineSwitch,
   type SavedSessionNotice,
 } from './switch-engine-state';
-import {
-  CUSTOM_MODEL_SENTINEL,
-  buildModelPickerOptions,
-  type RawLiveModel,
-} from './model-picker-options';
+import {buildModelPickerOptions, type RawLiveModel} from './model-picker-options';
 import {subscribeTopic} from './resource-refresh';
-import {isImeComposing, useI18n} from './i18n/index.ts';
+import {useI18n} from './i18n/index.ts';
 import './switch-engine.css';
 
 type IO = {
@@ -41,7 +37,6 @@ export function SwitchEngineDialog({
 }: IO & {onClose: () => void; deniedReason?: string}) {
   const {t} = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
-  const composingRef = useRef(false);
   const submitting = useRef(false);
   const [data, setData] = useState<SwitchEngineOptionsView>();
   const [reload, setReload] = useState(0);
@@ -62,15 +57,8 @@ export function SwitchEngineDialog({
   const catalogSeqRef = useRef(0);
   const appliedLiveDefaultKey = useRef('');
 
-  useEffect(() => {
-    const opener = document.querySelector<HTMLElement>('.chat-actions-menu > summary');
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => {
-      dialog?.close();
-      if (opener?.isConnected && !document.querySelector('dialog[open]')) opener.focus({preventScroll: true});
-    };
-  }, []);
+  useModalDialogLifecycle(ref, {restoreFocus: 'chat-actions-menu'});
+  const dialogProps = useImeSafeDialogProps({onClose, canClose: () => !submitting.current, trapTab: true});
 
   useEffect(() => {
     const abort = new AbortController();
@@ -112,44 +100,18 @@ export function SwitchEngineDialog({
 
   useEffect(() => {
     if (!engine || !profile?.id) return;
-    const abort = new AbortController();
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]);
     const cacheKey = `${engine}:${profile.id}`;
-    get('/model-catalog?engine=' + encodeURIComponent(engine) + '&profile=' + encodeURIComponent(profile.id), {signal})
-      .then((res: any) => {
-        if (abort.signal.aborted) return;
-        const entries: RawLiveModel[] = Array.isArray(res?.catalog?.models) ? res.catalog.models : [];
-        const warning =
-          (typeof res?.warning === 'string' && res.warning.trim()) ||
-          (typeof res?.catalog?.warning === 'string' && res.catalog.warning.trim()) ||
-          undefined;
-        const nextVersion = ++catalogSeqRef.current;
-        setCatalogModels((old) => ({
-          ...old,
-          [cacheKey]: {
-            models: entries,
-            source: res?.catalog?.source || 'fallback',
-            local: !!res?.catalog?.local,
-            warning,
-            version: nextVersion,
-          },
-        }));
-      })
-      .catch(() => {
-        if (abort.signal.aborted) return;
-        const nextVersion = ++catalogSeqRef.current;
-        setCatalogModels((old) => ({
-          ...old,
-          [cacheKey]: {
-            models: [],
-            source: 'fallback',
-            local: false,
-            warning: true,
-            version: nextVersion,
-          },
-        }));
-      });
-    return () => abort.abort();
+    const url = '/model-catalog?engine=' + encodeURIComponent(engine) + '&profile=' + encodeURIComponent(profile.id);
+    return loadDialogModelCatalog(get, url, (entry, warning) => {
+      const version = ++catalogSeqRef.current;
+      setCatalogModels((old) => ({...old, [cacheKey]: {...entry, warning, version}}));
+    }, () => {
+      const version = ++catalogSeqRef.current;
+      setCatalogModels((old) => ({
+        ...old,
+        [cacheKey]: {models: [], source: 'fallback', local: false, warning: true, version},
+      }));
+    });
   }, [engine, profile?.id, get, catalogRev]);
 
   const catalogKey = `${engine || ''}:${profileId || ''}`;
@@ -296,32 +258,12 @@ export function SwitchEngineDialog({
     }
   }
 
-  const selectValue = customMode
-    ? CUSTOM_MODEL_SENTINEL
-    : modelOptions.some((o) => o.id === model.trim())
-      ? model.trim()
-      : modelOptions[0]?.id || '';
-
   return createPortal(
     <dialog
       ref={ref}
       className="engine-switch-dialog"
       aria-labelledby="switch-title"
-      onCompositionStart={() => { composingRef.current = true; }}
-      onCompositionEnd={() => { composingRef.current = false; }}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape' && (composingRef.current || isImeComposing(e))) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-        containModalTab(e);
-      }}
-      onCancel={(e) => {
-        e.preventDefault();
-        if (composingRef.current) return;
-        if (!submitting.current) onClose();
-      }}
+      {...dialogProps}
     >
       <div className="engine-switch-header">
         <div>
@@ -362,69 +304,28 @@ export function SwitchEngineDialog({
                 ))}
               </select>
             </label>
-            <label>
-              {t('newChat.model')}
-              <select
-                aria-label={t('newChat.model')}
-                value={selectValue}
-                onChange={(e) => {
-                  userTouchedModel.current = true;
-                  if (e.target.value === CUSTOM_MODEL_SENTINEL) {
-                    setCustomMode(true);
-                  } else {
-                    setCustomMode(false);
-                    setModel(e.target.value);
-                  }
-                }}
-              >
-                {modelOptions.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-                <option value={CUSTOM_MODEL_SENTINEL}>{t('newChat.customModelOption')}</option>
-              </select>
-            </label>
-            {customMode && (
-              <label>
-                {t('newChat.modelIdLabel')}
-                <input
-                  aria-label={t('newChat.customModelAria')}
-                  value={model}
-                  placeholder={
-                    engine === 'gemini'
-                      ? t('switchEngine.placeholderGemini')
-                      : engine === 'claude'
-                        ? t('newChat.placeholderClaude')
-                        : t('switchEngine.placeholderCodex')
-                  }
-                  onChange={(e) => {
-                    userTouchedModel.current = true;
-                    setModel(e.target.value);
-                  }}
-                  autoComplete="off"
-                />
-              </label>
-            )}
-            {!customMode && availableEfforts.length > 0 && (
-              <label>
-                {t('audit.effortLabel')}
-                <select
-                  aria-label={t('switchEngine.effortAria')}
-                  value={availableEfforts.includes(effort) ? effort : availableEfforts[0]}
-                  onChange={(e) => {
-                    userTouchedEffort.current = true;
-                    setEffort(e.target.value);
-                  }}
-                >
-                  {availableEfforts.map((level) => (
-                    <option key={level} value={level}>
-                      {level}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            <ModelAndEffortFields
+              modelOptions={modelOptions}
+              model={model}
+              customMode={customMode}
+              availableEfforts={availableEfforts}
+              effort={effort}
+              modelAria={t('newChat.model')}
+              customModelAria={t('newChat.customModelAria')}
+              effortAria={t('switchEngine.effortAria')}
+              placeholder={
+                engine === 'gemini'
+                  ? t('switchEngine.placeholderGemini')
+                  : engine === 'claude'
+                    ? t('newChat.placeholderClaude')
+                    : t('switchEngine.placeholderCodex')
+              }
+              onModelTouch={() => { userTouchedModel.current = true; }}
+              onEffortTouch={() => { userTouchedEffort.current = true; }}
+              setCustomMode={setCustomMode}
+              setModel={setModel}
+              setEffort={setEffort}
+            />
             {catalogEntry?.warning && (
               <small className="engine-switch-hint" role="status">
                 {t('newChat.catalogUnavailable')}

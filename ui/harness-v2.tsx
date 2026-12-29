@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
-import {isImeComposing, useI18n, type I18nContextValue} from './i18n/index.ts';
+import {useI18n, type I18nContextValue} from './i18n/index.ts';
+import {useImeSafeDialogProps, useModalDialogLifecycle} from './engine-dialog-shared';
 import {
   engineFilterLabels,
   harnessBaseUrl,
@@ -180,18 +181,9 @@ export function HarnessScopeDialog({
 }) {
   const {t} = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
-  const composingRef = useRef(false);
   const headingId = useId();
-  useEffect(() => {
-    const box = dialog.current;
-    if (!box) return;
-    const prev = document.activeElement as HTMLElement | null;
-    if (!box.open) box.showModal();
-    return () => {
-      if (box.open) box.close();
-      prev?.focus?.();
-    };
-  }, []);
+  useModalDialogLifecycle(dialog, {restoreFocus: 'active-element'});
+  const dialogProps = useImeSafeDialogProps({onClose});
 
   const heading =
     scope === 'global'
@@ -205,23 +197,7 @@ export function HarnessScopeDialog({
       ref={dialog}
       className="harness-dialog"
       aria-labelledby={headingId}
-      onCompositionStart={() => {
-        composingRef.current = true;
-      }}
-      onCompositionEnd={() => {
-        composingRef.current = false;
-      }}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' && (composingRef.current || isImeComposing(event))) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
-      }}
-      onCancel={(event) => {
-        event.preventDefault();
-        if (composingRef.current) return;
-        onClose();
-      }}
+      {...dialogProps}
     >
       <header>
         <div>

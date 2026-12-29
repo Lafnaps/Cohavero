@@ -8,6 +8,7 @@ import type {Engine, Profile} from './types.ts';
 import type {WorkerLiveTelemetry, WorkerTimeoutKind, WorkerWorkspaceMode} from './worker-pool-schema.ts';
 import {WorkerStreamTelemetryTracker} from './worker-stream-telemetry.ts';
 import {buildAgyReadOnlySettings} from './sidecar-audit.ts';
+import {buildAgyPermissionSettings} from './agy-settings.ts';
 import {validateGeminiPrintProfileBinding} from './sidecar-audit-context.ts';
 import {childScratchBase} from './ephemeral-scratch.ts';
 import {killWorkerProcessTree} from './worker-pool-git.ts';
@@ -135,66 +136,7 @@ export function buildAgyWorktreeSettings(
   worktreeCwd: string,
   scratchRoot: string,
 ): {permissions: {allow: string[]; deny: string[]}} {
-  const allow: string[] = [];
-  const rootScoped = new Set(['list_dir', 'find_by_name', 'grep_search']);
-  const addScoped = (tools: string[], dirPath: string) => {
-    const resolved = path.resolve(dirPath);
-    const bases = [resolved];
-    try {
-      const real = fs.realpathSync(resolved);
-      if (real && !bases.includes(real)) bases.push(real);
-    } catch {}
-    const variants: string[] = [];
-    for (const base of bases) {
-      const cleanWin = base.replace(/[\\/]+$/, '') || base;
-      const cleanPosix = cleanWin.replaceAll('\\', '/');
-      if (!variants.includes(cleanPosix)) variants.push(cleanPosix);
-      if (!variants.includes(cleanWin)) variants.push(cleanWin);
-    }
-    for (const tool of tools) {
-      for (const v of variants) {
-        const sep = v.includes('\\') ? '\\' : '/';
-        if (rootScoped.has(tool)) {
-          allow.push(`${tool}(${v})`);
-        }
-        allow.push(`${tool}(${v}${sep}**)`);
-      }
-    }
-  };
-
-  addScoped(['read_file', 'write_file', 'edit_file', 'list_dir', 'find_by_name', 'grep_search'], worktreeCwd);
-  addScoped(['read_file'], scratchRoot);
-
-  const winSecretDenies =
-    process.platform === 'win32'
-      ? [
-          'read_file(**\\.env)',
-          'read_file(**\\.env.*)',
-          'read_file(**\\auth.json)',
-          'read_file(**\\.credentials.json)',
-          'read_file(**\\.ssh\\**)',
-        ]
-      : [];
-
-  return {
-    permissions: {
-      allow: Array.from(new Set(allow)),
-      deny: [
-        'run_workflow(*)',
-        'invoke_subagent(*)',
-        'define_subagent(*)',
-        'swarm(*)',
-        'schedule(*)',
-        'manage_task(*)',
-        'read_file(**/.env)',
-        'read_file(**/.env.*)',
-        'read_file(**/auth.json)',
-        'read_file(**/.credentials.json)',
-        'read_file(**/.ssh/**)',
-        ...winSecretDenies,
-      ],
-    },
-  };
+  return buildAgyPermissionSettings({mode: 'worktree', cwd: worktreeCwd, scratchRoot});
 }
 
 type CliLauncher = (bin: string, args: string[], options: SpawnOptions) => ChildProcess;

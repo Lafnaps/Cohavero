@@ -24,3 +24,108 @@ test('uncertain intent ID remains available across local storage failure',()=>{
 test('storage warning is asynchronous and issued once per tab',async()=>{
   const f=fixture();let count=0;const dispose=f.s.subscribe(()=>count++);f.deny();f.s.getItem('a');f.s.setItem('b','x');assert.equal(count,0);await Promise.resolve();assert.equal(count,1);dispose();f.s.removeItem('a');await Promise.resolve();assert.equal(count,1);
 });
+
+function enumerableStore() {
+  const rows = new Map<string, string>();
+  const mode = {full: false, denied: false};
+  function checkWrite() {
+    if (mode.full) throw new DOMException('Full', 'QuotaExceededError');
+  }
+  const store = new LocalStore(() => {
+    if (mode.denied) throw new DOMException('Denied', 'SecurityError');
+    return {
+      get length() { return rows.size; },
+      key: i => [...rows.keys()][i] ?? null,
+      getItem: k => rows.get(k) ?? null,
+      setItem(k, v) { checkWrite(); rows.set(k, v); },
+      removeItem(k) { checkWrite(); rows.delete(k); },
+    };
+  });
+  return {store, rows, mode};
+}
+
+test('listKeys uses live storage for the exact prefix, ignoring stale cached rows', () => {
+  const {store, rows} = enumerableStore();
+  store.setItem('work:old', 'cached');
+  rows.delete('work:old');
+  rows.set('work:active', '');
+  rows.set('worker:other', 'unrelated');
+  assert.deepEqual(store.listKeys('work:'), {ok: true, supported: true, keys: ['work:active']});
+  assert.equal(store.warning(), false);
+});
+
+test('listKeys overlays quota failures without duplicating updates or reviving deletions', () => {
+  const {store, rows, mode} = enumerableStore();
+  rows.set('work:update', 'old');
+  rows.set('work:remove', 'old');
+  mode.full = true;
+  assert.equal(store.setItem('work:new', ''), false);
+  assert.equal(store.setItem('work:update', 'new'), false);
+  assert.equal(store.removeItem('work:remove'), false);
+  store.setItem('other:new', 'unrelated');
+  assert.deepEqual(store.listKeys('work:'), {ok: true, supported: true, keys: ['work:update', 'work:new']});
+  assert.equal(store.getItem('work:remove'), null);
+  assert.equal(store.getItem('work:update'), 'new');
+  assert.equal(rows.get('work:remove'), 'old');
+  assert.equal(rows.has('work:new'), false);
+  mode.full = false;
+  assert.equal(store.setItem('work:new', 'saved'), true);
+  assert.equal(store.removeItem('work:remove'), true);
+  rows.delete('work:new');
+  rows.set('work:remove', 'another tab');
+  assert.deepEqual(store.listKeys('work:').keys, ['work:update', 'work:remove']);
+});
+
+test('listKeys on SecurityError overlays pending changes even after readLatest refreshed the cache', () => {
+  const {store, mode} = enumerableStore();
+  store.setItem('work:keep', 'cached');
+  store.setItem('work:remove', 'old');
+  store.setItem('other:keep', 'cached');
+  mode.full = true;
+  store.removeItem('work:remove');
+  store.setItem('work:new', 'pending');
+  assert.deepEqual(store.readLatest('work:remove'), {ok: true, value: 'old'});
+  assert.deepEqual(store.readLatest('work:new'), {ok: true, value: null});
+  mode.denied = true;
+  assert.deepEqual(store.listKeys('work:'), {ok: false, supported: true, keys: ['work:keep', 'work:new']});
+  assert.equal(store.getItem('work:new'), 'pending');
+  assert.equal(store.getItem('work:remove'), null);
+});
+
+test('listKeys discards partial enumeration if key access is revoked mid-read', () => {
+  const store = new LocalStore(() => ({
+    length: 2,
+    key(i) {
+      if (i === 0) return 'work:partial';
+      throw new DOMException('Denied', 'SecurityError');
+    },
+    getItem: () => 'saved',
+    setItem() {},
+    removeItem() {},
+  }));
+  assert.equal(store.getItem('work:cached'), 'saved');
+  assert.deepEqual(store.listKeys('work:'), {ok: false, supported: true, keys: ['work:cached']});
+  assert.equal(store.warning(), true);
+});
+
+test('failed atomic composer operations leave listKeys and live values unchanged', () => {
+  const {store, rows, mode} = enumerableStore();
+  rows.set('item:old', 'saved');
+  mode.full = true;
+  assert.equal(store.trySetItem('item:new', 'unsaved'), false);
+  assert.equal(store.tryRemoveItem('item:old'), false);
+  assert.deepEqual(store.listKeys('item:').keys, ['item:old']);
+  assert.equal(store.getItem('item:new'), null);
+  assert.equal(store.getItem('item:old'), 'saved');
+});
+
+test('listKeys preserves the legacy composer fallback without length/key even with pending writes', () => {
+  const f = fixture();
+  const unsupported = {ok: true, supported: false, keys: []};
+  assert.deepEqual(f.s.listKeys('item:'), unsupported);
+  f.deny();
+  f.s.setItem('item:pending', 'pending');
+  f.allow();
+  assert.deepEqual(f.s.listKeys('item:'), unsupported);
+  assert.equal(f.s.getItem('item:pending'), 'pending');
+});

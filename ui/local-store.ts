@@ -46,28 +46,34 @@ export class LocalStore {
       };
     }
   }
-  /** Enumerates keys matching prefix directly from Web Storage when length/key() are available
-   * (always true for window.localStorage), enabling lock-free per-ID intent keys (R4-P1-3). */
+  /** Match getItem's pending writes and deletions, even when only enumeration succeeds.
+   * Stores without length/key still use the composer's legacy single-key format. */
   listKeys(prefix: string): { ok: boolean; supported: boolean; keys: string[] } {
+    const keys = new Set<string>();
+    let ok = true;
     try {
       const s = this.storage();
-      if (typeof s.length === 'number' && typeof s.key === 'function') {
-        const keys: string[] = [];
-        for (let i = 0; i < s.length; i++) {
-          const k = s.key(i);
-          if (k && k.startsWith(prefix)) keys.push(k);
-        }
-        return { ok: true, supported: true, keys };
+      if (typeof s.length !== 'number' || typeof s.key !== 'function') {
+        return { ok: true, supported: false, keys: [] };
       }
-      return { ok: true, supported: false, keys: [] };
+      for (let i = 0; i < s.length; i++) {
+        const k = s.key(i);
+        if (k?.startsWith(prefix)) keys.add(k);
+      }
     } catch {
       this.unavailable();
-      const keys: string[] = [];
+      ok = false;
+      keys.clear();
       for (const [k, v] of this.cache) {
-        if (k.startsWith(prefix) && v !== null) keys.push(k);
+        if (k.startsWith(prefix) && v !== null) keys.add(k);
       }
-      return { ok: false, supported: true, keys };
     }
+    for (const [k, v] of this.pending) {
+      if (!k.startsWith(prefix)) continue;
+      if (v === null) keys.delete(k);
+      else keys.add(k);
+    }
+    return { ok, supported: true, keys: [...keys] };
   }
   /** Atomic storage write that NEVER pollutes pending/cache or issues compensating rollbacks
    * on QuotaExceededError / SecurityError (R4-P1-3). */

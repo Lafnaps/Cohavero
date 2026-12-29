@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { browserStorage } from "./local-store";
 import { getActiveI18n, useI18n } from "./i18n/index.ts";
 import { ChatMarkdown } from "./chat-markdown";
 import { chatLabels, inProgress, needsAttention } from "./session-helpers";
@@ -13,14 +14,14 @@ export {summarizeWork} from '../src/workspace-summary';
 
 export function readPreference<T>(key: string, fallback: T): T {
   try {
-    return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
+    return JSON.parse(browserStorage.getItem(key) || "null") ?? fallback;
   } catch {
     return fallback;
   }
 }
 function writePreference(key: string, value: unknown) {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    browserStorage.setItem(key, JSON.stringify(value));
   } catch {
     /* Browsing remains available. */
   }

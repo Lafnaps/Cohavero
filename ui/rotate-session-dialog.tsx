@@ -2,8 +2,8 @@ import React, {useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import type {RotateSessionOptionsView, RotateSessionResult} from '../src/session-rotate';
 import {engineLabel} from './gemini-state';
-import {containModalTab} from './modal-focus';
-import {isImeComposing, useI18n} from './i18n/index.ts';
+import {useImeSafeDialogProps, useModalDialogLifecycle} from './engine-dialog-shared';
+import {useI18n} from './i18n/index.ts';
 import './switch-engine.css';
 
 export function RotateSessionDialog({
@@ -27,15 +27,8 @@ export function RotateSessionDialog({
   const [busy, setBusy] = useState(false);
   const [removeNativeFile, setRemoveNativeFile] = useState(true);
 
-  useEffect(() => {
-    const opener = document.querySelector<HTMLElement>('.chat-actions-menu > summary');
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => {
-      dialog?.close();
-      if (opener?.isConnected && !document.querySelector('dialog[open]')) opener.focus({preventScroll: true});
-    };
-  }, []);
+  useModalDialogLifecycle(ref, {restoreFocus: 'chat-actions-menu'});
+  const dialogProps = useImeSafeDialogProps({onClose, canClose: () => !busy, trapTab: true});
 
   useEffect(() => {
     const abort = new AbortController();
@@ -88,18 +81,7 @@ export function RotateSessionDialog({
       ref={ref}
       className="switch-engine-dialog rotate-session-dialog"
       aria-labelledby="rotate-session-title"
-      onCancel={(e) => {
-        if (busy) e.preventDefault();
-        else onClose();
-      }}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape' && isImeComposing(e)) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-        containModalTab(e);
-      }}
+      {...dialogProps}
     >
       <header className="switch-engine-header">
         <div>

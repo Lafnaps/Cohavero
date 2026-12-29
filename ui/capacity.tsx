@@ -6,6 +6,7 @@ import React, {
   useState,
 } from "react";
 import "./capacity.css";
+import {browserStorage} from './local-store';
 import {workspaceJson} from './connection';
 import {subscribeTopic} from './resource-refresh';
 import {quotaSummary as summary, quotaWindowFresh as fresh} from './quota-presentation';
@@ -379,7 +380,7 @@ function AccountCard({ account: a, onClose }: any) {
   const storage = "aw-reset-" + a.id;
   const [intent, setIntent] = useState<any>(() => {
     try {
-      return JSON.parse(localStorage.getItem(storage) || "null");
+      return JSON.parse(browserStorage.getItem(storage) || "null");
     } catch {
       return null;
     }
@@ -392,7 +393,7 @@ function AccountCard({ account: a, onClose }: any) {
     intent && ctx.data.resets.find((r: any) => r.id === intent.id);
   useEffect(() => {
     if (receipt && ["completed", "unavailable"].includes(receipt.status)) {
-      localStorage.removeItem(storage);
+      browserStorage.removeItem(storage);
       setIntent(null);
       setResult(
         receipt.status === "completed"
@@ -424,17 +425,18 @@ function AccountCard({ account: a, onClose }: any) {
     setError("");
     setResult("");
     try {
-      localStorage.setItem(
+      const saved = browserStorage.trySetItem(
         storage,
         JSON.stringify({ id: request.id, group: request.group }),
       );
+      if (!saved) throw Error(t('app.storageWarning'));
       setIntent(request);
       const { receipt: r } = await post(
         "/accounts/" + encodeURIComponent(a.id) + "/reset",
         { id: request.id, group: request.group },
       );
       if (["completed", "unavailable"].includes(r.status)) {
-        localStorage.removeItem(storage);
+        browserStorage.removeItem(storage);
         setIntent(null);
         setResult(
           r.status === "completed"
@@ -449,7 +451,7 @@ function AccountCard({ account: a, onClose }: any) {
       ctx.refresh();
     } catch (e: any) {
       if (e.notSent) {
-        localStorage.removeItem(storage);
+        browserStorage.removeItem(storage);
         setIntent(null);
       }
       setError(e.message);

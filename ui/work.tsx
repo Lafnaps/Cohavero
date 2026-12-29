@@ -2,6 +2,7 @@ import { createPortal } from "react-dom";
 import React, { useEffect, useRef, useState } from "react";
 import {FileLink} from './file-preview';
 import {EntityTreePicker} from './entity-tree-picker';
+import {browserStorage} from './local-store';
 import {sameWorkInspection,type WorkInspectionEligibility} from './connection';
 import {currentWorkInspection,getResumeInspectionUnknown} from './activity-state';
 import {validActivity} from './attention-state';
@@ -162,8 +163,28 @@ export function WorkBoard({
   const identity = project + "/" + entity,
     current = useRef(identity);
   current.current = identity;
-  const intent = useRef<any>(null);
+  const intent = useRef<{ to: string; text: string; key: string; kind: "task" } | null>(null);
   const draftKey = "aw-work-intent:" + identity;
+  function restoreDraft() {
+    const listed = browserStorage.listKeys(draftKey + ":");
+    const key = [...listed.keys].sort()[0];
+    if (!key) return;
+    const saved = browserStorage.getItem(key);
+    if (saved === null) return;
+    try {
+      const draft = JSON.parse(saved);
+      if (typeof draft?.to !== "string" || typeof draft.text !== "string" ||
+          typeof draft.key !== "string" || !draft.key || key !== draftKey + ":" + draft.key ||
+          draft.kind !== "task") {
+        throw Error(t('work.verifyPriorSendFirst'));
+      }
+      intent.current = draft;
+      setTo(draft.to);
+      setText(draft.text);
+    } catch (e) {
+      setError(t('work.restoreDraftFailed', { error: e instanceof Error ? e.message : String(e) }));
+    }
+  }
   const route =
     "/workspace" + (entity ? "?entity=" + encodeURIComponent(identity) : "");
   const reload = async () => {
@@ -180,19 +201,7 @@ export function WorkBoard({
     setTo(entity ? identity : "");
     setText("");
     intent.current = null;
-    try {
-      const key = Object.keys(localStorage)
-        .filter((key) => key.startsWith(draftKey + ":"))
-        .sort()[0];
-      const saved = key ? localStorage.getItem(key) : null;
-      if (saved) {
-        intent.current = JSON.parse(saved);
-        setTo(intent.current.to);
-        setText(intent.current.text);
-      }
-    } catch (e: any) {
-      setError(t('work.restoreDraftFailed', { error: e.message }));
-    }
+    restoreDraft();
     const read = async () => {
       if (pending) return;
       pending = true;
@@ -226,38 +235,34 @@ export function WorkBoard({
     setError("");
     const expected = current.current;
     try {
-      if (!intent.current)
-        intent.current = {
-          to,
-          text: text.trim(),
-          key: crypto.randomUUID(),
-          kind: "task",
-        };
+      const createdFreshIntent = !intent.current;
+      intent.current ??= {
+        to,
+        text: text.trim(),
+        key: crypto.randomUUID(),
+        kind: "task",
+      };
       if (intent.current.to !== to || intent.current.text !== text.trim())
         throw Error(t('work.verifyPriorSendFirst'));
       // Persist the exact intent before every POST, including retries after lost ACK.
       const sending = intent.current,
         recordKey = draftKey + ":" + sending.key;
-      localStorage.setItem(recordKey, JSON.stringify(sending));
+      if (!browserStorage.trySetItem(recordKey, JSON.stringify(sending))) {
+        if (createdFreshIntent) intent.current = null;
+        throw Error(t('app.storageWarning'));
+      }
       await post("/workspace/send", sending);
-      localStorage.removeItem(recordKey);
+      browserStorage.removeItem(recordKey);
       if (current.current === expected && intent.current?.key === sending.key) {
         intent.current = null;
         setText("");
-        const nextKey = Object.keys(localStorage)
-          .filter((key) => key.startsWith(draftKey + ":"))
-          .sort()[0];
-        if (nextKey) {
-          intent.current = JSON.parse(localStorage.getItem(nextKey)!);
-          setTo(intent.current.to);
-          setText(intent.current.text);
-        }
+        restoreDraft();
         await reload();
       }
     } catch (e: any) {
       if (current.current === expected) {
         if (e.notAccepted && intent.current) {
-          localStorage.removeItem(draftKey + ":" + intent.current.key);
+          browserStorage.removeItem(draftKey + ":" + intent.current.key);
           intent.current = null;
         }
         setError(e.message);

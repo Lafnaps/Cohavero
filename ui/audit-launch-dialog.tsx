@@ -2,14 +2,10 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import type {Engine} from '../src/types';
 import {engineLabel} from './gemini-state';
-import {containModalTab} from './modal-focus';
-import {
-  CUSTOM_MODEL_SENTINEL,
-  buildModelPickerOptions,
-  type RawLiveModel,
-} from './model-picker-options';
+import {loadDialogModelCatalog, ModelAndEffortFields, useImeSafeDialogProps, useModalDialogLifecycle} from './engine-dialog-shared';
+import {buildModelPickerOptions, type RawLiveModel} from './model-picker-options';
 import {subscribeTopic} from './resource-refresh';
-import {isImeComposing, useI18n} from './i18n/index.ts';
+import {useI18n} from './i18n/index.ts';
 import './switch-engine.css';
 
 interface ProfileOption {
@@ -59,7 +55,6 @@ export function AuditLaunchDialog({
 }) {
   const {t} = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
-  const composingRef = useRef(false);
   const submitting = useRef(false);
   const intentKeyRef = useRef<string>(makeClientAuditKey());
 
@@ -99,15 +94,8 @@ export function AuditLaunchDialog({
     Record<string, {models: RawLiveModel[]; source?: string; local?: boolean; warning?: string}>
   >({});
 
-  useEffect(() => {
-    const opener = document.querySelector<HTMLElement>('.chat-actions-menu > summary');
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => {
-      dialog?.close();
-      if (opener?.isConnected && !document.querySelector('dialog[open]')) opener.focus({preventScroll: true});
-    };
-  }, []);
+  useModalDialogLifecycle(ref, {restoreFocus: 'chat-actions-menu'});
+  const dialogProps = useImeSafeDialogProps({onClose, canClose: () => !submitting.current, trapTab: true});
 
   const [catalogRev, setCatalogRev] = useState(0);
   useEffect(() => subscribeTopic(['model_catalog'], () => setCatalogRev((n) => n + 1)), []);
@@ -117,24 +105,11 @@ export function AuditLaunchDialog({
 
   useEffect(() => {
     if (!engine || !profile?.id) return;
-    const abort = new AbortController();
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]);
     const cacheKey = `${engine}:${profile.id}`;
-    get('/model-catalog?engine=' + encodeURIComponent(engine) + '&profile=' + encodeURIComponent(profile.id), {signal})
-      .then((res: any) => {
-        if (abort.signal.aborted) return;
-        const entries: RawLiveModel[] = Array.isArray(res?.catalog?.models) ? res.catalog.models : [];
-        setCatalogModels((old) => ({
-          ...old,
-          [cacheKey]: {
-            models: entries,
-            source: res?.catalog?.source || 'fallback',
-            local: !!res?.catalog?.local,
-          },
-        }));
-      })
-      .catch(() => {});
-    return () => abort.abort();
+    const url = '/model-catalog?engine=' + encodeURIComponent(engine) + '&profile=' + encodeURIComponent(profile.id);
+    return loadDialogModelCatalog(get, url, (entry) => {
+      setCatalogModels((old) => ({...old, [cacheKey]: entry}));
+    });
   }, [engine, profile?.id, get, catalogRev]);
 
   const catalogKey = `${engine || ''}:${profileId || ''}`;
@@ -232,32 +207,12 @@ export function AuditLaunchDialog({
     }
   }
 
-  const selectValue = customMode
-    ? CUSTOM_MODEL_SENTINEL
-    : modelOptions.some((o) => o.id === model.trim())
-      ? model.trim()
-      : modelOptions[0]?.id || '';
-
   return createPortal(
     <dialog
       ref={ref}
       className="engine-switch-dialog"
       aria-labelledby="audit-launch-title"
-      onCompositionStart={() => { composingRef.current = true; }}
-      onCompositionEnd={() => { composingRef.current = false; }}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape' && (composingRef.current || isImeComposing(e))) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-        containModalTab(e);
-      }}
-      onCancel={(e) => {
-        e.preventDefault();
-        if (composingRef.current) return;
-        if (!submitting.current) onClose();
-      }}
+      {...dialogProps}
     >
       <div className="engine-switch-header">
         <div>
@@ -300,54 +255,19 @@ export function AuditLaunchDialog({
                 ))}
               </select>
             </label>
-            <label>
-              {t('newChat.model')}
-              <select
-                aria-label={t('audit.modelAria')}
-                value={selectValue}
-                onChange={(e) => {
-                  if (e.target.value === CUSTOM_MODEL_SENTINEL) setCustomMode(true);
-                  else {
-                    setCustomMode(false);
-                    setModel(e.target.value);
-                  }
-                }}
-              >
-                {modelOptions.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-                <option value={CUSTOM_MODEL_SENTINEL}>{t('newChat.customModelOption')}</option>
-              </select>
-            </label>
-            {customMode && (
-              <label>
-                {t('newChat.modelIdLabel')}
-                <input
-                  aria-label={t('audit.customModelAria')}
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  autoComplete="off"
-                />
-              </label>
-            )}
-            {!customMode && availableEfforts.length > 0 && (
-              <label>
-                {t('audit.effortLabel')}
-                <select
-                  aria-label={t('audit.effortAria')}
-                  value={availableEfforts.includes(effort) ? effort : availableEfforts[0]}
-                  onChange={(e) => setEffort(e.target.value)}
-                >
-                  {availableEfforts.map((lvl) => (
-                    <option key={lvl} value={lvl}>
-                      {lvl}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            <ModelAndEffortFields
+              modelOptions={modelOptions}
+              model={model}
+              customMode={customMode}
+              availableEfforts={availableEfforts}
+              effort={effort}
+              modelAria={t('audit.modelAria')}
+              customModelAria={t('audit.customModelAria')}
+              effortAria={t('audit.effortAria')}
+              setCustomMode={setCustomMode}
+              setModel={setModel}
+              setEffort={setEffort}
+            />
             <label>
               {t('audit.goalLabel')}
               <textarea

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { browserStorage } from "./local-store";
 import { chatLabels, needsAttention, inProgress } from "./session-helpers";
 import { readPreference } from "./workbench";
 import {ResourceRefresh, stableSnapshot} from './resource-refresh';
@@ -120,10 +121,17 @@ export function SaveRequest({ chat, messages = [], post, api, onRefresh }: any) 
     let value = intent;
     if (!value || terminal) value = { id: (globalThis.crypto?.randomUUID?.() || "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (Number(c) ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))).toString(16))), text: "Save state", attachments: [], mode: "queue" };
     try {
-      localStorage.setItem(storage, JSON.stringify(value)); setIntent(value); setReceipt(null); setChecked(false);
+      if (!browserStorage.trySetItem(storage, JSON.stringify(value))) throw Error(t('app.storageWarning'));
+      setIntent(value); setReceipt(null); setChecked(false);
       await post(`/conversations/${chat}/messages`, { id: value.id, text: value.text, attachments: [], mode: "queue", continuationMode: "single_step" });
-      value = { ...value, acknowledged: true }; localStorage.setItem(storage, JSON.stringify(value)); setIntent(value); onRefresh();
-    } catch (e: any) { setError(e.message); if (e.notAccepted) { localStorage.removeItem(storage); setIntent(null); } }
+      value = { ...value, acknowledged: true };
+      browserStorage.setItem(storage, JSON.stringify(value));
+      setIntent(value); onRefresh();
+    } catch (e) {
+      const error = e as { message: string; notAccepted?: boolean };
+      setError(error.message);
+      if (error.notAccepted) { browserStorage.removeItem(storage); setIntent(null); }
+    }
     finally { pending.current = false; setBusy(false); }
   }
   const status = message?.status === "completed" || message?.status === "steered_completed" ? t('saveReq.completed')

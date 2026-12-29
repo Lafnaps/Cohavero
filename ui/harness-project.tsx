@@ -1,5 +1,6 @@
 import React, {useEffect, useId, useRef, useState} from 'react';
-import {isImeComposing, useI18n} from './i18n/index.ts';
+import {useI18n} from './i18n/index.ts';
+import {useImeSafeDialogProps, useModalDialogLifecycle} from './engine-dialog-shared';
 import {projectUuid, type HarnessApi, type HarnessSelection, type ProjectIdentity, type ProjectProperties} from './harness-data';
 import {HarnessScopePanel} from './harness-v2';
 import './harness-project.css';
@@ -22,43 +23,19 @@ export function HarnessProjectDialog({
 }) {
   const {t} = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
-  const composingRef = useRef(false);
   const title = useId();
   const [tab, setTab] = useState<'properties' | 'harness'>('properties');
   const id = projectUuid(project);
 
-  useEffect(() => {
-    const box = dialog.current!;
-    const previous = document.activeElement as HTMLElement | null;
-    if (!box.open) box.showModal();
-    return () => {
-      if (box.open) box.close();
-      previous?.focus();
-    };
-  }, []);
+  useModalDialogLifecycle(dialog, {restoreFocus: 'active-element'});
+  const dialogProps = useImeSafeDialogProps({onClose});
 
   return (
     <dialog
       ref={dialog}
       className="harness-dialog"
       aria-labelledby={title}
-      onCompositionStart={() => {
-        composingRef.current = true;
-      }}
-      onCompositionEnd={() => {
-        composingRef.current = false;
-      }}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' && (composingRef.current || isImeComposing(event))) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
-      }}
-      onCancel={(event) => {
-        event.preventDefault();
-        if (composingRef.current) return;
-        onClose();
-      }}
+      {...dialogProps}
     >
       <header>
         <div>

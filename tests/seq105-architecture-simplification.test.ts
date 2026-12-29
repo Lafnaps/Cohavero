@@ -67,11 +67,12 @@ test('SEQ105-1: Part 1 dead modules/scripts removed while Part 2 modules and con
     assert.equal(fs.existsSync(path.resolve(rel)), false, `${rel} must be removed in Part 2.2/2.3`);
   }
 
+  const storageCodecs = ['src/storage-codec.ts', 'src/storage-block-codec.ts'];
   const preservedPart2 = [
     'src/harness-runtime/project-manifest.ts',
     'src/harness-v2/resolver.ts',
     'ui/harness-project.tsx',
-    'src/storage-codec.ts',
+    ...storageCodecs,
     'src/harness-history/schema.sql',
     'src/chat-history.ts',
     'ui/assets/running-static.png',
@@ -80,10 +81,12 @@ test('SEQ105-1: Part 1 dead modules/scripts removed while Part 2 modules and con
     assert.equal(fs.existsSync(path.resolve(rel)), true, `${rel} must be preserved`);
   }
 
-  const storageCodecTs = fs.readFileSync(path.resolve('src/storage-codec.ts'), 'utf8');
-  assert.doesNotMatch(storageCodecTs, /cohavero-shared/);
-  assert.doesNotMatch(storageCodecTs, /publishShared/);
-  assert.doesNotMatch(storageCodecTs, /CVPK0001/);
+  for (const rel of storageCodecs) {
+    const storageCodecTs = fs.readFileSync(path.resolve(rel), 'utf8');
+    assert.doesNotMatch(storageCodecTs, /cohavero-shared/, rel);
+    assert.doesNotMatch(storageCodecTs, /publishShared/, rel);
+    assert.doesNotMatch(storageCodecTs, /CVPK0001/, rel);
+  }
 
   const configTs = fs.readFileSync(path.resolve('src/config.ts'), 'utf8');
   assert.match(configTs, /historyCatalog\?:/);

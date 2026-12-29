@@ -2,6 +2,7 @@ import {normalizeWorkerContext} from './worker-context-input.ts';
 import {backfillPitfallsFromAuditRuns, ingestAuditFindingsPitfalls, installPitfallsInboxSchema} from './pitfalls-inbox.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
 import {resolveAuditScratchRoot, trackChildScratch} from './ephemeral-scratch.ts';
+import {buildAgyPermissionSettings} from './agy-settings.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
@@ -506,80 +507,7 @@ export function buildAgyReadOnlySettings(
   cwd?: string,
   scratchRoot?: string,
 ): {permissions: {allow: string[]; deny: string[]}} {
-  const allow: string[] = [];
-  const rootScopedTools = new Set(['list_dir', 'find_by_name', 'grep_search']);
-  const addScoped = (tools: string[], dirPath?: string) => {
-    const raw = (dirPath || '').trim();
-    if (!raw) return;
-    const resolved = path.resolve(raw);
-    const bases = [resolved];
-    try {
-      const real = fs.realpathSync(resolved);
-      if (real && !bases.includes(real)) bases.push(real);
-    } catch {}
-    const variants: string[] = [];
-    for (const base of bases) {
-      const cleanWin = base.replace(/[\\/]+$/, '') || base;
-      const cleanPosix = cleanWin.replaceAll('\\', '/');
-      if (!variants.includes(cleanPosix)) variants.push(cleanPosix);
-      if (!variants.includes(cleanWin)) variants.push(cleanWin);
-    }
-    for (const tool of tools) {
-      for (const v of variants) {
-        const sep = v.includes('\\') ? '\\' : '/';
-        if (rootScopedTools.has(tool)) {
-          allow.push(`${tool}(${v})`);
-        }
-        allow.push(`${tool}(${v}${sep}**)`);
-      }
-    }
-  };
-  if (cwd && cwd.trim()) {
-    addScoped(['read_file', 'list_dir', 'find_by_name', 'grep_search'], cwd);
-    if (scratchRoot && scratchRoot.trim()) {
-      addScoped(['read_file'], scratchRoot);
-    }
-  }
-  const winSecretDenies =
-    process.platform === 'win32'
-      ? [
-          'read_file(**\\.env)',
-          'read_file(**\\.env.*)',
-          'read_file(**\\auth.json)',
-          'read_file(**\\.credentials.json)',
-          'read_file(**\\.ssh\\**)',
-        ]
-      : [];
-  return {
-    permissions: {
-      allow: Array.from(new Set(allow)),
-      deny: [
-        'write',
-        'edit',
-        'write_file(*)',
-        'edit_file(*)',
-        'command(*)',
-        'run_command(*)',
-        'search_web(*)',
-        'web_search',
-        'fetch',
-        'read_url_content(*)',
-        'run_workflow(*)',
-        'invoke_subagent(*)',
-        'define_subagent(*)',
-        'swarm(*)',
-        'exit_plan_mode(*)',
-        'schedule(*)',
-        'manage_task(*)',
-        'read_file(**/.env)',
-        'read_file(**/.env.*)',
-        'read_file(**/auth.json)',
-        'read_file(**/.credentials.json)',
-        'read_file(**/.ssh/**)',
-        ...winSecretDenies,
-      ],
-    },
-  };
+  return buildAgyPermissionSettings({mode: 'read_only', cwd, scratchRoot});
 }
 
 function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
