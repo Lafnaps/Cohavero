@@ -37,7 +37,7 @@
     "src/live-model-catalog.ts",
     "src/process-lifecycle.ts",
     "src/quota-refresh.ts",
-    "src/sidecar-audit.ts",
+    "src/sidecar-audit-exec.ts",
     "src/worker-pool-exec.ts",
     "src/worker-pool-git.ts"
   ],

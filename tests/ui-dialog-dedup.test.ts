@@ -362,6 +362,28 @@ test('RotateSessionDialog prevents IME and busy cancellation and closes on ordin
   assert.equal(view.menu.focus.mock.callCount(), 0);
 });
 
+test('RotateSessionDialog blocks cancel in the submit turn before busy renders and allows it after failure', async (ctx) => {
+  const get = async () => ({
+    allowed: true, current: {engine: 'codex', profile: 'target', sharedWithChatIds: []},
+  });
+  const post = ctx.mock.fn(failedPost);
+  const onClose = ctx.mock.fn();
+  const view = await mountDialog(ctx, () => RotateSessionDialog({
+    chatId: 'chat', get, post, onResult() {}, onClose,
+  }).children);
+
+  const idle = view.props();
+  const submission = view.submit();
+  assert.equal(post.mock.callCount(), 1);
+  assert.equal(view.props(), idle);
+  cancel(view.props());
+  await submission;
+  assert.equal(onClose.mock.callCount(), 0);
+  assert.match(view.html(), /role="alert"[^>]*>Submission failed/);
+  cancel(view.props());
+  assert.equal(onClose.mock.callCount(), 1);
+});
+
 test('nested harness forms keep live regions for asynchronous errors, notices and warnings', () => {
   // The dialog SSR snapshots precede the nested forms' asynchronous loads.
   const project = readFileSync(new URL('../ui/harness-project.tsx', import.meta.url), 'utf8');

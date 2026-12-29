@@ -2,9 +2,30 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+// @ts-expect-error The Node ESM CLI has no declaration file.
+import {directImports} from '../scripts/task-context.mjs';
 import {buildAgyPermissionSettings} from '../src/agy-settings.ts';
-import {buildAgyReadOnlySettings} from '../src/sidecar-audit.ts';
+import {buildAgyReadOnlySettings, readCodexWindowsSandboxMode, runCliProcess, sanitizedAuditEnv} from '../src/sidecar-audit.ts';
+import * as auditExec from '../src/sidecar-audit-exec.ts';
 import {buildAgyWorktreeSettings} from '../src/worker-pool-exec.ts';
+
+test('worker and sidecar executors keep runtime and type imports independent', () => {
+  for (const file of ['worker-pool-exec.ts', 'sidecar-audit-exec.ts']) {
+    const source = fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+    const imports: {specifier: string}[] = directImports(source);
+    const forbidden = imports.filter(({specifier}) =>
+      specifier === './sidecar-audit.ts' || specifier === './sidecar-audit-exec.ts',
+    );
+    assert.deepEqual(forbidden, [], file);
+  }
+});
+
+test('the audit service re-exports the original executor functions', () => {
+  assert.strictEqual(buildAgyReadOnlySettings, auditExec.buildAgyReadOnlySettings);
+  assert.strictEqual(readCodexWindowsSandboxMode, auditExec.readCodexWindowsSandboxMode);
+  assert.strictEqual(runCliProcess, auditExec.runCliProcess);
+  assert.strictEqual(sanitizedAuditEnv, auditExec.sanitizedAuditEnv);
+});
 
 const readOnlyDeny = [
   'write', 'edit', 'write_file(*)', 'edit_file(*)', 'command(*)', 'run_command(*)',

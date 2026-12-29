@@ -28,7 +28,7 @@ export function RotateSessionDialog({
   const [removeNativeFile, setRemoveNativeFile] = useState(true);
 
   useModalDialogLifecycle(ref, {restoreFocus: 'chat-actions-menu'});
-  const dialogProps = useImeSafeDialogProps({onClose, canClose: () => !busy, trapTab: true});
+  const dialogProps = useImeSafeDialogProps({onClose, canClose: () => !submitting.current, trapTab: true});
 
   useEffect(() => {
     const abort = new AbortController();
@@ -91,7 +91,7 @@ export function RotateSessionDialog({
           </p>
         </div>
         <button type="button" className="icon-btn" aria-label={t('common.close')} disabled={busy} onClick={onClose}>
-          ×
+          &times;
         </button>
       </header>
 
@@ -100,8 +100,8 @@ export function RotateSessionDialog({
         {cur && (
           <div className="switch-engine-summary">
             <div>
-              <strong>{t('rotate.currentSessionLabel')}</strong> {engineLabel(cur.engine)} · <bdi>{cur.profile}</bdi>
-              {cur.nativeId ? ` (${cur.nativeId.slice(0, 8)}…)` : ''}
+              <strong>{t('rotate.currentSessionLabel')}</strong> {engineLabel(cur.engine)} &middot; <bdi>{cur.profile}</bdi>
+              {cur.nativeId ? ` (${cur.nativeId.slice(0, 8)}\u2026)` : ''}
             </div>
             {cur.supportsFileArchive && (
               <div>

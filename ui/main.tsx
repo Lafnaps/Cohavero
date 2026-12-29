@@ -9,7 +9,7 @@ import {useChatComposer} from './use-chat-composer';
 import {useBoundConversationSession} from './use-bound-conversation-session';
 import {useWorkspacePanels} from './use-workspace-panels';
 import {Question} from './chat-question';
-import {buildChatTimeline, deferredTurnAnchors, mergeCappedTasksRefresh, mergeOlderTaskPageWithBridge, newId, pickDefaultSplitChat, readLocal, reconcileTaskOlderOnLiveUpdate, recordLiveTailIntoPendingBridge, saveReadingPosition, type PendingOlderTaskBridge, type TaskOlderState} from './chat-reading-helpers';
+import {buildChatTimeline, deferredTurnAnchors, mergeCappedTasksRefresh, newId, pickDefaultSplitChat, readLocal, reconcileTaskOlderOnLiveUpdate, recordLiveTailIntoPendingBridge, type PendingOlderTaskBridge, type TaskOlderState} from './chat-reading-helpers';
 import {validGeminiVariant,type GeminiCliCatalog,type GeminiVariantSelection} from './gemini-cli-catalog';
 import {engineLabel,selectableProfile,boundGeminiSettings} from './gemini-state';
 import { participant } from "./participants";
@@ -27,16 +27,15 @@ import {useProgressFeed} from './use-progress-feed';
 import {ExecutionClock} from './execution-clock';
 import {acceptWorkspaceDetail, withLivePending} from './attention-state';
 import {mergeChatDelta} from './chat-delta';
-import {tailWindow,savedMessageWindow,messageWindowKey,messageWindowRoute,adjacentMessageWindow,captureReadingAnchor,restoreReadingAnchor,type ChatWindow,type ReadingAnchor} from './message-window';
+import {tailWindow,savedMessageWindow,messageWindowKey,messageWindowRoute,captureReadingAnchor,restoreReadingAnchor,type ChatWindow,type ReadingAnchor} from './message-window';
 import {effectiveSettings} from './effective-settings';
 import { ImagePreviewProvider } from "./image-preview";
 import { ProgressTime } from "./chat-progress";
 import {
   useChatContext,
-  QuickSwitch,
   SaveRequest,
 } from "./usability";
-import { RightPanelResize, SelectionQuote, Diagnostics } from "./compact";
+import { RightPanelResize, SelectionQuote } from "./compact";
 import { ChatHistory } from "./chat-history";
 
 import { CompletionAlerts } from './completion-alerts';
@@ -104,27 +103,19 @@ import {PendingInputsSection} from './pending-input';
 import './theme.css';
 import {type CodexSpeed} from '../src/codex-speed';
 import {nativePageBinding,sameNativePageBinding,nativeReaderKey,prefetchNativePage,selectedNativeTail,type NativePrefetch} from './native-reader';
-import {observeFollowBottom} from './scroll-follow';
-import {ScrollToBottomButton, scrollElementToBottom} from './scroll-to-bottom';
+import {ScrollToBottomButton} from './scroll-to-bottom';
+import {MainEmptyStage} from './main-empty-stage';
+import {MainHistoryShellOverlay, MainOverlays} from './main-overlays';
+import {useMainScrollAndJump} from './use-main-scroll-and-jump';
 import {lazyPanel} from "./lazy-panel";
 const ActiveWorkersModal=lazyPanel(()=>import("./active-workers-monitor").then(m=>({default:m.ActiveWorkersModal})));
-const ProjectFoldersModal=lazyPanel(()=>import("./project-folders-modal").then(m=>({default:m.ProjectFoldersModal})));
 const SplitPane=lazyPanel(()=>import("./split-pane").then(m=>({default:m.SplitPane})));
-const Settings=lazyPanel(()=>import("./settings").then(m=>({default:m.Settings})));
 const TasksDrawer=lazyPanel(()=>import("./tasks-drawer").then(m=>({default:m.TasksDrawer})));
-const ProjectOverview=lazyPanel(()=>import("./projects").then(m=>({default:m.ProjectOverview})));
-const HarnessScopeDialog=lazyPanel(()=>import("./harness-v2").then(m=>({default:m.HarnessScopeDialog})));
-const ModelConnections=lazyPanel(()=>import("./projects").then(m=>({default:m.ModelConnections})));
-const HistorySearch=lazyPanel(()=>import("./search").then(m=>({default:m.HistorySearch})));
-const SearchContext=lazyPanel(()=>import("./search").then(m=>({default:m.SearchContext})));
-const ConversationHistoryView=lazyPanel(()=>import("./conversation-history-view").then(m=>({default:m.ConversationHistoryView})));
-const NewChatModal=lazyPanel(()=>import("./new-chat-modal").then(m=>({default:m.NewChatModal})));
 const SwitchEngineDialog=lazyPanel(()=>import("./switch-engine-dialog").then(m=>({default:m.SwitchEngineDialog})));
 const RotateSessionDialog=lazyPanel(()=>import("./rotate-session-dialog").then(m=>({default:m.RotateSessionDialog})));
 const AuditLaunchDialog=lazyPanel(()=>import("./audit-launch-dialog").then(m=>({default:m.AuditLaunchDialog})));
 const ChatEventLogDialog=lazyPanel(()=>import("./chat-event-log-dialog").then(m=>({default:m.ChatEventLogDialog})));
 const TaskLimitsDialog=lazyPanel(()=>import("./task-limits-dialog").then(m=>({default:m.TaskLimitsDialog})));
-const SessionOverview=lazyPanel(()=>import("./sessions").then(m=>({default:m.SessionOverview})));
 const WorkInspection=lazyPanel(()=>import("./work").then(m=>({default:m.WorkInspection})));
 const HistoryArchives=lazyPanel(()=>import("./history-archives").then(m=>({default:m.HistoryArchives})));
 type Chat = {
@@ -207,12 +198,9 @@ function App() {
   const chats:Chat[]=useMemo(() => withLivePending(currentChatSnapshots(chatRows,detail?.conversation),detail), [chatRows,detail]);
   const chatsRef=useRef<Chat[]>(chats);
   chatsRef.current=chats;
+  const panels = useWorkspacePanels({selected, selectedRef, hasDetail: !!detail});
   const {
-    foldersModalOpen,
-    foldersModalOpener,
     openFoldersModal,
-    closeFoldersModal,
-    connectionsOpen,
     setConnectionsOpen,
     toolsOpen,
     setToolsOpen,
@@ -228,8 +216,6 @@ function App() {
     setLaneHarnessTarget,
     settings,
     setSettings,
-    settingsSection,
-    setSettingsSection,
     openChatSettings,
     quickSwitch,
     setQuickSwitch,
@@ -268,7 +254,7 @@ function App() {
     dismissedStatusBanners,
     toggleStatusBanner,
     dismissStatusBanner,
-  } = useWorkspacePanels({selected, selectedRef, hasDetail: !!detail});
+  } = panels;
   const [errorState, setErrorState] = useState<StoredUiError | string | null>(null);
   const setError = useCallback((v: StoredUiError | string | null) => setErrorState(v || null), []);
   const error = useMemo(() => renderStoredUiError(errorState, locale, t), [errorState, locale, t]);
@@ -406,7 +392,6 @@ function App() {
   const loadingMoreCompletedRef = useRef(false);
   const [tailTransitionPending, setTailTransitionPending] = useState(false);
   const [taskOlder, setTaskOlder] = useState<TaskOlderState | null>(null);
-  const [pendingJump, setPendingJump] = useState<{chat: string; messageId: string} | null>(null);
   const includeTaskParam = useMemo(
     () => [...new Set([taskSelection, detailTaskId].filter(Boolean))].join(","),
     [taskSelection, detailTaskId],
@@ -706,7 +691,6 @@ function App() {
   const [filter, setFilter] = useState("all");
   const [activity, setActivity] = useState<any[]>([]);
   const [activityOpen, setActivityOpen] = useState(false);
-  const [loadingHistory, setLoadingHistory] = useState(false);
   const [engine, setEngine] = useState("codex");
   const [profile, setProfile] = useState("");
   const [creationEffort,setCreationEffort]=useState("");
@@ -1190,11 +1174,6 @@ function App() {
       prefetched?.cancel();
     };
   }, [selected]);
-  const attachScroller=useCallback((box:HTMLDivElement|null)=>{
-    scroller.current=box;
-    if(box){const disconnect=observeFollowBottom(box,()=>scrollFollow.current);return ()=>{disconnect();if(scroller.current===box)scroller.current=null;};}
-  },[]);
-  const scrollInputAt = useRef(0);
   const scrollAnchor = useRef<(ReadingAnchor & {id:string}) | null>(null);
   useLayoutEffect(() => {
     const anchor = scrollAnchor.current;
@@ -1341,7 +1320,6 @@ function App() {
     () => buildChatTimeline(progressRows, effectiveDetail, taskSelection),
     [progressRows, effectiveDetail, taskSelection],
   );
-  const readingRestore = useRef("");
   const progressTasks = progressTaskData.chat === selected && c?.id === selected ? progressTaskData.tasks : null;
   const foldGroups = useMemo(
     () => completedProgressGroups(
@@ -1354,40 +1332,6 @@ function App() {
     [timeline, collapseProgress, progressTasks, progressRows, expandedFoldIds],
   );
   const foldedProgress = foldGroups.folds;
-  function rememberReading() {
-    saveReadingPosition(scroller.current, selectedRef.current, detail, taskSelection, readingRestore.current, scrollFollow.current);
-  }
-  useLayoutEffect(() => {
-    const key = selected + ":" + taskSelection,
-      box = scroller.current;
-    if (!box || !c || c.id !== selected || readingRestore.current === key) return;
-    const saved = readLocal(
-      "aw-reading-" + key,
-      readLocal("aw-reading-" + selected, {}),
-    );
-    scrollFollow.current = saved.follow !== false;
-    if (!scrollFollow.current) {
-      const item = [
-        ...box.querySelectorAll<HTMLElement>("[data-message-id]"),
-      ].find((e) => e.dataset.messageId === saved.anchor&&e.getClientRects().length&&e.getBoundingClientRect().height>0);
-      if (!item && saved.anchor?.startsWith("native:") && (nativeHistoryState?.chat !== c.id || !nativeHistoryState?.done)) return;
-      // Progress and connection rows arrive independently of the message page.
-      // Do not consume their saved anchor while that source is still loading.
-      if (!item && saved.anchor && (progressSummary?.chat !== c.id || (!progressSummary.done && !progressSummary.failed))) return;
-      box.scrollTop = item
-        ? box.scrollTop +
-          item.getBoundingClientRect().top -
-          box.getBoundingClientRect().top -
-          (saved.offset || 0)
-        : saved.top || 0;
-    } else box.scrollTop = box.scrollHeight;
-    readingRestore.current = key;
-  }, [selected, taskSelection, detail, nativeHistoryState, progressRows, progressSummary]);
-  useEffect(() => {
-    const save = () => rememberReading();
-    window.addEventListener("pagehide", save);
-    return () => window.removeEventListener("pagehide", save);
-  }, [selected, taskSelection, detail]);
   function visitBatch({conversationId, batchId, cardMessageId}: NonNullable<typeof batchJump>) {
     setMonitorOpen(false);
     setSplitMobilePane('primary');
@@ -1430,6 +1374,18 @@ function App() {
     const timeout = window.setTimeout(() => setBatchJump(null), 30000);
     return () => clearTimeout(timeout);
   }, [batchJump]);
+  const {
+    attachScroller, scrollHandlers, scrollInputAt, readingRestore, rememberReading, moveHistory,
+    loadingHistory, setLoadingHistory, setPendingJump, scrollChatToBottom, scrollToMessageId,
+    isAcceptedJumpWindow, commitJump, jumpToMessage, jump,
+  } = useMainScrollAndJump({
+    selected, selectedRef, chat: c, detail, detailRef, effectiveDetail, setDetail, setDetailError, setError,
+    contentReady, progressRows, progressSummary, nativeHistoryState, nativeReady,
+    scroller, scrollFollow, scrollAnchor, historyWindow, historyContext, setHistoryContext,
+    savedHistoryView, setSavedHistoryView, focusEntry, setFocusEntry, taskSelection, setTaskSelection,
+    taskOlder, setTaskOlder, taskHistoryEpochRef, pendingOlderBridgeRef, setTailTransitionPending,
+    refreshQueue, refreshVersion, activeFetch, retryRefresh, api, dismissOverlayDrawerAfterNav,
+  });
   function choose(id: string) {
     if (id && id === selectedRef.current) {
       setSidebar(false);
@@ -1534,91 +1490,6 @@ function App() {
       controller.abort();
     };
   }, [creating, entity, engine]);
-  async function moveHistory(direction:'before'|'after'|'tail') {
-    if (loadingHistory) return;
-    const id = selectedRef.current;
-    if (direction === 'before' && historyWindow.current.direction === 'task') {
-      const taskId = historyWindow.current.taskId;
-      const prior = taskOlder && taskOlder.chat === id && taskOlder.taskId === taskId ? taskOlder : null;
-      const cursor = prior ? prior.oldestCursor : detail?.oldestCursor;
-      const canLoadMore = prior ? prior.hasMore : detail?.hasMore;
-      if (!cursor || !canLoadMore) return;
-      const version = refreshVersion.current;
-      const startEpoch = taskHistoryEpochRef.current;
-      const bridge: PendingOlderTaskBridge | null = prior
-        ? null
-        : {chat: id, taskId, epoch: startEpoch, evicted: new Map(), attachments: {}, broken: false};
-      if (bridge) pendingOlderBridgeRef.current = bridge;
-      setLoadingHistory(true);
-      try {
-        const page = await api(messageWindowRoute(id, {direction: 'task', taskId, before: cursor}));
-        if (
-          selectedRef.current !== id ||
-          version !== refreshVersion.current ||
-          startEpoch !== taskHistoryEpochRef.current ||
-          bridge?.broken
-        ) return;
-        if (scroller.current) scrollAnchor.current = {id, ...captureReadingAnchor(scroller.current)};
-        else scrollAnchor.current = null;
-        scrollFollow.current = false;
-        setTaskOlder((old) =>
-          mergeOlderTaskPageWithBridge(id, taskId, page, old, bridge, detailRef.current),
-        );
-      } catch (e: any) {
-        if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
-      } finally {
-        if (bridge && pendingOlderBridgeRef.current === bridge) pendingOlderBridgeRef.current = null;
-        if (selectedRef.current === id) setLoadingHistory(false);
-      }
-      return;
-    }
-    if ((direction==='before'&&!detail?.hasMore) || (direction==='after'&&!detail?.hasNewer)) return;
-    const window=direction==='tail'?tailWindow():adjacentMessageWindow(detail?.messages||[],direction);
-    if(!window)return;
-    const version=++refreshVersion.current;
-    activeFetch.current?.abort();
-    clearTimeout(retryRefresh.current.detail);
-    setLoadingHistory(true);
-    try {
-      const page=await api(messageWindowRoute(id,window));
-      if (selectedRef.current !== id || version !== refreshVersion.current)
-        return;
-      // A refresh may have started while this navigation awaited its response.
-      // Invalidate that old window before accepting the new one.
-      refreshVersion.current++;
-      activeFetch.current?.abort();
-      if(scroller.current&&direction!=='tail')scrollAnchor.current={id,...captureReadingAnchor(scroller.current)};
-      else scrollAnchor.current=null;
-      historyWindow.current=window;
-      scrollFollow.current=direction==='tail';
-      setDetail((current:any)=>acceptWorkspaceDetail(current,page,performance.now(),{navigation:true}));
-      setDetailError('');
-    } catch (e: any) {
-      if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
-    } finally {
-      if (selectedRef.current === id) setLoadingHistory(false);
-    }
-  }
-  const scrollChatToBottomActionRef = useRef<() => void>(() => {});
-  scrollChatToBottomActionRef.current = () => {
-    scrollInputAt.current = 0;
-    scrollAnchor.current = null;
-    scrollFollow.current = true;
-    const canTailNav = !taskSelection && !historyContext && !savedHistoryView;
-    if (canTailNav && detail?.hasNewer) {
-      if (focusEntry) setFocusEntry(null);
-      void moveHistory('tail');
-      return;
-    }
-    if (canTailNav && !focusEntry && historyWindow.current.direction !== 'tail') {
-      historyWindow.current = tailWindow();
-      refreshQueue.current?.request({ detail: true });
-    }
-    scrollElementToBottom(scroller.current);
-  };
-  const scrollChatToBottom = useCallback(() => {
-    scrollChatToBottomActionRef.current();
-  }, []);
   function toggleActivity(open: boolean) {
     activityOpenRef.current = open;
     setActivityOpen(open);
@@ -1842,7 +1713,7 @@ function App() {
         aria-label={t('app.openSidebar')}
         onClick={() => setSidebar(true)}
       >
-        ☰
+        &#x2630;
       </button>
       <button
         className="desktop-menu icon"
@@ -1854,7 +1725,7 @@ function App() {
         }
         onClick={() => setCollapsed(!collapsed)}
       >
-        ☰
+        &#x2630;
       </button>
     </>
   );
@@ -1870,7 +1741,7 @@ function App() {
       }
       onClick={() => setWide(!wide)}
     >
-      ↔
+      &#x2194;
     </button>
   );
   const splitCandidateChats = useMemo(() => {
@@ -1960,86 +1831,6 @@ function App() {
       openProject(item.project, item.entity);
     if (item.text) setFocusEntry(item);
   };
-  function scrollToMessageId(messageId: string, smooth = true, focusTarget = false): boolean {
-    const box = scroller.current;
-    if (!box || !messageId) return false;
-    const target = [
-      ...box.querySelectorAll<HTMLElement>("[data-message-id]"),
-    ].find((el) => el.dataset.messageId === messageId);
-    if (!target) return false;
-    scrollFollow.current = false;
-    // This scroll is programmatic even immediately after a wheel or drag.
-    scrollInputAt.current = 0;
-    const top = box.scrollTop + target.getBoundingClientRect().top -
-      box.getBoundingClientRect().top - box.clientTop - 16;
-    box.scrollTo({top: Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight)), behavior: smooth ? 'smooth' : 'instant'});
-    if (focusTarget) {
-      if (target.tabIndex < 0) target.tabIndex = -1;
-      target.focus({preventScroll: true});
-    }
-    target.classList.remove("history-jump", "message-jump-highlight");
-    void target.offsetWidth;
-    target.classList.add("history-jump", "message-jump-highlight");
-    setTimeout(() => target.classList.remove("history-jump", "message-jump-highlight"), 2500);
-    return true;
-  }
-  function isAcceptedJumpWindow(accepted: any, page: any, chatId: string, targetMessageId?: string) {
-    if (!accepted || accepted.conversation?.id !== chatId) return false;
-    if (accepted.taskFilterId) return false;
-    if (page?.messageWindow && accepted.messageWindow !== page.messageWindow) return false;
-    if (targetMessageId) {
-      return Array.isArray(accepted.messages) && accepted.messages.some((m: any) => m.id === targetMessageId);
-    }
-    return true;
-  }
-  async function jumpToMessage(messageId: string) {
-    const id = selectedRef.current;
-    if (!id || !messageId) return;
-    if (!taskSelection && !detailRef.current?.taskFilterId && historyWindow.current.direction !== 'task' && scrollToMessageId(messageId, true, true)) {
-      dismissOverlayDrawerAfterNav(false);
-      return;
-    }
-    const version = ++refreshVersion.current;
-    activeFetch.current?.abort();
-    clearTimeout(retryRefresh.current.detail);
-    setLoadingHistory(true);
-    try {
-      const route = messageWindowRoute(id, {direction: 'around', anchorId: messageId});
-      let page = await api(route);
-      if (selectedRef.current !== id || version !== refreshVersion.current) return;
-      let accepted = acceptWorkspaceDetail(detailRef.current, page, performance.now(), {navigation: true});
-      if (!isAcceptedJumpWindow(accepted, page, id, messageId)) {
-        page = await api(route);
-        if (selectedRef.current !== id || version !== refreshVersion.current) return;
-        accepted = acceptWorkspaceDetail(detailRef.current, page, performance.now(), {navigation: true});
-      }
-      if (!isAcceptedJumpWindow(accepted, page, id, messageId)) {
-        throw Error(t('main.reconcileChatFailed'));
-      }
-      refreshVersion.current++;
-      taskHistoryEpochRef.current++;
-      pendingOlderBridgeRef.current = null;
-      activeFetch.current?.abort();
-      historyWindow.current = page.windowAnchor ? {direction: 'around', anchor: page.windowAnchor} : {direction: 'around', anchorId: messageId};
-      scrollFollow.current = false;
-      scrollAnchor.current = null;
-      readingRestore.current = id + ':';
-      setTailTransitionPending(false);
-      setTaskSelection('');
-      setTaskOlder(null);
-      setFocusEntry(null);
-      setHistoryContext(null);
-      setSavedHistoryView(null);
-      setDetail(accepted);
-      setDetailError('');
-      dismissOverlayDrawerAfterNav(false);
-      setPendingJump({chat: id, messageId});
-    } catch (e: any) {
-      if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
-    } finally {
-      if (selectedRef.current === id) setLoadingHistory(false);
-    }
-  }
   async function jumpToTask(taskId: string, originMessageId?: string) {
     const id = selectedRef.current;
     if (!id || !taskId) return;
@@ -2066,55 +1857,12 @@ function App() {
       if (!isAcceptedJumpWindow(accepted, page, id, targetId || undefined)) {
         throw Error(t('main.reconcileChatFailed'));
       }
-      refreshVersion.current++;
-      taskHistoryEpochRef.current++;
-      pendingOlderBridgeRef.current = null;
-      activeFetch.current?.abort();
-      historyWindow.current = page.windowAnchor ? {direction: 'around', anchor: page.windowAnchor} : tailWindow();
-      scrollFollow.current = false;
-      scrollAnchor.current = null;
-      readingRestore.current = id + ':';
-      setTailTransitionPending(false);
-      setTaskSelection('');
-      setTaskOlder(null);
-      setFocusEntry(null);
-      setHistoryContext(null);
-      setSavedHistoryView(null);
-      setDetail(accepted);
-      setDetailError('');
-      dismissOverlayDrawerAfterNav(false);
-      if (targetId) setPendingJump({chat: id, messageId: targetId});
+      commitJump(id, page.windowAnchor ? {direction: 'around', anchor: page.windowAnchor} : tailWindow(), accepted, targetId);
     } catch (e: any) {
       if (selectedRef.current === id) setError(captureServerError(e, 'proxy'));
     } finally {
       if (selectedRef.current === id) setLoadingHistory(false);
     }
-  }
-  useEffect(() => {
-    if (!pendingJump) return;
-    if (pendingJump.chat !== selected) {
-      setPendingJump(null);
-      return;
-    }
-    if (!c || !scroller.current || taskSelection) return;
-    if (scrollToMessageId(pendingJump.messageId, true, true)) {
-      setPendingJump(null);
-    }
-  }, [pendingJump, selected, c, effectiveDetail, taskSelection, contentReady]);
-  useEffect(() => {
-    if (!pendingJump) return;
-    const timer = window.setTimeout(() => setPendingJump(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [pendingJump]);
-  function jump(kind: string) {
-    const nativeAnswer=kind==='result' && nativeReady && nativeHistoryState.readerKey===nativeReaderKey(c)
-      ?nativeHistoryState.latestAnswerId:undefined;
-    const m =
-      kind === "task"
-        ? detail?.messages.findLast((m: any) => m.role === "user")
-        : detail?.messages.findLast((m: any) => m.role === "assistant");
-    if (!nativeAnswer && !m) return;
-    scrollToMessageId(nativeAnswer || m.id, false);
   }
   const renderQuestion = (q: any, id: string) => (
     <Question
@@ -2196,7 +1944,7 @@ function App() {
           data-message-position={sqlPositions.get(m.id) as number || undefined}
           onClick={() => toggleFoldGroup(m.id)}
         >
-          ☷ {t('main.foldedMessages', { title: completedStage(m, progressTasks)?.title || t('header.progress'), count: foldedProgress.get(m.id) || 0 })} · <ProgressTime value={m.createdAt} />
+          &#x2637; {t('main.foldedMessages', { title: completedStage(m, progressTasks)?.title || t('header.progress'), count: foldedProgress.get(m.id) || 0 })} &middot; <ProgressTime value={m.createdAt} />
         </button>
       </React.Fragment>
     ) : null;
@@ -2259,7 +2007,7 @@ function App() {
             aria-expanded={true}
             onClick={() => toggleFoldGroup(m.id)}
           >
-            ▾ {t('eventLog.collapseInline')} ({fmt.number(expandedFoldCount)})
+            &#x25be; {t('eventLog.collapseInline')} ({fmt.number(expandedFoldCount)})
           </button>
           {itemNode}
         </React.Fragment>
@@ -2379,11 +2127,11 @@ function App() {
                 }
               >
                 <span className="chat-title">
-                  {chat.pinned && <span aria-label={t('main.pinnedAria')}>★ </span>}
+                  {chat.pinned && <span aria-label={t('main.pinnedAria')}>&#x2605; </span>}
                   {insights.items.some(
                     (i: any) =>
                       i.chat === chat.id && matchesUnreadFilter(i,'unread'),
-                  ) && <span className="entity-unread">● </span>}
+                  ) && <span className="entity-unread">&#x25cf; </span>}
                   <bdi>{chat.title}</bdi>
                 </span>
                 <span className="chat-meta">
@@ -2391,7 +2139,7 @@ function App() {
                   <ActivityIndicator state={activity} chatId={chat.id}/>
                   {workerAccent(activity) && activity.kind !== 'running' ? null :
                   chat.activeAudit && activity.kind !== 'running' && canHighlightBackground(activity)
-                    ? (chat.activeAudit.status === 'stopping' ? t('tree.auditStopping') : `${t('tree.auditBadge')} · ${chat.activeAudit.modelLabel}`)
+                    ? (chat.activeAudit.status === 'stopping' ? t('tree.auditStopping') : `${t('tree.auditBadge')} \u00b7 ${chat.activeAudit.modelLabel}`)
                     : activity.label}
                   {chat.activeWorkers && <WorkerChip value={chat.activeWorkers}/>}
                   {chat.activeAudit && (
@@ -2418,7 +2166,7 @@ function App() {
                 }}
               >
                 <span className={"sidebar-archive-caret" + (sidebarArchive.expanded ? "" : " rtl-flip")} aria-hidden="true">
-                  {sidebarArchive.expanded ? "▾" : "▸"}
+                  {sidebarArchive.expanded ? "\u25be" : "\u25b8"}
                 </span>
                 <span className="sidebar-archive-label">{t('sidebar.archive')}</span>
                 <span className="sidebar-archive-count" dir="ltr">{fmt.number(sidebarArchive.totalCount)}</span>
@@ -2459,7 +2207,7 @@ function App() {
         </div>
         <div className="connection">
           <small>
-            {t('sidebar.projectsCount', { count: catalog.projects?.length || 0 })} · {t('sidebar.entitiesCount', { count: catalog.entities.length })}
+            {t('sidebar.projectsCount', { count: catalog.projects?.length || 0 })} &middot; {t('sidebar.entitiesCount', { count: catalog.entities.length })}
           </small>
           {catalog.sync?.error && (
             <small className="alert">{catalog.sync.error}</small>
@@ -2672,7 +2420,7 @@ function App() {
                 <div className="chat-menu-content">
                   <div className="chat-menu-top">
                     {(activeProject || (c && catalog.projects?.find((project:any)=>project.id===c.project))) && <HarnessProjectButton project={activeProject || catalog.projects.find((project:any)=>project.id===c!.project)} api={api} onSaved={()=>refreshQueue.current?.request({catalog:true},true)} selection={{entityId:currentSpec?.id,conversationId:c?.id,taskId:taskSelection || undefined}}/>}
-                    {c && <div className="chat-menu-heading"><strong>{c.title}</strong><small>{c.profile} · {c.model}</small></div>}
+                    {c && <div className="chat-menu-heading"><strong>{c.title}</strong><small>{c.profile} &middot; {c.model}</small></div>}
                   </div>
                   {c && <section className="chat-menu-section" aria-label={t('main.menuSectionWork')}>
                     <h3>{t('main.menuSectionWork')}</h3>
@@ -2768,7 +2516,7 @@ function App() {
         {error && (
           <div role="alert" className="alert">
             <span><ConnectionErrorText message={error}/></span>
-            <button onClick={() => setError("")}>×</button>
+            <button onClick={() => setError("")}>&times;</button>
           </div>
         )}
         {c && resumeFailure?.review && <ResumeBlockerFeedback chat={c} feedback={resumeFailure} onInspect={blocker=>setWorkInspection({conversationId:c.id,nativeSessionId:c.nativeId!,blocker})} onDismiss={()=>setResumeFeedback(old=>({...old,[c.id]:{}}))} onOpenProject={c.project?()=>openProject(c.project):undefined}/>}
@@ -2778,72 +2526,48 @@ function App() {
           setResumeFeedback(old=>({...old,[fresh.id]:{}}));
         }}/>}
         {!c ? (
-          selected ? (
-            <section className="chat-loading" aria-busy={!detailError} aria-label={t('main.loadingSelectedChatAria')}>
-              <div role={detailError ? 'alert' : 'status'}>
-                <p>{detailError ? <ConnectionErrorText message={detailError}/> : t('main.loadingMessages')}</p>
-                {detailError && <button onClick={() => {setDetailError(''); refreshQueue.current?.request({detail:true}, true);}}>{t('main.retryLoad')}</button>}
-                {detailError&&historyWindow.current.direction!=='task'&&(historyWindow.current.anchorId||historyWindow.current.anchorTaskId)&&<button onClick={()=>{
-                  historyWindow.current=tailWindow();scrollFollow.current=true;readingRestore.current=selected+':'+taskSelection;
-                  setDetailError('');refreshQueue.current?.request({detail:true},true);
-                }}>{t('main.openLatestMessages')}</button>}
-              </div>
-            </section>
-          ) : activeProject ? (
-            <ProjectOverview
-              key={activeProject.id + "/" + focusEntity}
-              project={activeProject}
-              folders={catalog.projectFolders || []}
-              onFoldersChanged={refreshCatalog}
-              onProjectChanged={()=>refreshQueue.current?.request({catalog:true},true)}
-              entity={activeEntity}
-              chats={chats}
-              workSummary={workSummary}
-              insights={insights}
-              chatMode={chatMode}
-              setChatMode={setChatMode}
-              focusEntry={focusEntry}
-              clearFocusEntry={() => setFocusEntry(null)}
-              openInsight={openInsight}
-              renderQuestion={renderQuestion}
-              navigation={navigation}
-              uiUpdateAction={<>{monitorButton}{uiUpdateChip}</>}
-              recent={null}
-              widthControl={widthControl}
-              wide={wide}
-              onWideChange={setWide}
-              onProjectOverview={() => openProject(activeProject.id)}
-              api={api}
-              post={post}
-              onOpen={openEntity}
-              onChat={choose}
-              onEntity={visitEntity}
-              newId={newId}
-              onCreated={(e: any, warning: string) => {
-                refreshQueue.current?.request({ catalog: true }, true);
-                openProject(e.project, e.entity);
-                if (warning) setError(warning);
-              }}
-            />
-          ) : (
-            <div className="home-workspace">
-              <SessionOverview
-                projects={catalog.projects || []}
-                entities={catalog.entities || []}
-                chats={chats}
-                workSummary={workSummary}
-                onChat={choose}
-                onSplitChat={openSplitChat}
-                onProject={openProject}
-                onEntity={visitEntity}
-                onNew={() => {
-                  setEntity("");
-                  setTitle("");
-                  setCreating(true);
-                }}
-              />
-            </div>
-          )
+          <MainEmptyStage
+            selected={selected}
+            detailError={detailError}
+            setDetailError={setDetailError}
+            taskSelection={taskSelection}
+            historyWindow={historyWindow}
+            scrollFollow={scrollFollow}
+            readingRestore={readingRestore}
+            refreshQueue={refreshQueue}
+            activeProject={activeProject}
+            activeEntity={activeEntity}
+            focusEntity={focusEntity}
+            catalog={catalog}
+            refreshCatalog={refreshCatalog}
+            chats={chats}
+            workSummary={workSummary}
+            insights={insights}
+            chatMode={chatMode}
+            setChatMode={setChatMode}
+            focusEntry={focusEntry}
+            setFocusEntry={setFocusEntry}
+            openInsight={openInsight}
+            renderQuestion={renderQuestion}
+            navigation={navigation}
+            widthControl={widthControl}
+            wide={wide}
+            setWide={setWide}
+            api={api}
+            post={post}
+            openProject={openProject}
+            openEntity={openEntity}
+            choose={choose}
+            visitEntity={visitEntity}
+            openSplitChat={openSplitChat}
+            setError={setError}
+            uiUpdateAction={<>{monitorButton}{uiUpdateChip}</>}
+            onNew={() => {
+              setEntity("");
+              setTitle("");
+              setCreating(true);
+            }}
+          />
         ) : (
           <div className={'chat-body' + (splitActive ? ' split-active split-mobile-' + splitMobilePane : '')}>
             {splitActive && splitChat && (
@@ -2872,7 +2596,7 @@ function App() {
                   aria-label={t('main.closeSplitAria')}
                   onClick={() => setSplitChatId("")}
                 >
-                  ×
+                  &times;
                 </button>
               </div>
             )}
@@ -2882,55 +2606,7 @@ function App() {
                 className="messages"
                 ref={attachScroller}
                 tabIndex={0}
-                onWheel={() => {
-                  scrollInputAt.current = Date.now();
-                }}
-                onPointerDown={(event) => {
-                  if(event.target===event.currentTarget)scrollInputAt.current = Date.now();
-                }}
-                onTouchStart={() => {
-                  scrollInputAt.current = Date.now();
-                }}
-                onKeyDown={(e) => {
-                  if (
-                    [
-                      "ArrowUp",
-                      "ArrowDown",
-                      "PageUp",
-                      "PageDown",
-                      "Home",
-                      "End",
-                      " ",
-                    ].includes(e.key)
-                  )
-                    scrollInputAt.current = Date.now();
-                }}
-                onScroll={() => {
-                  const e = scroller.current!;
-                  const bottom =
-                    e.scrollHeight - e.scrollTop - e.clientHeight <= 2;
-                  const top = e.scrollTop <= 60;
-                  if (Date.now() - scrollInputAt.current < 1500) {
-                    scrollFollow.current = bottom&&!detail.hasNewer;
-                    // Reaching the visible boundary is a request to continue
-                    // reading. Fetch the adjacent bounded page, keeping its
-                    // overlapping anchor; only the actual tail resumes follow.
-                    if(bottom && !taskSelection && !focusEntry && !historyContext && !savedHistoryView &&
-                        (detail.hasNewer || historyWindow.current.direction!=='tail')) {
-                      void moveHistory(detail.hasNewer?'after':'tail');
-                      return;
-                    }
-                    if(top && effectiveDetail?.hasMore && !loadingHistory && !focusEntry && !historyContext && !savedHistoryView) {
-                      void moveHistory('before');
-                      return;
-                    }
-                  }
-                  if(!scrollFollow.current&&historyWindow.current.direction==='tail'&&detail.messages?.length) {
-                    const middle=detail.messages[Math.floor(detail.messages.length/2)];
-                    historyWindow.current={direction:'around',anchor:middle.position};
-                  }
-                  rememberReading();
-                }}
+                {...scrollHandlers}
               >
                 <div className="message-inner">
                   {taskSelection && <div className="task-filter-notice" role="status" tabIndex={-1}>
@@ -3220,137 +2896,47 @@ function App() {
             />
           );
         })()}
-        {historyContext && <SearchContext key={historyContext.searchDocumentId} item={historyContext} api={api} projects={catalog.projects || []} onReturn={()=>{setHistoryContext(null);setHistorySearch(true);}} onConversation={()=>{setHistoryContext(null);setHistorySearch(false);}}/>}
-        {savedHistoryView && c && <section className="history-context-shell" aria-label={t('main.savedHistoryShellAria')}>
-          <header><h1>{t('main.savedHistoryHeading', { title: c.title })}</h1><button onClick={()=>setSavedHistoryView(null)}>{t('main.backToConversation')}</button></header>
-          <div className="history-context-scroll"><ConversationHistoryView chat={c.id} view={savedHistoryView} task={taskSelection} api={api}/></div>
-          <footer><button className="primary" onClick={()=>setSavedHistoryView(null)}>{t('main.backToConversation')}</button></footer>
-        </section>}
-      </main>
-      {activityOpen && c && (
-        <Diagnostics
-          activity={activity}
-          error={error}
-          onClose={() => toggleActivity(false)}
-        />
-      )}
-      {quickSwitch && (
-        <QuickSwitch
-          projects={catalog.projects || []}
-          chats={chats}
-          onEntity={visitEntity}
-          onChat={choose}
-          onClose={() => setQuickSwitch(false)}
-        />
-      )}
-      {historySearch && (
-        <HistorySearch
-          hidden={!!historyContext}
-          api={api}
-          projects={catalog.projects || []}
-          onOpen={openInsight}
-          onClose={() => {
-            setHistorySearch(false);
-            const el = historySearchTrigger.current;
-            historySearchTrigger.current = null;
-            if (el?.isConnected) requestAnimationFrame(() => { if (el.isConnected) el.focus({preventScroll: true}); });
-          }}
-        />
-      )}
-      {foldersModalOpen && (
-        <ProjectFoldersModal
-          folders={catalog.projectFolders || []}
-          projects={catalog.projects || []}
-          catalogVersion={catalogVersion}
-          api={api}
-          post={post}
-          onFoldersChanged={refreshCatalog}
-          onClose={closeFoldersModal}
-          opener={foldersModalOpener.current}
-        />
-      )}
-      {connectionsOpen && (
-        <ModelConnections
-          connections={catalog.connections || []}
-          post={post}
-          onClose={() => setConnectionsOpen(false)}
-          onChange={() =>
-            refreshQueue.current?.request({ catalog: true }, true)
-          }
-        />
-      )}
-      {settings && c && (
-        <Settings
-          key={c.id}
+        <MainHistoryShellOverlay
           chat={c}
-          projectName={catalog.projects?.find((p: any) => p.id === c.project)?.name || ''}
-          profiles={settingsProfiles}
-          settingsView={displayedSettings}
-          geminiSettings={detail?.geminiSettings}
-          initialSection={settingsSection}
-          get={api}
-          post={post}
-          onSavedSettings={(saved: any) => acceptSavedSettings(c.id, saved)}
-          onClose={() => {
-            setSettings(false);
-            void refresh();
-          }}
-        />
-      )}
-      {creating && (
-        <NewChatModal
-          entity={entity}
-          title={title}
-          setTitle={setTitle}
-          setEntity={setEntity}
-          catalog={catalog}
-          engine={engine}
-          setEngine={setEngine}
-          setModel={setModel}
-          openEntity={openEntity}
-          setProfile={setProfile}
-          setError={setError}
-          openingChat={openingChat}
-          profile={profile}
-          available={available}
-          setCreationEffort={setCreationEffort}
-          setLaunchCheck={setLaunchCheck}
-          setLaunchNotice={setLaunchNotice}
-          model={model}
-          creationEffort={creationEffort}
-          creationSelection={creationSelection}
-          setCreationSelection={setCreationSelection}
-          creationCatalog={creationCatalog}
-          setCreationCatalog={setCreationCatalog}
+          projects={catalog.projects || []}
+          historyContext={historyContext}
+          setHistoryContext={setHistoryContext}
+          setHistorySearch={setHistorySearch}
+          savedHistoryView={savedHistoryView}
+          setSavedHistoryView={setSavedHistoryView}
+          taskSelection={taskSelection}
           api={api}
-          creationProfiles={creationProfiles}
-          launchNotice={launchNotice}
-          launchCheck={launchCheck}
-          error={error}
-          create={create}
-          onClose={() => setCreating(false)}
         />
-      )}
-      {globalHarnessOpen && (
-        <HarnessScopeDialog
-          scope="global"
-          api={api}
-          onClose={() => setGlobalHarnessOpen(false)}
-        />
-      )}
-      {laneHarnessTarget && (
-        <HarnessScopeDialog
-          key={laneHarnessTarget.entityId}
-          scope="lane"
-          projectId={laneHarnessTarget.projectId}
-          entityId={laneHarnessTarget.entityId}
-          title={laneHarnessTarget.title}
-          conversationId={laneHarnessTarget.conversationId}
-          defaultEngine={laneHarnessTarget.defaultEngine}
-          api={api}
-          onClose={() => setLaneHarnessTarget(null)}
-        />
-      )}
+      </main>
+      <MainOverlays
+        chat={c}
+        panels={panels}
+        chats={chats}
+        catalog={catalog}
+        catalogVersion={catalogVersion}
+        api={api}
+        post={post}
+        error={error}
+        activityOpen={activityOpen}
+        activity={activity}
+        toggleActivity={toggleActivity}
+        visitEntity={visitEntity}
+        choose={choose}
+        historyContext={historyContext}
+        openInsight={openInsight}
+        refreshCatalog={refreshCatalog}
+        settingsProfiles={settingsProfiles}
+        displayedSettings={displayedSettings}
+        acceptSavedSettings={acceptSavedSettings}
+        refresh={refresh}
+        geminiSettings={detail?.geminiSettings}
+        newChat={creating ? {
+          entity, title, setTitle, setEntity, engine, setEngine, setModel, openEntity, setProfile, setError,
+          openingChat, profile, available, setCreationEffort, setLaunchCheck, setLaunchNotice, model,
+          creationEffort, creationSelection, setCreationSelection, creationCatalog, setCreationCatalog,
+          creationProfiles, launchNotice, launchCheck, create, onClose: () => setCreating(false),
+        } : null}
+      />
     </div>
     </DocumentScope.Provider>
     </ActivityProvider>
@@ -3399,4 +2985,3 @@ void bootstrapLocale().then((initialLocaleState) => {
     </I18nProvider>,
   );
 });
-

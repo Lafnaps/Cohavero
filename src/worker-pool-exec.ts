@@ -7,7 +7,6 @@ import {applyNonInteractiveGitEnv, type Config} from './config.ts';
 import type {Engine, Profile} from './types.ts';
 import type {WorkerLiveTelemetry, WorkerTimeoutKind, WorkerWorkspaceMode} from './worker-pool-schema.ts';
 import {WorkerStreamTelemetryTracker} from './worker-stream-telemetry.ts';
-import {buildAgyReadOnlySettings} from './sidecar-audit.ts';
 import {buildAgyPermissionSettings} from './agy-settings.ts';
 import {validateGeminiPrintProfileBinding} from './sidecar-audit-context.ts';
 import {childScratchBase} from './ephemeral-scratch.ts';
@@ -388,7 +387,7 @@ export function createDefaultWorkerExecutor(cfg: Config, start: CliLauncher = sp
     const settings =
       input.workspaceMode === 'worktree'
         ? buildAgyWorktreeSettings(input.cwd, input.scratchRoot)
-        : buildAgyReadOnlySettings(input.cwd, input.scratchRoot);
+        : buildAgyPermissionSettings({mode: 'read_only', cwd: input.cwd, scratchRoot: input.scratchRoot});
     fs.writeFileSync(settingsFile, JSON.stringify(settings), 'utf8');
 
     const args = [
