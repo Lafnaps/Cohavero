@@ -9,6 +9,7 @@
           "id": "codex",
           "files": [
             "src/codex.ts",
+            "src/codex-unarchive.ts",
             "src/quota.ts",
             "src/manager-account-ops.ts",
             "src/native-session-verify.ts",
@@ -18,6 +19,7 @@
             "src/process-lifecycle.ts"
           ],
           "testFiles": [
+            "tests/codex-archived-session-recovery.test.ts",
             "tests/switch-and-rotate-missing-session.test.ts",
             "tests/g190-non-interactive-git-and-kill-tree.test.ts",
             "tests/quota.test.ts"

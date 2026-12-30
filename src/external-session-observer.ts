@@ -7,7 +7,8 @@
  * `error` set so destructive operations (session rotation, hygiene compression) keep
  * the original native file untouched rather than guessing the session is idle.
  */
-import {execFile} from 'node:child_process';
+import {execFile, type ExecFileOptionsWithStringEncoding} from 'node:child_process';
+import {promisify} from 'node:util';
 import type {Engine} from './types.ts';
 import type {RunProcess, RunSnapshot} from './entity-session.ts';
 
@@ -26,50 +27,129 @@ export interface ExternalProcessSample {
 
 const UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
-function execFileAsync(
-  file: string,
-  args: string[],
-  timeoutMs: number,
-): Promise<{stdout: string; stderr: string}> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      {
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-        windowsHide: true,
-        encoding: 'utf8',
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-        resolve({stdout: String(stdout ?? ''), stderr: String(stderr ?? '')});
-      },
-    );
-  });
-}
+export const WIN32_PROCESS_ENUM_PY = String.raw`
+import ctypes as c, json, os
+from ctypes import wintypes as w
 
-function parseWindowsProcesses(rawStdout: string): ExternalProcessInfo[] {
+TH32CS_SNAPPROCESS = 2
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ProcessCommandLineInformation = 60
+INVALID_HANDLE_VALUE = w.HANDLE(-1).value
+ERROR_NO_MORE_FILES = 18
+STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+STATUS_BUFFER_TOO_SMALL = 0xC0000023
+STATUS_BUFFER_OVERFLOW = 0x80000005
+MAX_BUFFER = 1024 * 1024
+
+class PROCESSENTRY32W(c.Structure):
+    _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD),
+                ("th32DefaultHeapID", c.c_size_t), ("th32ModuleID", w.DWORD), ("cntThreads", w.DWORD),
+                ("th32ParentProcessID", w.DWORD), ("pcPriClassBase", w.LONG), ("dwFlags", w.DWORD),
+                ("szExeFile", w.WCHAR * 260)]
+
+class UNICODE_STRING(c.Structure):
+    _fields_ = [("Length", w.USHORT), ("MaximumLength", w.USHORT), ("Buffer", c.c_void_p)]
+
+k = c.WinDLL("kernel32", use_last_error=True)
+k.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+k.CreateToolhelp32Snapshot.restype = w.HANDLE
+for step in (k.Process32FirstW, k.Process32NextW):
+    step.argtypes = [w.HANDLE, c.POINTER(PROCESSENTRY32W)]
+    step.restype = w.BOOL
+k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+k.OpenProcess.restype = w.HANDLE
+k.CloseHandle.argtypes = [w.HANDLE]
+k.CloseHandle.restype = w.BOOL
+query = c.WinDLL("ntdll").NtQueryInformationProcess
+query.argtypes = [w.HANDLE, w.ULONG, c.c_void_p, w.ULONG, c.POINTER(w.ULONG)]
+query.restype = w.ULONG
+
+def command_line(pid):
+    h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        if c.get_last_error() in (5, 87):  # Access denied or process gone.
+            return ""
+        raise SystemExit("OpenProcess failed")
+    try:
+        size = 1024
+        while True:
+            buf = c.create_string_buffer(size)
+            needed = w.ULONG()
+            status = query(h, ProcessCommandLineInformation, buf, size, c.byref(needed))
+            if status in (STATUS_INFO_LENGTH_MISMATCH, STATUS_BUFFER_TOO_SMALL, STATUS_BUFFER_OVERFLOW):
+                if size == MAX_BUFFER or needed.value > MAX_BUFFER:
+                    raise SystemExit("Command line exceeds buffer limit")
+                size = min(MAX_BUFFER, max(size * 2, needed.value))
+                continue
+            if status in (0xC0000022, 0xC000010A):  # Access denied or terminating.
+                return ""
+            if status:
+                raise SystemExit("Command line query failed")
+            value = UNICODE_STRING.from_buffer(buf)
+            if not value.Length:
+                return ""
+            start = c.addressof(buf)
+            if (value.Length % 2 or value.Length > value.MaximumLength or not value.Buffer
+                    or value.Buffer < start + c.sizeof(value)
+                    or value.Buffer + value.Length > start + min(needed.value, size)):
+                raise SystemExit("Invalid command line buffer")
+            return c.wstring_at(value.Buffer, value.Length // 2)
+    finally:
+        k.CloseHandle(h)
+
+snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+if not snap or snap == INVALID_HANDLE_VALUE:
+    raise SystemExit("Process snapshot failed")
+try:
+    entry = PROCESSENTRY32W()
+    entry.dwSize = c.sizeof(entry)
+    if not k.Process32FirstW(snap, c.byref(entry)):
+        raise SystemExit("Process enumeration failed")
+    rows = []
+    self_pid = os.getpid()
+    verified = False
+    while True:
+        pid = entry.th32ProcessID
+        if pid:
+            line = command_line(pid)
+            if pid == self_pid:
+                verified = bool(line)  # Detect unavailable command line queries.
+            rows.append(dict(ProcessId=pid, ParentProcessId=entry.th32ParentProcessID,
+                             Name=entry.szExeFile, CommandLine=line))
+        c.set_last_error(0)
+        if not k.Process32NextW(snap, c.byref(entry)):
+            if c.get_last_error() != ERROR_NO_MORE_FILES or not verified:
+                raise SystemExit("Incomplete process observation")
+            break
+finally:
+    k.CloseHandle(snap)
+print(json.dumps(rows, ensure_ascii=True, separators=(",", ":")))
+`;
+
+export function parseWindowsProcesses(rawStdout: string, native = false): ExternalProcessInfo[] {
   const trimmed = rawStdout.trim();
   if (!trimmed) return [];
-  const parsed = JSON.parse(trimmed);
-  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  const parsed: unknown = JSON.parse(trimmed);
+  if (native && !Array.isArray(parsed)) throw new Error('Expected process array');
+  const rows: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
   const out: ExternalProcessInfo[] = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
-    const pid = Number((row as any).ProcessId);
-    const parentPid = Number((row as any).ParentProcessId ?? 0);
+    const {ProcessId, ParentProcessId, Name, CommandLine} = row as Record<string, unknown>;
+    if (typeof ProcessId !== 'number' && typeof ProcessId !== 'string') continue;
+    const pid = Number(ProcessId);
+    const parentPid = typeof ParentProcessId === 'string' ? Number(ParentProcessId) : ParentProcessId;
+    const validParent = typeof parentPid === 'number' && Number.isSafeInteger(parentPid) && parentPid >= 0;
     if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    if (native && (!validParent || typeof Name !== 'string' || typeof CommandLine !== 'string')) continue;
     out.push({
       pid,
-      parentPid: Number.isSafeInteger(parentPid) && parentPid >= 0 ? parentPid : 0,
-      name: String((row as any).Name ?? ''),
-      commandLine: String((row as any).CommandLine ?? ''),
+      parentPid: validParent ? parentPid : 0,
+      name: typeof Name === 'string' ? Name : '',
+      commandLine: typeof CommandLine === 'string' ? CommandLine : '',
     });
   }
+  if (native && out.length !== rows.length) throw new Error('Incomplete process array');
   return out;
 }
 
@@ -93,45 +173,62 @@ function parsePosixProcesses(rawStdout: string): ExternalProcessInfo[] {
   return out;
 }
 
+const execFileAsync = promisify(execFile);
+const cimArgs = [
+  '-NoProfile', '-NonInteractive', '-Command',
+  '$ErrorActionPreference = "Stop"; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' +
+  'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress',
+];
+
 export async function observeExternalProcesses(options?: {
   timeoutMs?: number;
 }): Promise<ExternalProcessSample> {
-  const checkedAt = new Date().toISOString();
-  const timeoutMs = Math.max(1000, Math.min(15_000, Number(options?.timeoutMs ?? 5000)));
-  if (process.platform === 'win32') {
-    const script =
-      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress';
-    const shells = ['powershell.exe', 'pwsh.exe'];
-    let lastError = 'unknown process query failure';
-    for (const shell of shells) {
-      try {
-        const {stdout} = await execFileAsync(
-          shell,
-          ['-NoProfile', '-NonInteractive', '-Command', script],
-          timeoutMs,
-        );
-        return {checkedAt, processes: parseWindowsProcesses(stdout), error: null};
-      } catch (err: any) {
-        lastError = String(err?.message || err);
-      }
-    }
-    return {
-      checkedAt,
-      processes: [],
-      error: `Failed to inspect external session processes: ${lastError}`,
-    };
-  }
+  return observeExternalProcessesWithRunner(process.platform, execFileAsync, options?.timeoutMs);
+}
 
-  try {
-    const {stdout} = await execFileAsync('ps', ['-eo', 'pid=,ppid=,comm=,args='], timeoutMs);
-    return {checkedAt, processes: parsePosixProcesses(stdout), error: null};
-  } catch (err: any) {
-    return {
-      checkedAt,
-      processes: [],
-      error: `Failed to inspect external session processes: ${String(err?.message || err)}`,
-    };
+export async function observeExternalProcessesWithRunner(
+  platform: NodeJS.Platform,
+  run: (file: string, args: string[], options: ExecFileOptionsWithStringEncoding) => Promise<{stdout: string}>,
+  timeoutMs = 5000,
+  now = () => performance.now(),
+): Promise<ExternalProcessSample> {
+  const checkedAt = new Date().toISOString();
+  const windows = platform === 'win32';
+  const probes = windows ? [
+    {file: 'python', args: ['-B', '-I', '-c', WIN32_PROCESS_ENUM_PY], native: true},
+    {file: 'py', args: ['-3', '-B', '-I', '-c', WIN32_PROCESS_ENUM_PY], native: true},
+    {file: 'powershell.exe', args: cimArgs, native: false},
+    {file: 'pwsh.exe', args: cimArgs, native: false},
+  ] : [{file: 'ps', args: ['-eo', 'pid=,ppid=,comm=,args='], native: false}];
+  const deadline = now() + Math.max(windows ? 1 : 1000, Math.min(15_000, timeoutMs));
+  let lastError = 'process query timed out';
+  for (const [index, {file, args, native}] of probes.entries()) {
+    // Reserve time for fallback and redistribute unused time after fast failures.
+    const remaining = Math.floor(deadline - now());
+    if (!(remaining > 0)) {
+      lastError = 'process query timed out';
+      break;
+    }
+    const timeout = Math.max(1, Math.floor(remaining / (probes.length - index)));
+    try {
+      const {stdout} = await run(file, args, {
+        timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true, encoding: 'utf8',
+        env: native ? {...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1'} : undefined,
+      });
+      const processes = windows ? parseWindowsProcesses(stdout, native) : parsePosixProcesses(stdout);
+      if (now() > deadline) throw new Error('process query timed out');
+      if (!processes.length || (windows && !processes.some(p => p.commandLine))) {
+        throw new Error('Empty process observation');
+      }
+      return {checkedAt, processes, error: null};
+    } catch (err) {
+      // Avoid exposing command lines from JSON excerpts or the inline helper in execFile errors.
+      if (err instanceof SyntaxError) lastError = 'invalid process JSON';
+      else if (native) lastError = 'Win32 process query failed';
+      else lastError = err instanceof Error ? err.message : String(err);
+    }
   }
+  return {checkedAt, processes: [], error: `Failed to inspect external session processes: ${lastError}`};
 }
 
 function inferEnginesFromProcess(name: string, commandLine: string): Engine[] {

@@ -25,8 +25,10 @@ import { nextQueued } from "./delivery.ts";
 import { isLaneEffectivelyStopped } from "./owner-stop-store.ts";
 import {
   executeSwitchEngine, SavedSessionChangedError, SavedSessionUnavailableError, sessionExternalOrUnknown, switchProfiles,
+  unstartedSessionQueueSize,
 } from "./switch-engine.ts";
 import { executeRotateSession } from "./session-rotate.ts";
+import { executeUnarchiveCodexSession } from "./codex-unarchive.ts";
 import { assertNoHygieneBarrier } from "./hygiene-lock.ts";
 import { CommandRejectedError } from "./command-errors.ts";
 import { isCyberPolicyIncomingWork } from "./workflow/cyber-policy.ts";
@@ -71,6 +73,12 @@ export async function handleManagerChatSettingsRoute(
     if (!next || next.taskDispatch) return;
     if (!isLaneEffectivelyStopped(store.db, current) && !isProjectStopped(current)) {
       setImmediate(() => {
+        if (parts[3] === "unarchive-native-session") {
+          const latest = store.get(id);
+          if (latest.status !== "idle" || latest.engine !== current.engine || latest.profile !== current.profile ||
+              latest.nativeId !== current.nativeId || isLaneEffectivelyStopped(store.db, latest) || isProjectStopped(latest) ||
+              !unstartedSessionQueueSize(store, latest)) return;
+        }
         const ready = nextQueued(store, id);
         if (ready?.id === next.id && !ready.taskDispatch) void ctx.turnEngine.pump(id);
       });
@@ -617,7 +625,7 @@ export async function handleManagerChatSettingsRoute(
     return true;
   }
 
-  if (req.method === "POST" && parts[3] === "rotate-session") {
+  if (req.method === "POST" && (parts[3] === "rotate-session" || parts[3] === "unarchive-native-session")) {
     assertNotChanging(id);
     assertNoHygieneBarrier(lanes, {engine: c.engine, profile: c.profile, sessionId: c.nativeId});
     if (lanes.isStarting(id) || lanes.isRecovering(id))
@@ -631,11 +639,10 @@ export async function handleManagerChatSettingsRoute(
     lanes.setChanging(id, true);
     let result;
     try {
-      result = await executeRotateSession({
+      const options: Omit<Parameters<typeof executeUnarchiveCodexSession>[0], "request"> = {
         store,
         cfg,
         chatId: id,
-        request: data,
         isBusy: (cid) =>
           lanes.isBusy(cid, {
             ignoreChanging: cid === id,
@@ -644,11 +651,6 @@ export async function handleManagerChatSettingsRoute(
             includeAssignment: true,
           }) || Boolean(ctx.workerPool?.hasActiveForConversation(cid)),
         activeAudit: (cid) => ctx.sidecarAudit?.activeSummaryForConversation(cid) ?? null,
-        entitySpec,
-        onCommitInTransaction: ({queuedInputsPending}) => {
-          ownerTasks.disposition.revokeContinuation(id, "session_rotate",
-            queuedInputsPending ? {preserveQueuedJournal: true} : undefined);
-        },
         // G159-R2-02 & G159-R2-03: Observe real external OS processes AND exclude our own changing lock
         // so controlRevision matches GET rotate-session-options on idle entity lanes.
         readCurrentSession: (conv) =>
@@ -666,17 +668,26 @@ export async function handleManagerChatSettingsRoute(
           }
           return false;
         },
-        refreshCatalog: () => {
-          projectCatalog.refresh();
-        },
-      });
+      };
+      result = parts[3] === "unarchive-native-session"
+        ? await executeUnarchiveCodexSession({ ...options, request: data, isProjectStopped })
+        : await executeRotateSession({
+            ...options, request: data, entitySpec,
+            onCommitInTransaction: ({queuedInputsPending}) => {
+              ownerTasks.disposition.revokeContinuation(id, "session_rotate",
+                queuedInputsPending ? {preserveQueuedJournal: true} : undefined);
+            },
+            refreshCatalog: () => { projectCatalog.refresh(); },
+          });
     } finally {
       lanes.setChanging(id, false);
     }
     notify(id, true, true);
     if (result.queuedInputsPending && !sessionExternalOrUnknown(result.currentSession)) resumeQueuedInputs();
-    for (const childCid of workspaceMail.dependentWaitingChildConversations([id])) {
-      if (childCid !== id) notify(childCid, true);
+    if (parts[3] === "rotate-session") {
+      for (const childCid of workspaceMail.dependentWaitingChildConversations([id])) {
+        if (childCid !== id) notify(childCid, true);
+      }
     }
     json(res, 200, result);
     return true;

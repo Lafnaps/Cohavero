@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import React, {act, createElement, isValidElement} from 'react';
+import {createRoot} from 'react-dom/client';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {RotateSessionDialog} from '../ui/rotate-session-dialog.tsx';
+import {SwitchEngineDialog} from '../ui/switch-engine-dialog.tsx';
 import type {SwitchEngineOptionsView} from '../src/switch-engine.ts';
 import {WorkspaceConnection} from '../ui/connection.ts';
 import {createTranslator, SUPPORTED_LOCALES, type CoreCatalog} from '../ui/i18n/index.ts';
@@ -185,7 +190,129 @@ test('unrelated errors leave the options and normal error handling alone', () =>
 });
 
 const catalogs = {en: enCore, ru: ruCore, ar: arCore, 'zh-CN': zhCNCore};
+
+test('archived rejection requires explicit fresh confirmation with or without a saved ID', () => {
+  for (const known of [true, false]) {
+    const data = options();
+    if (!known) delete data.options[1].profiles[0].savedSessionId;
+    const rejected = applySavedSessionUnavailableError(data, 'codex', 'shared', {code, reason: 'archived'});
+    assert.ok(rejected?.requiresFreshConfirmation);
+    const target = rejected.data.options[1].profiles[0];
+    assert.equal(target.hasSavedSession, false);
+    assert.equal(target.savedSessionUnavailableReason, 'archived');
+    assert.equal(target.missingSavedSessionId, known ? sessionId : undefined);
+    assert.deepEqual(rejected.notice, known
+      ? {key: 'switchEngine.savedSessionArchivedOnSubmit', params: {id: '12345678'}}
+      : {key: 'switchEngine.savedSessionArchivedOnSubmitNoId'});
+  }
+});
+
+type DialogPart = React.ReactElement<{children: React.ReactNode; className?: string; disabled?: boolean; onClick?: () => void}>;
+
+async function renderLoadedDialog(render: () => React.ReactPortal, inspect: (dialog: () => DialogPart) => Promise<void>) {
+  const page = {body: {nodeType: 1}, querySelector: () => null, addEventListener() {}};
+  const globals = {document: page, window: {document: page, HTMLIFrameElement: class {}}, IS_REACT_ACT_ENVIRONMENT: true};
+  const original = Object.keys(globals).map(key => ({key, value: Object.getOwnPropertyDescriptor(globalThis, key)}));
+  Object.assign(globalThis, globals);
+  const container = {nodeType: 1, tagName: 'DIV', ownerDocument: page, addEventListener() {}};
+  const root = createRoot(container as unknown as HTMLDivElement);
+  let dialog: DialogPart;
+  function Probe() {
+    const node = render().children;
+    assert.ok(isValidElement<DialogPart['props']>(node) && node.type === 'dialog');
+    dialog = node;
+    return null;
+  }
+  try {
+    await act(async () => root.render(createElement(Probe)));
+    await inspect(() => dialog);
+  } finally {
+    await act(async () => root.unmount());
+    for (const {key, value} of original) {
+      if (value) Object.defineProperty(globalThis, key, value);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+}
+
+async function checkRestoreRejection(failure: unknown, expected: string) {
+  const get = async () => ({allowed: false, canUnarchive: true, controlRevision: 'rev', current: {
+    engine: 'codex', profile: '.codex', nativeId: sessionId, archivedInCodex: true, filePath: null,
+    fileBytes: 123, compressed: true, fileAgeDays: 2, sharedWithChatIds: [], supportsFileArchive: true,
+  }});
+  const calls: unknown[] = [];
+  const post = async (url: string, value: unknown) => { calls.push({url, value}); throw failure; };
+  await renderLoadedDialog(() => RotateSessionDialog({
+    chatId: 'test chat', get, post, onClose: () => assert.fail('Unexpected close'), onResult: () => assert.fail('Unexpected result'),
+  }), async dialog => {
+    const html = renderToStaticMarkup(dialog());
+    for (const key of ['rotate.fileArchivedInCodex', 'rotate.archivedInCodexNotice', 'rotate.unarchiveBtn'] as const) {
+      assert.ok(html.includes(enCore[key]));
+    }
+    assert.match(html, /123.*compressed.*updated 2d ago/);
+    assert.doesNotMatch(html, /file missing|type="checkbox"/);
+    assert.match(html, /class="ghost" disabled="">Start fresh session/);
+    const footer = React.Children.toArray(dialog().props.children).find(el => isValidElement(el) && el.type === 'footer');
+    assert.ok(isValidElement<DialogPart['props']>(footer));
+    const primary = React.Children.toArray(footer.props.children).find(el =>
+      isValidElement<DialogPart['props']>(el) && el.props.className === 'primary');
+    assert.ok(isValidElement<DialogPart['props']>(primary) && !primary.props.disabled && primary.props.onClick);
+    const press = primary.props.onClick;
+    await act(async () => { press(); press(); });
+    assert.deepEqual(calls, [{url: '/conversations/test%20chat/unarchive-native-session', value: {
+      expectedRevision: 'rev', expectedEngine: 'codex', expectedProfile: '.codex', expectedNativeId: sessionId,
+    }}]);
+    const alert = renderToStaticMarkup(dialog()).match(/role="alert"[^>]*>([^<]*)</);
+    assert.ok(alert);
+    assert.equal(alert[1], expected);
+    assert.notEqual(alert[1], enCore['rotate.failed']);
+  });
+}
+
+test('RotateSessionDialog renders archived metadata and posts a single guarded restore while fresh rotation is blocked', async () => {
+  await checkRestoreRejection(Error('Restore refused'), 'Restore refused');
+});
+
+for (const failure of [Error(''), 'boom']) {
+  test('RotateSessionDialog shows the restore fallback for ' + (failure instanceof Error ? 'an empty error' : 'a non-Error'), async () => {
+    await checkRestoreRejection(failure, enCore['rotate.unarchiveFailed']);
+  });
+}
+
+test('SwitchEngineDialog presents a short archived Codex ID with no resume option', async () => {
+  const data = options();
+  data.current.engine = 'claude';
+  const target = data.options[1].profiles[0];
+  target.hasSavedSession = false;
+  target.savedSessionUnavailableReason = 'archived';
+  target.missingSavedSessionId = sessionId;
+  delete target.savedSessionId;
+  const get = async (url: string) => url.includes('model-catalog') ? {catalog: {models: []}} : data;
+  await renderLoadedDialog(() => SwitchEngineDialog({
+    chatId: 'chat', revision: '1', get, post: async () => assert.fail('Unexpected post'),
+    newId: () => 'operation', onResult() {}, onClose() {},
+  }), async dialog => {
+    const html = renderToStaticMarkup(dialog());
+    assert.ok(html.includes(enCore['switchEngine.savedSessionArchived'].replace('{id}', sessionId.slice(0, 8))));
+    assert.ok(!html.includes(sessionId));
+    assert.doesNotMatch(html, /resume_saved|unavailable on disk/);
+  });
+});
+
 for (const locale of SUPPORTED_LOCALES) {
+  test(locale + ' archive notices and restore controls use localized copy and isolated short IDs', () => {
+    const catalog = catalogs[locale];
+    for (const key of ['rotate.fileArchivedInCodex', 'rotate.archivedTitle', 'rotate.archivedInCodexNotice',
+      'rotate.unarchiveBtn', 'rotate.unarchiving', 'rotate.unarchiveFailed', 'switchEngine.savedSessionArchived',
+      'switchEngine.savedSessionArchivedOnSubmit', 'switchEngine.savedSessionArchivedOnSubmitNoId'] as const) {
+      const value = catalog[key];
+      assert.ok(value.trim());
+      if (locale !== 'en') assert.notEqual(value, enCore[key]);
+      assert.equal(value.includes('{id}'), key.startsWith('switchEngine.') && !key.endsWith('NoId'));
+      if (locale === 'ar' && value.includes('{id}')) assert.match(value, /\u2066\{id\}[^\u2069]*\u2069/u);
+      if (key.includes('OnSubmit')) assert.ok(value.includes(catalog['switchEngine.title']));
+    }
+  });
   test(locale + ' changed session notice names the refresh button without exposing the session ID', () => {
     const catalog = catalogs[locale];
     const {t} = createTranslator<CoreCatalog>(locale, catalog);

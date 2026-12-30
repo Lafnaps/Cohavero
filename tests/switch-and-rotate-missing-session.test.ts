@@ -9,6 +9,7 @@ import {setImmediate as waitForImmediate} from 'node:timers/promises';
 import {zstdCompressSync} from 'node:zlib';
 import {bindingToken, entities, header, profiles} from '../src/catalog.ts';
 import {Capacity, normalizeWindows} from '../src/capacity.ts';
+import {prepareCodexNativeFileAsync} from '../src/codex-native-write.ts';
 import type {Config} from '../src/config.ts';
 import type {CurrentSessionObservation} from '../src/current-session.ts';
 import {createAccountOps} from '../src/manager-account-ops.ts';
@@ -54,7 +55,7 @@ function fixture(t: TestContext, active: Engine = 'codex') {
   });
   const userRoot = path.join(root, 'profiles');
   const gemini = {id: '.gemini', path: path.join(root, 'custom'), appDataDir: 'app', model: 'gemini', effort: 'low'};
-  const cfg = {databasePath, userRoot, runtime: root, projects: path.join(root, 'projects'),
+  const cfg = {databasePath, userRoot, runtime: root, projects: path.join(root, 'projects'), cache: path.join(root, 'cache'),
     gemini: process.execPath, geminiProfiles: [gemini]} as Config;
   const profiles: Profile[] = engines.map((engine) => ({
     engine, id: '.' + engine, model: engine, effort: 'low', hasLogin: true,
@@ -951,12 +952,163 @@ function recoveryContext(f: RecoveryFixture) {
 }
 
 async function postBinding(f: RecoveryFixture, ctx: ReturnType<typeof recoveryContext>,
-  action: 'switch-engine' | 'rotate-session' | 'model') {
+  action: 'switch-engine' | 'rotate-session' | 'unarchive-native-session' | 'model') {
   const {res, read} = responseRecorder();
   await handleManagerChatSettingsRoute({method: 'POST'} as http.IncomingMessage, res,
     ['api', 'conversations', f.chatId, action], f.chatId, f.chat(), ctx);
   return read();
 }
+
+function archiveCodex(f: RecoveryFixture, compressed = false, profile = '.codex') {
+  const file = f.writeNative('codex', compressed);
+  const dir = path.join(f.cfg.userRoot, profile, 'archived_sessions');
+  fs.mkdirSync(dir, {recursive: true});
+  const archived = path.join(dir, path.basename(file).replace('-test-', '-2026-03-19T13-40-45-'));
+  fs.renameSync(file, archived);
+  return archived;
+}
+
+test('switch options and HTTP rejection distinguish an archived Codex target from missing history', async t => {
+  const f = fixture(t, 'claude');
+  const ctx = recoveryContext(f);
+  const archived = archiveCodex(f, true);
+  await assertUnavailable(f, 'codex', 'archived');
+  const {res, read} = responseRecorder();
+  const parts = ['api', 'conversations', f.chatId, 'switch-engine-options'];
+  await handleConversationReadRoute({method: 'GET'} as http.IncomingMessage, res,
+    new URL('http://localhost/' + parts.join('/')), parts, f.chat(), ctx);
+  assert.equal(read().status, 200);
+  const option = read().body.options[0].profiles[0];
+  assert.equal(option.hasSavedSession, false);
+  assert.equal(option.savedSessionUnavailableReason, 'archived');
+  ctx.body = async () => f.request('codex', 'resume_saved');
+  const response = await postBinding(f, ctx, 'switch-engine');
+  assert.equal(response.status, 409);
+  assert.equal(response.body.code, 'SAVED_SESSION_UNAVAILABLE');
+  assert.equal(response.body.reason, 'archived');
+  assert.equal(fs.existsSync(archived), true);
+});
+
+test('fresh rotation never deletes an archived Codex file, even with removal requested', async t => {
+  const f = fixture(t);
+  const archived = archiveCodex(f);
+  const bytes = fs.readFileSync(archived);
+  const view = f.rotateOptions();
+  assert.equal(view.allowed, true);
+  assert.equal(view.canUnarchive, true);
+  assert.equal(view.current.canRemoveFile, false);
+  const result = await executeRotateSession({...f.params, request: {removeNativeFile: true}});
+  assert.equal(result.rotated.fileRemoved, false);
+  assert.deepEqual(fs.readFileSync(archived), bytes);
+});
+
+const restoreRequest = {expectedRevision: session.controlRevision, expectedNativeId: ids.codex,
+  expectedEngine: 'codex', expectedProfile: '.codex'} as const;
+
+test('fresh rotation with archived history still notifies dependent waiting children once', async t => {
+  const f = fixture(t);
+  const file = archiveCodex(f);
+  const ctx = recoveryContext(f);
+  ctx.body = async () => ({removeNativeFile: false});
+  ctx.workspaceMail.dependentWaitingChildConversations = () => [f.chatId, 'child'];
+  const notify = t.mock.method(ctx, 'notify');
+  assert.equal((await postBinding(f, ctx, 'rotate-session')).status, 200);
+  assert.deepEqual(notify.mock.calls.map(call => call.arguments), [[f.chatId, true, true], ['child', true]]);
+  assert.equal(fs.existsSync(file), true);
+});
+
+for (const mode of ['ready', 'project stop', 'late stop', 'external_run', 'unknown', 'unrelated error', 'canonical source'] as const) {
+  test('unarchive route preserves the queue and only pumps authorized recovery: ' + mode, async t => {
+    const f = fixture(t);
+    const ctx = recoveryContext(f);
+    const profile = mode === 'canonical source' ? '.codex-source' : '.codex';
+    const file = archiveCodex(f, true, profile);
+    f.store.update(f.chatId, {error: mode === 'unrelated error' ? 'Other' : 'CodexNativeHistoryMissing: cannot start',
+      canonicalBinding: JSON.stringify([f.spec.cwd, ids.codex, profile, 'source-model'])});
+    f.queue('user');
+    const journal = f.journal();
+    const view = f.rotateOptions();
+    assert.equal(f.chat().profile, '.codex');
+    assert.equal(view.canUnarchive, mode !== 'canonical source');
+    assert.equal(view.current.archivedInCodex, true);
+    assert.equal(view.current.effectiveProfile, profile);
+    assert.equal(view.current.archivedFilePath, file);
+    assert.equal(view.current.filePath, null);
+    assert.equal(view.current.canRemoveFile, false);
+    assert.equal(view.current.compressed, true);
+    assert.equal(view.current.fileBytes, fs.statSync(file).size);
+    assert.equal(typeof view.current.fileAgeDays, 'number');
+    await assertBothBlocked(f);
+    const pumps: string[] = [];
+    ctx.turnEngine.pump = async id => { pumps.push(id); };
+    ctx.isProjectStopped = () => mode === 'project stop';
+    ctx.body = async () => restoreRequest;
+    ctx.sessions.currentSessionForConversation = async (c, fresh, _cache, flags) => {
+      assert.equal(ctx.lanes.isChanging(f.chatId), true);
+      assert.equal(fresh, true);
+      assert.deepEqual(flags, {ignoreOwnChanging: true, observeExternalProcesses: true});
+      if (c.status === 'idle' && (mode === 'external_run' || mode === 'unknown')) {
+        return {...session, execution: {kind: mode, state: 'unknown', reason: 'Blocked'}};
+      }
+      return session;
+    };
+    const notify = t.mock.method(ctx, 'notify');
+    if (mode === 'canonical source') {
+      const bytes = fs.readFileSync(file);
+      await assert.rejects(postBinding(f, ctx, 'unarchive-native-session'), blocked);
+      await waitForImmediate();
+      assert.equal(ctx.lanes.isChanging(f.chatId), false);
+      assert.deepEqual(pumps, []);
+      assert.deepEqual(fs.readFileSync(file), bytes);
+      assert.equal(fs.existsSync(path.join(f.cfg.userRoot, profile, 'sessions')), false);
+      assert.equal(f.chat().status, 'failed');
+      assert.equal(f.chat().error, 'CodexNativeHistoryMissing: cannot start');
+      assert.deepEqual(f.journal(), journal);
+      return;
+    }
+    const response = await postBinding(f, ctx, 'unarchive-native-session');
+    assert.equal(response.status, 200);
+    assert.equal(ctx.lanes.isChanging(f.chatId), false);
+    assert.deepEqual(notify.mock.calls[0].arguments, [f.chatId, true, true]);
+    assert.equal(response.body.unarchived.profile, profile);
+    assert.equal(response.body.unarchived.fromPath, file);
+    assert.equal(f.chat().nativeId, ids.codex);
+    assert.equal(f.chat().status, mode === 'unrelated error' ? 'failed' : 'idle');
+    assert.equal(f.chat().error, mode === 'unrelated error' ? 'Other' : '');
+    const ready = mode === 'ready';
+    if (ready) {
+      const prepared = await prepareCodexNativeFileAsync(path.join(f.cfg.userRoot, f.chat().profile), ids.codex, f.cfg.cache);
+      assert.equal(prepared + '.zst', response.body.unarchived.toPath);
+      assert.ok(fs.statSync(prepared).isFile());
+    }
+    assert.equal(response.body.queuedInputsPending, ready || mode === 'late stop');
+    if (mode === 'late stop') f.store.update(f.chatId, {status: 'paused_by_owner'});
+    await waitForImmediate();
+    assert.deepEqual(pumps, ready ? [f.chatId] : []);
+    assert.deepEqual(f.journal(), journal);
+  });
+}
+
+test('unarchive route rejects stale control state, recovery and uncertain delivery without changing history', async t => {
+  const f = fixture(t);
+  const file = archiveCodex(f);
+  const ctx = recoveryContext(f);
+  ctx.sessions.currentSessionForConversation = async () => session;
+  const post = () => postBinding(f, ctx, 'unarchive-native-session');
+  ctx.body = async () => ({...restoreRequest, expectedRevision: 'stale'});
+  await assert.rejects(post(), blocked);
+  ctx.body = async () => restoreRequest;
+  ctx.lanes.setRecovering(f.chatId, true);
+  await assert.rejects(post(), blocked);
+  ctx.lanes.setRecovering(f.chatId, false);
+  f.queue('user');
+  f.store.patchMessage(inputId, {status: 'uncertain'});
+  assert.equal(f.rotateOptions().canUnarchive, false);
+  await assert.rejects(post(), blocked);
+  assert.equal(ctx.lanes.isChanging(f.chatId), false);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(f.store.message(inputId)?.status, 'uncertain');
+});
 
 function queueContinuation(f: RecoveryFixture, ctx: ReturnType<typeof recoveryContext>) {
   const {store, chatId} = f;

@@ -219,7 +219,8 @@ export class SavedSessionUnavailableError extends Error {
   readonly reason: SavedSessionUnavailableReason;
 
   constructor(reason: SavedSessionUnavailableReason, detail: string) {
-    super(`${detail} Switch with a new session instead.`);
+    super(reason === 'archived' ? `${detail} Restore it in Codex or switch with a new session.`
+      : `${detail} Switch with a new session instead.`);
     this.reason = reason;
   }
 }

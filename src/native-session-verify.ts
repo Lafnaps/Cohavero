@@ -13,7 +13,7 @@ import {geminiNativePath} from './gemini-protocol.ts';
 import type {Conversation, Engine, GeminiProfileBinding, Profile} from './types.ts';
 
 type NativeProfile = Pick<Profile, 'engine' | 'id' | 'path' | 'geminiAppDataDir'>;
-export type SavedSessionUnavailableReason = 'missing' | 'invalid' | 'ambiguous';
+export type SavedSessionUnavailableReason = 'missing' | 'archived' | 'invalid' | 'ambiguous';
 type HistoryProblem = 'conflict' | 'changed';
 type Candidate = {file: string; stamp: string; size: number};
 export interface NativeSessionVerifyReceipt {
@@ -24,17 +24,22 @@ export interface NativeSessionVerifyReceipt {
   filePath: string;
   stamp: string;
   siblingFiles: Candidate[];
+  archivedInCodex?: true;
+  sessionTimestamp?: string;
+  storedDigest?: string;
   archive?: {storedDigest: string; decodedDigest: string; decodedSize: number};
   geminiBinding?: GeminiProfileBinding;
 }
 export type NativeSessionCheck =
   | {available: true; receipt: NativeSessionVerifyReceipt}
-  | {available: false; reason: SavedSessionUnavailableReason; detail: string; problem?: HistoryProblem};
+  | {available: false; reason: SavedSessionUnavailableReason; detail: string; problem?: HistoryProblem;
+      archivedFilePath?: string; archivedProfileId?: string};
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const maxBytes = 512 * 1024 * 1024;
 const maxLineBytes = 16 * 1024 * 1024;
 const stamp = (s: fs.BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
+export {stamp as nativeFileStamp};
 
 class HistoryError extends Error {
   readonly reason: SavedSessionUnavailableReason;
@@ -94,6 +99,7 @@ function resolveBinding(profile: NativeProfile, cfg?: Config, chat?: Conversatio
 type Scan = {
   profile: NativeProfile;
   sessionId: string;
+  archivedInCodex?: true;
   geminiBinding?: GeminiProfileBinding;
   pending: {file: string; directory: boolean; optional?: boolean; depth?: number}[];
   plain: Candidate[];
@@ -101,9 +107,9 @@ type Scan = {
   misplacedClaude?: boolean;
 };
 
-function plan(profile: NativeProfile, sessionId: string, cfg?: Config, chat?: Conversation): Scan {
-  if (!path.isAbsolute(profile.path) || !uuid.test(sessionId)) throw new HistoryError('invalid');
-  const scan: Scan = {profile, sessionId, pending: [], plain: [], archives: []};
+function plan(profile: NativeProfile, sessionId: string, cfg?: Config, chat?: Conversation, archivedInCodex?: true): Scan {
+  if (!path.isAbsolute(profile.path) || typeof sessionId !== 'string' || !uuid.test(sessionId)) throw new HistoryError('invalid');
+  const scan: Scan = {profile, sessionId, pending: [], plain: [], archives: [], archivedInCodex};
   if (profile.engine === 'gemini') {
     scan.geminiBinding = resolveBinding(profile, cfg, chat);
     const file = geminiNativePath(profile, sessionId);
@@ -111,7 +117,7 @@ function plan(profile: NativeProfile, sessionId: string, cfg?: Config, chat?: Co
       {file: path.dirname(file), directory: true, optional: true},
       {file: path.dirname(path.dirname(file)), directory: true, optional: true});
   } else {
-    const file = path.join(profile.path, profile.engine === 'codex' ? 'sessions' : 'projects');
+    const file = path.join(profile.path, archivedInCodex ? 'archived_sessions' : profile.engine === 'codex' ? 'sessions' : 'projects');
     scan.pending.push({file, directory: true, optional: true, depth: 0});
   }
   // Pop root first. Every component through the profile is mandatory and must
@@ -153,6 +159,8 @@ function finishScan(scan: Scan): NativeSessionVerifyReceipt {
   // if the same ID also occurs in a resumable project.
   if (scan.misplacedClaude) throw new HistoryError(plain.length ? 'ambiguous' : 'invalid');
   if (plain.length > 1 || archives.length > 1) throw new HistoryError('ambiguous');
+  // Restoring one of two archived representations would leave a second binding behind.
+  if (scan.archivedInCodex && plain.length && archives.length) throw new HistoryError('invalid', 'conflict');
   const siblingFiles = [...plain, ...archives];
   const first = siblingFiles[0];
   if (!first) throw new HistoryError('missing');
@@ -160,7 +168,8 @@ function finishScan(scan: Scan): NativeSessionVerifyReceipt {
     throw new HistoryError('invalid', 'conflict');
   }
   return {engine: profile.engine, profilePath: profile.path, profileId: profile.id, sessionId,
-    filePath: first.file, stamp: first.stamp, siblingFiles, geminiBinding};
+    filePath: first.file, stamp: first.stamp, siblingFiles, geminiBinding,
+    ...(scan.archivedInCodex && {archivedInCodex: true})};
 }
 
 function scanSync(scan: Scan): NativeSessionVerifyReceipt {
@@ -191,6 +200,28 @@ async function scanAsync(scan: Scan): Promise<NativeSessionVerifyReceipt> {
   return finishScan(scan);
 }
 
+function archiveFallback(scan: Scan, error: unknown) {
+  if (scan.profile.engine !== 'codex' || !(error instanceof HistoryError) || error.reason !== 'missing') throw error;
+  return plan(scan.profile, scan.sessionId, undefined, undefined, true);
+}
+
+function locateSync(scan: Scan) {
+  try { return scanSync(scan); }
+  catch (error) { return scanSync(archiveFallback(scan, error)); }
+}
+
+async function locateAsync(scan: Scan) {
+  try { return await scanAsync(scan); }
+  catch (error) { return scanAsync(archiveFallback(scan, error)); }
+}
+
+function sessionCheck(receipt: NativeSessionVerifyReceipt): NativeSessionCheck {
+  return receipt.archivedInCodex
+    ? {available: false, reason: 'archived', detail: 'Saved codex session is archived in archived_sessions.',
+      archivedFilePath: receipt.filePath, archivedProfileId: receipt.profileId}
+    : {available: true, receipt};
+}
+
 function checkReceipt(before: NativeSessionVerifyReceipt, after: NativeSessionVerifyReceipt) {
   if (before.sessionId !== after.sessionId || before.profilePath !== after.profilePath || before.profileId !== after.profileId || before.engine !== after.engine ||
       (before.engine === 'gemini' && !sameGeminiProfile(before.geminiBinding, after.geminiBinding)) ||
@@ -209,7 +240,9 @@ export function recheckVerifiedReceiptSync(receipt: NativeSessionVerifyReceipt, 
     if (receipt.profilePath !== current.path || (receipt.geminiBinding && !sameGeminiProfile(receipt.geminiBinding, scan.geminiBinding))) {
       throw new HistoryError('invalid', 'changed');
     }
-    checkReceipt(receipt, scanSync(scan));
+    const now = locateSync(scan);
+    if (now.archivedInCodex) return sessionCheck(now);
+    checkReceipt(receipt, now);
     return {available: true, receipt};
   } catch (error) { return unavailable(receipt.engine, error); }
 }
@@ -220,7 +253,7 @@ function transcript(engine: Engine, sessionId: string, hashContent = false) {
   const decoder = new TextDecoder('utf-8', {fatal: true});
   const parts: Buffer[] = [];
   let total = 0, pending = 0, matched = false;
-  let header: {type: 'session_meta'; payload: {id: string}} | undefined;
+  let header: {type: 'session_meta'; payload: {id: string; timestamp?: unknown}} | undefined;
   function line() {
     const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts, pending);
     parts.length = pending = 0;
@@ -319,7 +352,7 @@ async function validateAsync(receipt: NativeSessionVerifyReceipt) {
   for (const {file, size} of receipt.siblingFiles) {
     if (size > maxBytes) throw new HistoryError('invalid');
     const stored = file.toLowerCase().endsWith('.zst') ? createHash('sha256') : undefined;
-    const parser = transcript(receipt.engine, receipt.sessionId, !!stored || receipt.siblingFiles.length > 1);
+    const parser = transcript(receipt.engine, receipt.sessionId, !!stored || receipt.siblingFiles.length > 1 || receipt.archivedInCodex);
     // The inclusive end allows one extra byte to detect growth without following an ongoing append.
     const source = fs.createReadStream(file, {end: size});
     const consume = async (chunks: AsyncIterable<Buffer>) => {
@@ -339,6 +372,11 @@ async function validateAsync(receipt: NativeSessionVerifyReceipt) {
     if (digest && digest !== parsed.digest) throw new HistoryError('invalid', 'conflict');
     digest = parsed.digest;
     if (stored) receipt.archive = {storedDigest: stored.digest('hex'), decodedDigest: parsed.digest!, decodedSize: parsed.size};
+    if (receipt.archivedInCodex) {
+      receipt.storedDigest = receipt.archive?.storedDigest ?? parsed.digest;
+      const timestamp = parsed.header?.payload.timestamp;
+      if (typeof timestamp === 'string') receipt.sessionTimestamp = timestamp;
+    }
   }
 }
 
@@ -369,18 +407,22 @@ function validatePlainSync(receipt: NativeSessionVerifyReceipt) {
 }
 
 function readCodexSourcesSync(profile: NativeProfile, sessionId: string, cfg?: Config) {
-  const receipt = scanSync(plan(profile, sessionId, cfg));
+  const receipt = locateSync(plan(profile, sessionId, cfg));
   const sources = receipt.siblingFiles.map(readCodexSourceSync);
   if (sources[1] && !sources[0].decoded.equals(sources[1].decoded)) throw new HistoryError('invalid', 'conflict');
   const parser = transcript('codex', sessionId);
   parser.add(sources[0].decoded);
   const {header} = parser.finish();
   if (!header) throw new HistoryError('invalid');
-  checkReceipt(receipt, scanSync(plan(profile, sessionId, cfg)));
+  checkReceipt(receipt, locateSync(plan(profile, sessionId, cfg)));
   return {receipt, sources, header};
 }
 
 export function codexHistoryError(check: Extract<NativeSessionCheck, {available: false}>) {
+  if (check.reason === 'archived') {
+    return Object.assign(Error('CodexNativeHistoryArchived: session is in archived_sessions; restore it or start a new session'),
+      {code: 'CodexNativeHistoryArchived', nativeHistory: true, status: 409});
+  }
   const code = check.problem === 'conflict' ? 'CodexNativeHistoryConflict'
     : check.problem === 'changed' ? 'CodexNativeHistoryChanged'
     : check.reason === 'missing' ? 'CodexNativeHistoryMissing'
@@ -392,7 +434,9 @@ export function codexHistoryError(check: Extract<NativeSessionCheck, {available:
 export function readVerifiedCodexSync(profileRoot: string, sessionId: string) {
   try {
     const profile: NativeProfile = {engine: 'codex', id: path.basename(profileRoot), path: profileRoot};
-    return readCodexSourcesSync(profile, sessionId);
+    const result = readCodexSourcesSync(profile, sessionId);
+    if (result.receipt.archivedInCodex) throw new HistoryError('archived');
+    return result;
   } catch (error) {
     throw codexHistoryError(unavailable('codex', error));
   }
@@ -405,7 +449,7 @@ export function locateClaudeResumeFile(profileRoot: string, sessionId: string, p
 
 export function verifySavedNativeSessionSync(profile: NativeProfile, sessionId: string, cfg?: Config): NativeSessionCheck {
   try {
-    if (profile.engine === 'codex') return {available: true, receipt: readCodexSourcesSync(profile, sessionId, cfg).receipt};
+    if (profile.engine === 'codex') return sessionCheck(readCodexSourcesSync(profile, sessionId, cfg).receipt);
     const located = profile.engine === 'claude' ? locateClaudeResumeFile(profile.path, sessionId, profile.id)
       : probeSavedNativeSessionSync(profile, sessionId, cfg);
     if (!located.available) return located;
@@ -416,17 +460,27 @@ export function verifySavedNativeSessionSync(profile: NativeProfile, sessionId: 
   } catch (error) { return unavailable(profile.engine, error); }
 }
 
-export async function verifySavedNativeSessionAsync(profile: NativeProfile, sessionId: string, cfg?: Config): Promise<NativeSessionCheck> {
+async function verifyLocatedAsync(profile: NativeProfile, sessionId: string, cfg?: Config, requireArchived = false): Promise<NativeSessionCheck> {
   try {
-    const receipt = await scanAsync(plan(profile, sessionId, cfg));
+    const receipt = await locateAsync(plan(profile, sessionId, cfg));
+    if (requireArchived && !receipt.archivedInCodex) throw new HistoryError('invalid', 'conflict');
     await validateAsync(receipt);
-    checkReceipt(receipt, await scanAsync(plan(profile, sessionId, cfg)));
-    return {available: true, receipt};
+    checkReceipt(receipt, await locateAsync(plan(profile, sessionId, cfg)));
+    return requireArchived ? {available: true, receipt} : sessionCheck(receipt);
   } catch (error) { return unavailable(profile.engine, error); }
 }
 
+export function verifySavedNativeSessionAsync(profile: NativeProfile, sessionId: string, cfg?: Config) {
+  return verifyLocatedAsync(profile, sessionId, cfg);
+}
+
+/** Only the explicit restore operation may receive a verified archived source. */
+export function verifyArchivedCodexSessionAsync(profile: NativeProfile, sessionId: string) {
+  return verifyLocatedAsync(profile, sessionId, undefined, true);
+}
+
 export function probeSavedNativeSessionSync(profile: NativeProfile, sessionId: string, cfg?: Config): NativeSessionCheck {
-  try { return {available: true, receipt: scanSync(plan(profile, sessionId, cfg))}; }
+  try { return sessionCheck(locateSync(plan(profile, sessionId, cfg))); }
   catch (error) { return unavailable(profile.engine, error); }
 }
 
@@ -459,21 +513,37 @@ function outgoingPlan(chat: Conversation, id: string, cfg?: Config, profiles?: P
 
 // Recovery and pointer cleanup need proof of absence only. Any candidate, even an
 // unreadable or corrupt one, prevents recovery. Never parse native bytes at commit.
-export function verifyConversationOutgoingHistorySync(chat: Conversation, cfg?: Config, profiles?: Profile[]): NativeSessionCheck {
+function outgoingReceiptSync(chat: Conversation, cfg?: Config, profiles?: Profile[]) {
   for (const id of [chat.profile, canonicalSource(chat)]) {
     if (!id) break;
-    try { return {available: true, receipt: scanSync(outgoingPlan(chat, id, cfg, profiles))}; }
+    try { return locateSync(outgoingPlan(chat, id, cfg, profiles)); }
     catch (error) {
-      if (!(error instanceof HistoryError && error.reason === 'missing')) return unavailable(chat.engine, error);
+      if (!(error instanceof HistoryError && error.reason === 'missing')) throw error;
     }
   }
-  return unavailable(chat.engine, new HistoryError(chat.profile ? 'missing' : 'invalid'));
+  throw new HistoryError(chat.profile ? 'missing' : 'invalid');
+}
+
+export function resolveArchivedCodexProfile(chat: Conversation, cfg: Config): NativeProfile | undefined {
+  if (chat.engine !== 'codex' || !chat.profile || !chat.nativeId) return undefined;
+  try {
+    // Codex resumes only from the chat profile, even when inspection finds a canonical source.
+    const receipt = locateSync(outgoingPlan(chat, chat.profile, cfg));
+    if (receipt.archivedInCodex && receipt.profileId === chat.profile) {
+      return {engine: 'codex', id: receipt.profileId, path: receipt.profilePath};
+    }
+  } catch { return undefined; }
+}
+
+export function verifyConversationOutgoingHistorySync(chat: Conversation, cfg?: Config, profiles?: Profile[]): NativeSessionCheck {
+  try { return sessionCheck(outgoingReceiptSync(chat, cfg, profiles)); }
+  catch (error) { return unavailable(chat.engine, error); }
 }
 
 export async function verifyConversationOutgoingHistoryAsync(chat: Conversation, cfg?: Config, profiles?: Profile[]): Promise<NativeSessionCheck> {
   for (const id of [chat.profile, canonicalSource(chat)]) {
     if (!id) break;
-    try { return {available: true, receipt: await scanAsync(outgoingPlan(chat, id, cfg, profiles))}; }
+    try { return sessionCheck(await locateAsync(outgoingPlan(chat, id, cfg, profiles))); }
     catch (error) {
       if (!(error instanceof HistoryError && error.reason === 'missing')) return unavailable(chat.engine, error);
     }

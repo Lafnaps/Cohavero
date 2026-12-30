@@ -77,13 +77,13 @@ export function applySavedSessionUnavailableError(
   }
   const reason = 'reason' in error ? error.reason : undefined;
   const {data: updated, id} = invalidateSavedSession(
-    data, targetEngine, targetProfile, reason === 'invalid' || reason === 'ambiguous' ? reason : 'missing',
+    data, targetEngine, targetProfile, reason === 'archived' || reason === 'invalid' || reason === 'ambiguous' ? reason : 'missing',
   );
   return {
     data: updated,
     notice: id
-      ? {key: 'switchEngine.savedSessionUnavailableOnSubmit', params: {id}}
-      : {key: 'switchEngine.savedSessionUnavailableOnSubmitNoId'},
+      ? {key: reason === 'archived' ? 'switchEngine.savedSessionArchivedOnSubmit' : 'switchEngine.savedSessionUnavailableOnSubmit', params: {id}}
+      : {key: reason === 'archived' ? 'switchEngine.savedSessionArchivedOnSubmitNoId' : 'switchEngine.savedSessionUnavailableOnSubmitNoId'},
     requiresFreshConfirmation: true,
   };
 }

@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import type {RotateSessionOptionsView, RotateSessionResult} from '../src/session-rotate';
+import type {UnarchiveCodexSessionResult} from '../src/codex-unarchive';
 import {engineLabel} from './gemini-state';
 import {useImeSafeDialogProps, useModalDialogLifecycle} from './engine-dialog-shared';
 import {useI18n} from './i18n/index.ts';
@@ -14,9 +15,9 @@ export function RotateSessionDialog({
   onClose,
 }: {
   chatId: string;
-  get: (url: string, init?: RequestInit) => Promise<any>;
-  post: (url: string, value: unknown) => Promise<RotateSessionResult>;
-  onResult: (result: RotateSessionResult) => void;
+  get: (url: string, init?: RequestInit) => Promise<unknown>;
+  post: (url: string, value: unknown) => Promise<RotateSessionResult | UnarchiveCodexSessionResult>;
+  onResult: (result: Pick<RotateSessionResult | UnarchiveCodexSessionResult, 'conversation' | 'currentSession'>) => void;
   onClose: () => void;
 }) {
   const {t, fmt} = useI18n();
@@ -24,7 +25,8 @@ export function RotateSessionDialog({
   const submitting = useRef(false);
   const [data, setData] = useState<RotateSessionOptionsView>();
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState<'rotate-session' | 'unarchive-native-session'>();
+  const busy = !!action;
   const [removeNativeFile, setRemoveNativeFile] = useState(true);
 
   useModalDialogLifecycle(ref, {restoreFocus: 'chat-actions-menu'});
@@ -37,8 +39,9 @@ export function RotateSessionDialog({
     get('/conversations/' + encodeURIComponent(chatId) + '/rotate-session-options', {
       signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]),
     })
-      .then((value: RotateSessionOptionsView) => {
+      .then((response) => {
         if (abort.signal.aborted) return;
+        const value = response as RotateSessionOptionsView;
         setData(value);
         setRemoveNativeFile(!!value?.current?.canRemoveFile);
       })
@@ -48,15 +51,15 @@ export function RotateSessionDialog({
     return () => abort.abort();
   }, [chatId, get]);
 
-  async function submit() {
-    if (submitting.current || !data?.allowed) return;
+  async function submit(operation: 'rotate-session' | 'unarchive-native-session') {
+    const restore = operation === 'unarchive-native-session';
+    if (submitting.current || !data || !(restore ? data.canUnarchive : data.allowed)) return;
     submitting.current = true;
-    setBusy(true);
+    setAction(operation);
     setError('');
     try {
-      const result = await post('/conversations/' + encodeURIComponent(chatId) + '/rotate-session', {
-        removeNativeFile: data.current.canRemoveFile ? removeNativeFile : false,
-        pruneSubagents: true,
+      const result = await post('/conversations/' + encodeURIComponent(chatId) + '/' + operation, {
+        ...(!restore && {removeNativeFile: data.current.canRemoveFile && removeNativeFile, pruneSubagents: true}),
         expectedRevision: data.controlRevision,
         expectedEngine: data.current.engine,
         expectedProfile: data.current.profile,
@@ -64,16 +67,18 @@ export function RotateSessionDialog({
       });
       onResult(result);
       onClose();
-    } catch (e: any) {
-      setError(e?.message || t('rotate.failed'));
+    } catch (e) {
+      setError(e instanceof Error && e.message || t(restore ? 'rotate.unarchiveFailed' : 'rotate.failed'));
     } finally {
       submitting.current = false;
-      setBusy(false);
+      setAction(undefined);
     }
   }
 
-  const blocked = data && !data.allowed ? data.reason || t('rotate.unavailable') : '';
+  const blocked = data && !data.allowed && !data.canUnarchive ? data.reason || t('rotate.unavailable') : '';
   const cur = data?.current;
+  const bytes = cur?.fileBytes;
+  const size = typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? fmt.bytes(bytes) : '';
   const queuedMessagesCount = data?.queuedMessagesCount ?? 0;
 
   return createPortal(
@@ -85,9 +90,9 @@ export function RotateSessionDialog({
     >
       <header className="switch-engine-header">
         <div>
-          <h2 id="rotate-session-title">{t('rotate.title')}</h2>
+          <h2 id="rotate-session-title">{cur?.archivedInCodex ? t('rotate.archivedTitle') : t('rotate.title')}</h2>
           <p className="switch-engine-subtitle">
-            {t('rotate.subtitle')}
+            {cur?.archivedInCodex ? t('rotate.archivedInCodexNotice') : t('rotate.subtitle')}
           </p>
         </div>
         <button type="button" className="icon-btn" aria-label={t('common.close')} disabled={busy} onClick={onClose}>
@@ -105,10 +110,12 @@ export function RotateSessionDialog({
             </div>
             {cur.supportsFileArchive && (
               <div>
-                <strong>{t('rotate.fileOnCLabel')}</strong>{' '}
-                {cur.filePath
-                  ? `${typeof cur.fileBytes === 'number' && Number.isFinite(cur.fileBytes) && cur.fileBytes >= 0 ? fmt.bytes(cur.fileBytes) : '-'}${cur.compressed ? t('rotate.compressedSuffix') : ''}${cur.fileAgeDays != null ? t('rotate.ageDaysSuffix', {days: fmt.number(cur.fileAgeDays)}) : ''}`
-                  : t('rotate.fileMissing')}
+                <strong>{cur.archivedInCodex ? t('rotate.fileArchivedInCodex') : t('rotate.fileOnCLabel')}</strong>{' '}
+                {cur.filePath || cur.archivedInCodex ? <>
+                  {size || (cur.archivedInCodex ? '' : '-')}
+                  {cur.compressed && t('rotate.compressedSuffix')}
+                  {cur.fileAgeDays != null && t('rotate.ageDaysSuffix', {days: fmt.number(cur.fileAgeDays)})}
+                </> : t('rotate.fileMissing')}
               </div>
             )}
             {cur.sharedWithChatIds.length > 0 && (
@@ -141,9 +148,9 @@ export function RotateSessionDialog({
           </label>
         )}
 
-        <p className="switch-engine-note">
+        {!cur?.archivedInCodex && <p className="switch-engine-note">
           {t('rotate.historyNote')}
-        </p>
+        </p>}
 
         {blocked && (
           <div role="alert" className="switch-engine-error">
@@ -163,12 +170,17 @@ export function RotateSessionDialog({
         </button>
         <button
           type="button"
-          className="primary"
+          className={data?.canUnarchive ? 'ghost' : 'primary'}
           disabled={busy || !data?.allowed}
-          onClick={() => void submit()}
+          onClick={() => void submit('rotate-session')}
         >
-          {busy ? t('rotate.submitting') : t('rotate.submitBtn')}
+          {action === 'rotate-session' ? t('rotate.submitting') : t('rotate.submitBtn')}
         </button>
+        {data?.canUnarchive && (
+          <button type="button" className="primary" disabled={busy} onClick={() => void submit('unarchive-native-session')}>
+            {action === 'unarchive-native-session' ? t('rotate.unarchiving') : t('rotate.unarchiveBtn')}
+          </button>
+        )}
       </footer>
     </dialog>,
     document.body,

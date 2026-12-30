@@ -342,7 +342,9 @@ export function SwitchEngineDialog({
             )}
             {!hasSessionNotice && profile && !profile.hasSavedSession && profile.missingSavedSessionId && (
               <small className="engine-switch-hint" role="status">
-                {t('switchEngine.savedSessionMissing', {id: profile.missingSavedSessionId.slice(0, 8)})}
+                {profile.savedSessionUnavailableReason === 'archived'
+                  ? t('switchEngine.savedSessionArchived', {id: profile.missingSavedSessionId.slice(0, 8)})
+                  : t('switchEngine.savedSessionMissing', {id: profile.missingSavedSessionId.slice(0, 8)})}
               </small>
             )}
           </fieldset>

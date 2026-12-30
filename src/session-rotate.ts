@@ -60,6 +60,7 @@ export interface RotateSessionRequest {
 
 export interface RotateSessionOptionsView {
   allowed: boolean;
+  canUnarchive?: boolean;
   reason?: string;
   recoveryMode?: 'missing_native_file';
   queuedMessagesCount?: number;
@@ -71,6 +72,8 @@ export interface RotateSessionOptionsView {
     effectiveProfile: string;
     model: string;
     nativeId: string | null;
+    archivedInCodex?: boolean;
+    archivedFilePath?: string | null;
     filePath: string | null;
     fileBytes: number | null;
     compressed: boolean;
@@ -123,6 +126,8 @@ interface VerifiedArchiveSealPlan {
 interface NativeProbeOutcome {
   ok: true;
   missing: boolean;
+  archivedInCodex?: boolean;
+  archivedFilePath?: string | null;
   effectiveProfile: string;
   filePath: string | null;
   fileBytes: number | null;
@@ -148,7 +153,16 @@ export function rotatedSessionArchiveRoot(cfg: Config): string {
 }
 
 function isMissingNativeHistoryForRecovery(probe: NativeProbeOutcome | NativeProbeFailure): boolean {
-  return probe.ok && probe.missing;
+  return probe.ok && probe.missing && !probe.archivedInCodex;
+}
+
+export function canRestoreCodexSession(chat: Conversation, busy: boolean, session: CurrentSessionObservation,
+  queuedCount: number | null, audit?: ActiveSidecarAuditSummary | null): boolean {
+  const status = (audit ?? chat.activeAudit)?.status;
+  return chat.engine === 'codex' && !!chat.nativeId && !chat.executionHostId && !busy &&
+    chat.status !== 'running' && chat.status !== 'reconciling' && status !== 'running' && status !== 'stopping' &&
+    session.execution?.state !== 'running' && session.ownership?.mode !== 'external' &&
+    !sessionExternalOrUnknown(session) && (queuedCount === 0 || (queuedCount !== null && chat.status === 'failed'));
 }
 
 function rotateBlockReason(params: {
@@ -247,6 +261,17 @@ function probeNativeFile(cfg: Config, chat: Conversation, check?: NativeSessionC
     filePath: null, fileBytes: null, compressed: false, fileAgeDays: null};
   if (!chat.nativeId) return empty;
   const resolved = check ?? verifyConversationOutgoingHistorySync(chat, cfg);
+  if (!resolved.available && resolved.reason === 'archived') {
+    const archivedFilePath = resolved.archivedFilePath ?? null;
+    const archived = {...empty, effectiveProfile: resolved.archivedProfileId ?? chat.profile, archivedInCodex: true, archivedFilePath,
+      compressed: !!archivedFilePath?.toLowerCase().endsWith('.zst')};
+    try {
+      const st = archivedFilePath && fs.lstatSync(archivedFilePath);
+      if (st && st.isFile() && !st.isSymbolicLink()) return {...archived, fileBytes: st.size,
+        fileAgeDays: Math.round(Math.max(0, Date.now() - st.mtimeMs) / 8640000) / 10};
+    } catch { /* Optional display metadata only. Restore verifies the full source again. */ }
+    return archived;
+  }
   if (!resolved.available && resolved.reason !== 'missing') return {ok: false, error: resolved.detail};
   const base = {...empty, missing: !resolved.available};
   if (!resolved.available || chat.engine === 'gemini') return base;
@@ -262,7 +287,7 @@ function probeNativeFile(cfg: Config, chat: Conversation, check?: NativeSessionC
   }
 }
 
-function assertNoSymlinksInPath(filePath: string): void {
+export function assertNoSymlinksInPath(filePath: string): void {
   const resolved = path.resolve(filePath);
   let cur = path.parse(resolved).root;
   for (const part of resolved.slice(cur.length).split(path.sep).filter(Boolean)) {
@@ -603,6 +628,8 @@ export function inspectRotateSession(params: {
       : coverageBlock;
   return {
     allowed: !reason,
+    ...(probe.ok && probe.archivedInCodex && {canUnarchive: probe.effectiveProfile === chat.profile &&
+      canRestoreCodexSession(chat, busy, session, queuedCount, activeAudit)}),
     ...(reason ? {reason} : {}),
     ...(!reason && queuedCount ? {recoveryMode: 'missing_native_file' as const, queuedMessagesCount: queuedCount} : {}),
     controlRevision: session.controlRevision,
@@ -613,6 +640,7 @@ export function inspectRotateSession(params: {
       effectiveProfile,
       model: chat.model || '',
       nativeId: chat.nativeId || null,
+      ...(probe.ok && probe.archivedInCodex && {archivedInCodex: true, archivedFilePath: probe.archivedFilePath}),
       filePath: probe.ok ? probe.filePath : null,
       fileBytes: probe.ok ? probe.fileBytes : null,
       compressed: probe.ok ? probe.compressed : false,
@@ -970,22 +998,23 @@ function controlStateFence(chat: Conversation, obs: CurrentSessionObservation): 
   });
 }
 
-function assertControlStateUnchanged(
+export function assertControlStateUnchanged(
   initialChat: Conversation,
   initialObs: CurrentSessionObservation,
   currentChat: Conversation,
   currentObs: CurrentSessionObservation,
   closedOwnAgent: boolean,
+  operation = 'rotation',
 ): void {
   if (controlStateFence(currentChat, currentObs) !== controlStateFence(initialChat, initialObs)) {
-    throw httpError('Chat control state (Stop, binding, or policy) changed during rotation; please retry.', 409);
+    throw httpError(`Chat control state (Stop, binding, or policy) changed during ${operation}; please retry.`, 409);
   }
   const initMode = initialObs?.ownership?.mode;
   const curMode = currentObs?.ownership?.mode;
   if (initMode !== curMode) {
     const allowedOwnClose = closedOwnAgent && initMode === 'managed' && curMode === 'saved';
     if (!allowedOwnClose) {
-      throw httpError('Session ownership changed during rotation; please retry.', 409);
+      throw httpError(`Session ownership changed during ${operation}; please retry.`, 409);
     }
   }
 }
