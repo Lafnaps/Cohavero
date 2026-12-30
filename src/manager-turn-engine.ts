@@ -1022,6 +1022,10 @@ export function createTurnEngine(ctx: ManagerContext) {
       event(id, "error", "Engine error", p);
       return;
     }
+    if (method === "gemini/tool_heartbeat") {
+      event(id, "native", method, p);
+      return;
+    }
     if (method === "gemini/silence_timeout") {
       event(id, "native", method, p);
       event(id, "recovery", "Gemini silence timeout exceeded", {

@@ -34,6 +34,8 @@ export function taskInstructions(c: Conversation, includeGoal = true) {
       : "") +
     (c.engine === "gemini"
       ? "\nGemini background commands: before calling report_task(waiting_children/completed) and ending the turn, wait for running background tasks to finish or stop unneeded ones via manage_task(Action='kill'). An unfinished background command holds the ACP turn open until the silence timeout and blocks delivery of queued messages. " +
+        "\nFor medium background commands (5-25 min within a turn), pass NotificationTimeoutSeconds=600. When that one-shot notification fires, report progress. If the command is still running, arm schedule(DurationSeconds=600, TimerCondition=<taskId>) before waiting again. Repeat to report progress regularly and avoid silent stalls. " +
+        "\nFor long external jobs (> 20-30 min, such as large transfers, multi-hour syncs, remote SSH jobs, or soak runs), do not hold an ACP run_command open for hours. Launch a detached resumable process with a PID and log file. Use manage_task(Action='list') to confirm 0 open background tasks, then yield via report_task(status='continue', resumeAfterSeconds=600..900) so owner and colleague messages and restarts are not blocked. " +
         "\nGemini MCP tool calls: invoke agent_workspace tools (update_task, send_work, start_audit, start_workers, report_task, report_work) one call_mcp_tool per model turn; do not combine update_task with send_work, start_audit, start_workers, or report_task in the same parallel tool batch, because parallel generic MCP tool calls can trigger upstream Gemini HTTP 400 INVALID_ARGUMENT stream aborts. "
       : "") +
     (c.entity

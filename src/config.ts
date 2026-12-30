@@ -127,6 +127,7 @@ export interface Config {
   geminiPromptAckTimeoutMs?: number;
   geminiPromptSilenceTimeoutMs?: number;
   geminiToolSilenceTimeoutMs?: number;
+  geminiToolMaxDurationMs?: number;
   accountRpcTimeoutMs?: number;
   terminalRpcTimeoutMs?: number;
   webProxyHeaderTimeoutMs?: number;

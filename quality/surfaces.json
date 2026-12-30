@@ -96,6 +96,7 @@
           "id": "gemini",
           "files": [
             "src/gemini.ts",
+            "src/gemini-tool-liveness.ts",
             "src/gemini-profiles.ts",
             "src/capacity.ts",
             "src/native-session-verify.ts",
@@ -107,6 +108,8 @@
           "testFiles": [
             "tests/switch-and-rotate-missing-session.test.ts",
             "tests/switch-engine-gemini.test.ts",
+            "tests/gemini-tool-liveness.test.ts",
+            "tests/gemini-liveness-watchdog.test.ts",
             "tests/g190-non-interactive-git-and-kill-tree.test.ts",
             "tests/gemini-quota-capacity.test.ts"
           ],

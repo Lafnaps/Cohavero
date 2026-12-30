@@ -14,6 +14,8 @@ import {geminiProfileLaunchOptions} from './gemini-profiles.ts';
 import {geminiPromptContent,geminiImageIdentity,geminiContentEvent,type GeminiContent,type ImageIdentity} from './gemini-content.ts';
 import {findMessageTurn} from './native-history.ts';
 import {parseGeminiBackgroundTaskListResult,readGeminiTranscriptTurns} from './gemini-transcript.ts';
+import {computeGeminiToolMaxDurationMs,compareGeminiToolLiveness,sampleGeminiToolLiveness,type GeminiToolLivenessSnapshot} from './gemini-tool-liveness.ts';
+import {formatGeminiToolHeartbeatSummary,type GeminiToolHeartbeatPayload,type GeminiSilenceTimeoutPayload} from './gemini-api-error.ts';
 import {killProcessTree,trackChildLifecycle,waitProcessGone,type TrackedChildLifecycle} from './process-lifecycle.ts';
 
 type RuntimeConfig=Config;
@@ -23,6 +25,8 @@ type RawFrameEvent={sessionId:string|null;connectionId:string;sequence:number;pa
 type ToolCallMeta={name:string;title:string;kind:string;args:Record<string,unknown>|null;pendingBgTaskIds?:Set<string>};
 type Active={inputId:string;turnId:string;text:string;acknowledged:boolean;ackTimedOut:boolean;echoSeen:boolean;cancelSent:boolean;sessionId:string;connectionId:string;
   imageEchoes:ImageIdentity[];
+  startedAtMs:number;toolSilentSinceMs?:number;lastLivenessProgressMs?:number;
+  livenessBaseline:GeminiToolLivenessSnapshot|null;livenessHeartbeatCount:number;livenessNote:string;silenceProbeGen:number;
   thoughtText:string;toolOrder:string[];toolLines:Map<string,string>;openTools:Set<string>;backgroundTasks:Set<string>;toolMeta:Map<string,ToolCallMeta>;progressText:string;progressEmitted:boolean;progressCompleted:boolean;lastProgressAt:number;messageSeq:number;
   rpcId:number;responseObservation?:{connectionId:string;sequence:number;rpcId:number};rawResponseFrame?:RawFrameEvent;
   resolve:(id:string)=>void;reject:(error:Error)=>void;done:Promise<void>;end:()=>void;timer?:ReturnType<typeof setTimeout>;silenceTimer?:ReturnType<typeof setTimeout>};
@@ -226,7 +230,10 @@ export class GeminiAgent implements Agent {
   turnStorageNote='';
   private deliveredAppend='';
   onChildProcessExit?:(code:number|null,signal:NodeJS.Signals|null)=>void;
-  constructor(private cfg:RuntimeConfig,private io={spawn,register:registerDrainChild}){}
+  private closing=false;
+  constructor(private cfg:RuntimeConfig,private io:{
+    spawn:typeof spawn;register:typeof registerDrainChild;probeToolLiveness?:typeof sampleGeminiToolLiveness;
+  }={spawn,register:registerDrainChild}){}
   getChildPid():number|null {
     return this.child?.pid??null;
   }
@@ -278,33 +285,130 @@ export class GeminiAgent implements Agent {
       try{this.write({jsonrpc:'2.0',id,method,params});}catch(error){clearTimeout(pending.timer);this.pending.delete(id);reject(error as Error);}
     });
   }
-  private resetSilenceTimer(active:Active){
+  private clearSilenceWatchdog(active:Active){
     clearTimeout(active.silenceTimer);
     active.silenceTimer=undefined;
-    if(this.active!==active||this.closed||this.failed||!active.acknowledged)return;
-    if(this.questions.size>0)return;
+    active.silenceProbeGen+=1;
+  }
+  private resetSilenceTimer(active:Active){
+    this.clearSilenceWatchdog(active);
+    active.toolSilentSinceMs=undefined;
+    active.lastLivenessProgressMs=undefined;
+    active.livenessBaseline=null;
+    active.livenessHeartbeatCount=0;
+    active.livenessNote='';
+    if(this.active!==active||this.closing||this.closed||this.failed||active.cancelSent||!active.acknowledged||this.questions.size>0||active.responseObservation)return;
     const toolActive=active.openTools.size>0||active.backgroundTasks.size>0;
     const silenceMs=computeGeminiSilenceTimeoutMs(this.cfg,toolActive);
     if(!silenceMs||silenceMs<=0)return;
+    if(!toolActive){
+      active.silenceTimer=setTimeout(()=>this.triggerSilenceTimeout(active,silenceMs,false),silenceMs);
+      active.silenceTimer.unref?.();
+      return;
+    }
+    const now=Date.now();
+    active.toolSilentSinceMs=now;
+    active.lastLivenessProgressMs=now;
+    const maxDurationMs=computeGeminiToolMaxDurationMs(this.cfg,silenceMs);
+    this.scheduleToolLivenessTick(active,silenceMs,maxDurationMs);
+  }
+  private scheduleToolLivenessTick(active:Active,silenceMs:number,maxDurationMs:number){
+    const gen=active.silenceProbeGen,now=Date.now();
+    const probeStepMs=Math.max(1,Math.floor(silenceMs/2));
+    const remainingStallMs=Math.max(1,silenceMs-(now-active.lastLivenessProgressMs!));
+    const remainingMaxMs=Math.max(1,maxDurationMs-(now-active.toolSilentSinceMs!));
+    const delayMs=Math.min(probeStepMs,remainingStallMs,remainingMaxMs);
     active.silenceTimer=setTimeout(()=>{
-      if(this.active!==active||this.closed||this.failed||this.questions.size>0)return;
-      this.unknown=true;
-      const openToolIds=[...active.openTools].slice(0,8);
-      const backgroundTaskIds=[...active.backgroundTasks].slice(0,8);
+      void this.handleToolLivenessTick(active,gen,silenceMs,maxDurationMs).catch(error=>{
+        if(this.active===active&&active.silenceProbeGen===gen)this.fail(error instanceof Error?error:Error(String(error)));
+      });
+    },delayMs);
+    active.silenceTimer.unref?.();
+  }
+  private async handleToolLivenessTick(active:Active,gen:number,silenceMs:number,maxDurationMs:number){
+    const isStale=()=>this.active!==active||this.closed||this.closing||this.failed||active.cancelSent||this.questions.size>0||active.silenceProbeGen!==gen;
+    if(isStale())return;
+    const silentStart=active.toolSilentSinceMs!,lastProgress=active.lastLivenessProgressMs!;
+    const nowBefore=Date.now(),elapsedBefore=Math.max(0,nowBefore-silentStart);
+    if(elapsedBefore>=maxDurationMs){
+      const bgIds=[...new Set([...active.backgroundTasks,...(active.livenessBaseline?.transcriptActiveTaskIds??[])])];
+      return this.triggerSilenceTimeout(active,silenceMs,true,bgIds,{
+        totalSilentMs:elapsedBefore,maxDurationMs,heartbeatCount:active.livenessHeartbeatCount,livenessReason:'max_duration',
+      });
+    }
+    const probeTimeoutMs=Math.min(3000,Math.max(100,Math.floor(silenceMs/4)));
+    const probe=this.io.probeToolLiveness??sampleGeminiToolLiveness;
+    // Keep the outer deadline armed even while a process sample is pending.
+    const deadline=new Promise<null>(resolve=>{
+      active.silenceTimer=setTimeout(resolve,maxDurationMs-elapsedBefore,null);
+      active.silenceTimer.unref?.();
+    });
+    let snap:GeminiToolLivenessSnapshot|null;
+    try{
+      snap=await Promise.race([probe({
+        profile:this.profile,sessionId:active.sessionId,profileBinding:this.conversation.profileBinding,
+        childPid:this.getChildPid(),sinceMs:active.startedAtMs,probeTimeoutMs,
+      }),deadline]);
+    }catch{
+      snap={capturedAtMs:Date.now(),taskLogs:{},transcriptFiles:{},transcriptActiveTaskIds:[],
+        process:{rootPid:0,rootCreationTime:null,descendants:[],error:'Probe failed'}};
+    }
+    if(isStale())return;
+    clearTimeout(active.silenceTimer);
+    const now=Date.now(),totalSilentMs=Math.max(0,now-silentStart);
+    const transcriptIds=(snap??active.livenessBaseline)?.transcriptActiveTaskIds??[];
+    const bgIds=[...new Set([...active.backgroundTasks,...transcriptIds])];
+    const timing={totalSilentMs,maxDurationMs,heartbeatCount:active.livenessHeartbeatCount};
+    if(!snap||totalSilentMs>=maxDurationMs){
+      return this.triggerSilenceTimeout(active,silenceMs,true,bgIds,{...timing,livenessReason:'max_duration'});
+    }
+    const baseline=active.livenessBaseline;
+    const cmp=baseline&&compareGeminiToolLiveness(baseline,snap);
+    const hasFiles=Object.keys(snap.taskLogs).length>0||Object.keys(snap.transcriptFiles).length>0;
+    if(!baseline){
+      // An empty failed probe would make an existing recent log look newly created on recovery.
+      if(hasFiles||!snap.process.error)active.livenessBaseline=snap;
+    }else if(cmp?.alive){
+      active.livenessBaseline=snap.process.error&&!baseline.process.error?{...snap,process:baseline.process}:snap;
+      active.lastLivenessProgressMs=now;
+      active.livenessHeartbeatCount+=1;
+      const hb:GeminiToolHeartbeatPayload={
+        sessionId:active.sessionId,inputId:active.inputId,turnId:active.turnId,silentMs:totalSilentMs,maxDurationMs,
+        heartbeatCount:active.livenessHeartbeatCount,reasons:cmp.reasons,backgroundTaskIds:bgIds.slice(0,8),
+        openToolCount:active.openTools.size,activeDescendantCount:cmp.activeDescendantCount,
+        logDeltaBytes:cmp.logDeltaBytes,cpuDeltaMs:cmp.cpuDeltaMs,ioDeltaBytes:cmp.ioDeltaBytes,
+      };
+      active.livenessNote='\u2699\ufe0f '+formatGeminiToolHeartbeatSummary(hb);
+      this.safeEvent('gemini/tool_heartbeat',hb);
+      if(!isStale())this.emitTurnProgress(active,true);
+    }else if(baseline.process.error&&!snap.process.error){
+      // Keep sub-threshold deltas across the full stall window. Only fill missing counters.
+      active.livenessBaseline={...baseline,process:snap.process};
+    }
+    if(!cmp?.alive&&now-lastProgress>=silenceMs){
+      const observed=hasFiles||!snap.process.error||cmp?.processProbeOk||
+        (baseline&&(Object.keys(baseline.taskLogs).length>0||Object.keys(baseline.transcriptFiles).length>0));
+      return this.triggerSilenceTimeout(active,silenceMs,true,bgIds,{...timing,livenessReason:observed?'no_activity':'probe_unavailable'});
+    }
+    if(!isStale())this.scheduleToolLivenessTick(active,silenceMs,maxDurationMs);
+  }
+  private triggerSilenceTimeout(active:Active,silenceMs:number,toolActive:boolean,bgIds:string[]=[],
+    details?:Pick<GeminiSilenceTimeoutPayload,'livenessReason'|'totalSilentMs'|'maxDurationMs'|'heartbeatCount'>){
+    if(this.active!==active||this.closed||this.closing||this.failed||active.cancelSent||this.questions.size>0)return;
+    this.unknown=true;
+    const openToolIds=[...active.openTools].slice(0,8);
+    const backgroundTaskIds=bgIds.slice(0,8);
+    try{
       this.safeEvent('gemini/silence_timeout',{
-        sessionId:active.sessionId,
-        inputId:active.inputId,
-        turnId:active.turnId,
-        timeoutMs:silenceMs,
-        mode:toolActive?'tool_active':'idle',
-        openToolCount:active.openTools.size,
-        backgroundTaskCount:active.backgroundTasks.size,
+        sessionId:active.sessionId,inputId:active.inputId,turnId:active.turnId,timeoutMs:silenceMs,
+        mode:toolActive?'tool_active':'idle',openToolCount:active.openTools.size,backgroundTaskCount:bgIds.length,
         ...(openToolIds.length?{openToolIds}:{}),
         ...(backgroundTaskIds.length?{backgroundTaskIds}:{}),
+        ...details,
       });
+    }finally{
       this.fail(Error(`Gemini prompt silent for ${silenceMs}ms; outcome unknown`));
-    },silenceMs);
-    active.silenceTimer.unref?.();
+    }
   }
   private maybeEmitDeferredExit(){
     if(this.closed||this.failed||!this.childExited)return;
@@ -341,7 +445,7 @@ export class GeminiAgent implements Agent {
       if(this.exitDrainTimer){clearTimeout(this.exitDrainTimer);this.exitDrainTimer=undefined;}
       if(active){
         clearTimeout(active.timer);
-        clearTimeout(active.silenceTimer);
+        this.clearSilenceWatchdog(active);
         active.reject(error);
         active.end();
       }
@@ -393,6 +497,7 @@ export class GeminiAgent implements Agent {
     if(!frame.method&&('result'in frame||'error'in frame)){
       const pending=this.pending.get(frame.id);if(!pending)throw Error('Gemini: unbound response');
       if(this.active&&this.active.rpcId===frame.id){
+        this.clearSilenceWatchdog(this.active);
         this.active.responseObservation={connectionId:this.connectionId,sequence:rawFrame.sequence,rpcId:frame.id};
         this.active.rawResponseFrame=rawFrame;
       }
@@ -410,13 +515,20 @@ export class GeminiAgent implements Agent {
           throw Error('Gemini: unexpected activity during replay-free session attach; outcome unknown');
         return;
       }
+      const active=this.active;
+      const toolUpdate=['tool_call','tool_call_update'].includes(update?.sessionUpdate);
+      // Only prompt activity resets silence. Tool updates reset after applying their new state.
+      if(active?.acknowledged&&!active.ackTimedOut&&!toolUpdate){
+        const promptActivity=['usage_update','user_message_chunk'].includes(update?.sessionUpdate)||
+          (['agent_message_chunk','agent_thought_chunk'].includes(update?.sessionUpdate)&&update.content?.type==='text')||
+          (update?.sessionUpdate==='plan'&&Array.isArray(update.entries));
+        if(promptActivity)this.resetSilenceTimer(active);
+      }
       if(update?.sessionUpdate==='config_option_update'){this.state=geminiState(update);this.settings();return;}
       // Session metadata can arrive after prompt write but before echo.
       // It is already retained raw; it neither acknowledges nor starts a turn.
       if(['available_commands_update','session_info_update'].includes(update?.sessionUpdate))return;
-      const active=this.active;
       if(update?.sessionUpdate==='usage_update'){
-        if(active&&active.acknowledged)this.resetSilenceTimer(active);
         this.safeEvent('gemini/context',{sessionId:frame.params.sessionId,used:update.used,size:update.size,quality:'observed_session_cumulative'});return;
       }
       if(!active){
@@ -434,24 +546,22 @@ export class GeminiAgent implements Agent {
           const echo=geminiImageIdentity(update.content);
           const index=echo?active.imageEchoes.findIndex(v=>v.mimeType===echo.mimeType&&v.bytes===echo.bytes&&v.sha256===echo.sha256):-1;
           if(index<0)throw Error('Gemini: input image echo mismatch or duplicate');
-          active.imageEchoes.splice(index,1);this.observePrompt(active,'acp_user_echo');this.resetSilenceTimer(active);return;
+          active.imageEchoes.splice(index,1);this.observePrompt(active,'acp_user_echo');return;
         }
         if(active.echoSeen)throw Error('Gemini: duplicate/ambiguous user echo');
         if(update.content?.type!=='text'||update.content.text!==active.text)throw Error('Gemini: input echo mismatch');
-        active.echoSeen=true;this.observePrompt(active,'acp_user_echo');this.resetSilenceTimer(active);return;
+        active.echoSeen=true;this.observePrompt(active,'acp_user_echo');return;
       }
-      if(!['agent_message_chunk','agent_thought_chunk','tool_call','tool_call_update','plan'].includes(update?.sessionUpdate))return;
+      if(!toolUpdate&&!['agent_message_chunk','agent_thought_chunk','plan'].includes(update?.sessionUpdate))return;
       this.observePrompt(active,'acp_prompt_output');
       if(update?.sessionUpdate==='agent_thought_chunk'&&update.content?.type==='text'){
-        this.resetSilenceTimer(active);
         active.thoughtText=(active.thoughtText+update.content.text).slice(-8000);
         this.emitTurnProgress(active,false);
       } else if(update?.sessionUpdate==='plan'&&Array.isArray(update.entries)){
-        this.resetSilenceTimer(active);
         const current=update.entries.find((e:any)=>e?.status==='in_progress')||update.entries[0];
         if(current?.content)active.thoughtText=String(current.content);
         this.emitTurnProgress(active,true);
-      } else if(['tool_call','tool_call_update'].includes(update?.sessionUpdate)) {
+      } else if(toolUpdate) {
         const turn=this.turns.at(-1),openMsg=turn.items.findLast((x:any)=>x.type==='agentMessage'&&!x.turnProgress&&!x.completed);
         if(openMsg){
           openMsg.completed=true;openMsg.phase='commentary';openMsg.turnProgress=true;
@@ -465,12 +575,11 @@ export class GeminiAgent implements Agent {
         if(!active.toolLines.has(key))active.toolOrder.push(key);
         const rawLabel=String(update.args?.toolSummary||update.title||update.name||'Tool call').replace(/\s+/g,' ').trim().slice(0,160);
         const st=String(update.status||(update.sessionUpdate==='tool_call'?'in_progress':'completed'));
-        const icon=st==='completed'?'✓':st==='failed'||st==='error'?'✗':'⚙️';
-        active.toolLines.set(key,`${icon} ${rawLabel}${icon==='⚙️'?'…':''}`);
+        const icon=st==='completed'?'\u2713':st==='failed'||st==='error'?'\u2717':'\u2699\ufe0f';
+        active.toolLines.set(key,`${icon} ${rawLabel}${icon==='\u2699\ufe0f'?'\u2026':''}`);
         this.emitTurnProgress(active,true);
         this.safeEvent('gemini/tool',{threadId:this.conversation.nativeId,turnId:active.turnId,title:rawLabel,status:st,payload:update});
       } else if(update?.sessionUpdate==='agent_message_chunk'&&update.content?.type==='text'){
-        this.resetSilenceTimer(active);
         this.completeTurnProgress(active);
         const turn=this.turns.at(-1);let item=turn.items.findLast((x:any)=>x.type==='agentMessage'&&!x.turnProgress&&!x.completed);
         if(!item){
@@ -508,8 +617,7 @@ export class GeminiAgent implements Agent {
         this.resetSilenceTimer(active);
         return;
       }
-      clearTimeout(active.silenceTimer);
-      active.silenceTimer=undefined;
+      this.clearSilenceWatchdog(active);
       this.questions.set(frame.id,cancel);
       this.cb.request('gemini/session/request_permission',{...params,threadId:this.conversation.nativeId,turnId:active.turnId},(answer:any)=>{
         if(!this.questions.has(frame.id))return;
@@ -658,13 +766,14 @@ export class GeminiAgent implements Agent {
   private formatTurnProgress(active:Active):string {
     const parts:string[]=[];
     const cleanThought=active.thoughtText.split(/\n+/).map(s=>s.replace(/^[#>*\-\s]+/,'').trim()).filter(Boolean).at(-1)||'';
-    if(cleanThought)parts.push('💭 '+(cleanThought.length>220?cleanThought.slice(0,217)+'…':cleanThought));
-    else if(!active.toolOrder.length)parts.push('💭 Thinking through the task...');
+    if(cleanThought)parts.push('\u{1f4ad} '+(cleanThought.length>220?cleanThought.slice(0,217)+'\u2026':cleanThought));
+    else if(!active.toolOrder.length)parts.push('\u{1f4ad} Thinking through the task...');
     if(active.toolOrder.length){
       const recent=active.toolOrder.slice(-8).map(k=>active.toolLines.get(k)!).filter(Boolean);
       if(active.toolOrder.length>8)parts.push(`_Completed steps: ${active.toolOrder.length}_`);
       parts.push(recent.join('\n'));
     }
+    if(active.livenessNote)parts.push(active.livenessNote);
     return parts.join('\n\n');
   }
   private emitTurnProgress(active:Active,force:boolean){
@@ -734,6 +843,7 @@ export class GeminiAgent implements Agent {
     let end!:()=>void;const done=new Promise<void>(resolve=>{end=resolve;});
     return new Promise<string>((resolve,reject)=>{
       const active:Active={inputId:message.id,turnId:this.turnId,text:promptText,imageEchoes:prompt.filter(v=>v.type==='image').map(v=>geminiImageIdentity(v)!),
+        startedAtMs:Date.now(),livenessBaseline:null,livenessHeartbeatCount:0,livenessNote:'',silenceProbeGen:0,
         thoughtText:'',toolOrder:[],toolLines:new Map(),openTools:new Set(),backgroundTasks:new Set(),toolMeta:new Map(),progressText:'',progressEmitted:false,progressCompleted:false,lastProgressAt:0,messageSeq:0,
         rpcId:this.next+1,sessionId:this.conversation.nativeId!,connectionId:this.connectionId,acknowledged:false,ackTimedOut:false,echoSeen:false,cancelSent:false,resolve,reject,done,end};
       this.active=active;
@@ -750,8 +860,7 @@ export class GeminiAgent implements Agent {
       },ackTimeoutMs);
       this.call('session/prompt',{sessionId:this.conversation.nativeId,prompt},0).then(result=>{
         clearTimeout(active.timer);
-        clearTimeout(active.silenceTimer);
-        active.silenceTimer=undefined;
+        this.clearSilenceWatchdog(active);
         const stillCurrent=()=>this.active===active&&!this.failed&&!this.closed&&!this.unknown;
         if(this.active!==active)return;
         const reason=result?.stopReason;
@@ -849,8 +958,7 @@ export class GeminiAgent implements Agent {
         finalizeTurn();
       }).catch(error=>{
         this.unknown=true;
-        clearTimeout(active.silenceTimer);
-        active.silenceTimer=undefined;
+        this.clearSilenceWatchdog(active);
         if(this.closed){active.reject(error);active.end();return;}
         if(!this.failed){this.fail(Error('Gemini prompt outcome unknown: '+error.message));return;}
         active.reject(error);active.end();
@@ -865,7 +973,12 @@ export class GeminiAgent implements Agent {
         return;
       }
     }
-    if(!active.cancelSent){active.cancelSent=true;for(const cancel of [...this.questions.values()])cancel();this.write({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.conversation.nativeId}});}
+    if(!active.cancelSent){
+      active.cancelSent=true;
+      this.clearSilenceWatchdog(active);
+      for(const cancel of [...this.questions.values()])cancel();
+      this.write({jsonrpc:'2.0',method:'session/cancel',params:{sessionId:this.conversation.nativeId}});
+    }
     await Promise.race([active.done,new Promise<void>((_,reject)=>{const timer=setTimeout(()=>reject(Error('Gemini cancellation unconfirmed; no replay')),10000);active.done.finally(()=>clearTimeout(timer));})]);
     if(this.unknown)throw Error('Gemini cancellation outcome unknown');
   }
@@ -900,10 +1013,12 @@ export class GeminiAgent implements Agent {
   async quiescent(){return this.active||this.unknown||this.failed?false:await this.read();}
   async close(){
     if(this.closed)return;
+    this.closing=true;
+    if(this.active)this.clearSilenceWatchdog(this.active);
     try{if(!this.failed&&this.active)await this.interrupt();if(!this.failed&&this.sessionAttached&&this.conversation.nativeId&&this.child?.exitCode===null)await this.call('session/close',{sessionId:this.conversation.nativeId},5000);}catch(error){this.unknown=!!this.active;}
     this.closed=true;
     if(this.exitDrainTimer){clearTimeout(this.exitDrainTimer);this.exitDrainTimer=undefined;}
-    if(this.active){clearTimeout(this.active.timer);clearTimeout(this.active.silenceTimer);}
+    if(this.active){clearTimeout(this.active.timer);this.clearSilenceWatchdog(this.active);}
     this.reader?.close();
     try{this.child?.stdin.end();}catch{}
     for(const item of this.pending.values()){clearTimeout(item.timer);item.reject(Error('Gemini adapter closed'));}this.pending.clear();

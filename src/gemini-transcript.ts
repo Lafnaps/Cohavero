@@ -205,29 +205,27 @@ function isInsideRoot(resolvedFile: string, resolvedRoot: string): boolean {
   return normFile.startsWith(prefix);
 }
 
-/**
- * Resolve a safe non-symlink local Antigravity CLI transcript file strictly inside the
- * configured Gemini profile root. Prefers `transcript_full.jsonl` over `transcript.jsonl`.
- */
-export function resolveSafeGeminiTranscriptFile(
+export function resolveSafeGeminiSessionGeneratedDir(
   profile: Pick<Profile, 'path'> & {geminiAppDataDir?: string},
   sessionId: string,
   profileBinding?: GeminiProfileBinding | null,
-): {file: string; isCompact: boolean} | null {
-  if (!UUID_RE.test(sessionId)) return null;
+): string | null {
+  if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) return null;
   const app = profile.geminiAppDataDir || 'antigravity-cli';
-  if (!profile.path || !path.isAbsolute(profile.path) || !app || /[\\/:]|^\.{1,2}$/.test(app)) {
+  if (typeof profile.path !== 'string' || !path.isAbsolute(profile.path) || typeof app !== 'string' || /[\\/:]|^\.{1,2}$/.test(app)) {
     return null;
   }
+  let cur = path.resolve(profile.path);
   let resolvedRoot: string;
   try {
-    const rootStat = fs.lstatSync(profile.path);
+    const rootStat = fs.lstatSync(cur);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return null;
-    resolvedRoot = fs.realpathSync(profile.path);
+    resolvedRoot = fs.realpathSync(cur);
   } catch {
     return null;
   }
   if (profileBinding) {
+    if (typeof profileBinding.path !== 'string') return null;
     const expectedRoot =
       process.platform === 'win32'
         ? profileBinding.path.toLowerCase()
@@ -237,17 +235,27 @@ export function resolveSafeGeminiTranscriptFile(
     if (actualRoot !== expectedRoot || profileBinding.appDataDir !== app) return null;
   }
 
-  const dirSegments = [app, 'brain', sessionId, '.system_generated', 'logs'];
-  let cur = profile.path;
+  const dirSegments = [app, 'brain', sessionId, '.system_generated'];
   for (const seg of dirSegments) {
     cur = path.join(cur, seg);
     try {
       const st = fs.lstatSync(cur);
       if (!st.isDirectory() || st.isSymbolicLink()) return null;
+      cur = fs.realpathSync(cur);
+      if (!isInsideRoot(cur, resolvedRoot)) return null;
     } catch {
       return null;
     }
   }
+  return cur;
+}
+
+export function resolveSafeGeminiTranscriptFile(
+  ...args: Parameters<typeof resolveSafeGeminiSessionGeneratedDir>
+): {file: string; isCompact: boolean} | null {
+  const resolvedRoot = resolveSafeGeminiSessionGeneratedDir(...args);
+  if (!resolvedRoot) return null;
+  const cur = path.join(resolvedRoot, 'logs');
 
   for (const candidate of [
     {name: 'transcript_full.jsonl', isCompact: false},
@@ -255,6 +263,8 @@ export function resolveSafeGeminiTranscriptFile(
   ]) {
     const fullPath = path.join(cur, candidate.name);
     try {
+      const dir = fs.lstatSync(cur);
+      if (!dir.isDirectory() || dir.isSymbolicLink()) return null;
       const st = fs.lstatSync(fullPath);
       if (!st.isFile() || st.isSymbolicLink()) continue;
       const resolvedFile = fs.realpathSync(fullPath);
@@ -275,8 +285,11 @@ function readTailRecords(
 ): {records: RawTranscriptRecord[]; corrupt: boolean; windowCovered: boolean; reason?: string} {
   let fd: number | null = null;
   try {
-    fd = fs.openSync(file, 'r');
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const st = fs.fstatSync(fd);
+    const disk = fs.lstatSync(file);
+    if (!disk.isFile() || st.dev !== disk.dev || st.ino !== disk.ino) throw new Error('Transcript changed');
+    if (path.relative(file, fs.realpathSync(file))) throw new Error('Transcript redirected');
     if (!st.isFile()) return {records: [], corrupt: false, windowCovered: false, reason: 'not_a_file'};
     const fileSize = st.size;
     if (fileSize === 0) return {records: [], corrupt: false, windowCovered: false, reason: 'empty_file'};
@@ -400,7 +413,8 @@ function tryExtractReportPayload(content: string): {turnId: string; finalAfterTu
     );
     if (!validHeaders) return null;
   }
-  let obj: any;
+  type Report = {turnId?: unknown};
+  let obj: {recorded?: unknown; finalAfterTurn?: unknown; effectiveReport?: Report; task?: {report?: Report}};
   try {
     obj = JSON.parse(normalized.slice(braceIdx).trim());
   } catch {
@@ -651,6 +665,23 @@ function parseSegments(records: RawTranscriptRecord[], isCompact: boolean): Pars
       finalAssistantTruncated,
     };
   });
+}
+
+export function readActiveGeminiBackgroundTasksFromTranscript(
+  profile: Pick<Profile, 'path'> & {geminiAppDataDir?: string},
+  sessionId: string,
+  options: {profileBinding?: GeminiProfileBinding | null; sinceMs?: number; maxTailBytes?: number} = {},
+): string[] {
+  try {
+    const resolved = resolveSafeGeminiTranscriptFile(profile, sessionId, options.profileBinding);
+    const {maxTailBytes: limit = 4 * 1024 * 1024, sinceMs = NaN} = options;
+    if (!resolved || !Number.isSafeInteger(limit) || limit <= 0) return [];
+    const tail = readTailRecords(resolved.file, null, limit, DEFAULT_CHUNK_BYTES);
+    const segment = !tail.corrupt && parseSegments(tail.records, resolved.isCompact).at(-1);
+    if (!segment || (Number.isFinite(sinceMs) && Number.isFinite(segment.userCreatedAtMs)
+      && segment.userCreatedAtMs < sinceMs - 60_000)) return [];
+    return [...segment.activeBackgroundTasks];
+  } catch { return []; }
 }
 
 function resolveMessageAttachments(

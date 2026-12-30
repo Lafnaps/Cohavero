@@ -227,6 +227,26 @@ export interface GeminiSilenceTimeoutPayload {
   backgroundTaskCount?: number;
   openToolIds?: string[];
   backgroundTaskIds?: string[];
+  livenessReason?: 'no_activity' | 'max_duration' | 'probe_unavailable';
+  totalSilentMs?: number;
+  maxDurationMs?: number;
+  heartbeatCount?: number;
+}
+
+export interface GeminiToolHeartbeatPayload {
+  sessionId?: string | null;
+  inputId?: string | null;
+  turnId?: string | null;
+  silentMs?: number;
+  maxDurationMs?: number;
+  heartbeatCount?: number;
+  reasons?: string[];
+  backgroundTaskIds?: string[];
+  openToolCount?: number;
+  activeDescendantCount?: number;
+  logDeltaBytes?: number;
+  cpuDeltaMs?: number;
+  ioDeltaBytes?: number;
 }
 
 export function formatShortGeminiTaskId(raw: string): string {
@@ -236,18 +256,65 @@ export function formatShortGeminiTaskId(raw: string): string {
   return slashIdx >= 0 && slashIdx < trimmed.length - 1 ? trimmed.slice(slashIdx + 1) : trimmed;
 }
 
-function formatTimeoutDuration(timeoutMs: unknown): string {
+function formatTimeoutDuration(timeoutMs: unknown, useHours = true): string {
   const ms = Number(timeoutMs);
   if (!Number.isFinite(ms) || ms <= 0) return 'timeout limit';
+  if (useHours && ms >= 3_600_000 && ms % 3_600_000 === 0) return `${ms / 3_600_000} h`;
   if (ms >= 60_000 && ms % 60_000 === 0) return `${Math.round(ms / 60_000)} min`;
   if (ms >= 60_000) return `${(ms / 60_000).toFixed(1).replace(/\.0$/, '')} min`;
   return `${Math.max(1, Math.round(ms / 1000))} s`;
 }
 
+function formatHeartbeatBytes(bytes: number): string {
+  const units = ['B', 'KiB', 'MiB', 'GiB'];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
+  }
+  return `${Number(bytes.toFixed(1))} ${units[unit]}`;
+}
+
+function isPositiveMeasurement(value: number | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+export function formatGeminiToolHeartbeatSummary(payload: GeminiToolHeartbeatPayload): string {
+  const {backgroundTaskIds, silentMs, logDeltaBytes, ioDeltaBytes, cpuDeltaMs} = payload;
+  const parts: string[] = [];
+  const ids = new Set<string>();
+  for (const raw of Array.isArray(backgroundTaskIds) ? backgroundTaskIds : []) {
+    const short = formatShortGeminiTaskId(raw);
+    if (/^[\x21-\x7e]+$/.test(short)) ids.add(short);
+    if (ids.size === 3) break;
+  }
+  if (ids.size) parts.push([...ids].join(', '));
+  if (isPositiveMeasurement(silentMs)) parts.push(formatTimeoutDuration(silentMs));
+
+  const deltas: string[] = [];
+  if (isPositiveMeasurement(logDeltaBytes)) deltas.push(`log +${formatHeartbeatBytes(logDeltaBytes)}`);
+  if (isPositiveMeasurement(ioDeltaBytes)) deltas.push(`I/O +${formatHeartbeatBytes(ioDeltaBytes)}`);
+  if (isPositiveMeasurement(cpuDeltaMs)) {
+    const cpu = cpuDeltaMs < 1000 ? `${cpuDeltaMs} ms` : `${Number((cpuDeltaMs / 1000).toFixed(1))} s`;
+    deltas.push(`CPU +${cpu}`);
+  }
+  if (deltas.length) parts.push(deltas.join(', '));
+  return `Active background work${parts.length ? ` (${parts.join('; ')})` : ''}`;
+}
+
 function formatSilenceContextDetails(
   payload: GeminiSilenceTimeoutPayload | null | undefined,
   extraBgTaskIds: readonly string[] = [],
-): string {
+): {dur: string; details: string} {
+  // Legacy timeout events used minutes even for exact hours.
+  const durMs = payload?.livenessReason === 'max_duration'
+    ? (isPositiveMeasurement(payload.totalSilentMs)
+      ? payload.totalSilentMs
+      : isPositiveMeasurement(payload.maxDurationMs)
+        ? payload.maxDurationMs
+        : payload.timeoutMs)
+    : payload?.timeoutMs;
+  const dur = formatTimeoutDuration(durMs, payload?.livenessReason !== undefined);
   const parts: string[] = [];
   const rawBgIds = [
     ...(Array.isArray(payload?.backgroundTaskIds) ? payload.backgroundTaskIds : []),
@@ -271,14 +338,19 @@ function formatSilenceContextDetails(
   if (!parts.length && payload?.mode === 'idle') {
     parts.push('no active tools');
   }
-  return parts.join('; ');
+  if (payload?.livenessReason === 'max_duration') {
+    const limit = formatTimeoutDuration(payload.maxDurationMs ?? payload.totalSilentMs ?? payload.timeoutMs);
+    parts.push(`max active tool limit (${limit}) reached`);
+  } else if (payload?.livenessReason === 'no_activity') {
+    parts.push('no task log, CPU, or I/O activity');
+  }
+  return {dur, details: parts.join('; ')};
 }
 
 export function formatGeminiSilenceTimeoutNotice(
   payload: GeminiSilenceTimeoutPayload | null | undefined,
 ): string {
-  const dur = formatTimeoutDuration(payload?.timeoutMs);
-  const details = formatSilenceContextDetails(payload);
+  const {dur, details} = formatSilenceContextDetails(payload);
   return `Gemini did not respond for ${dur}${details ? ` (${details})` : ''}. Connection reset for state reconciliation.`;
 }
 
@@ -287,8 +359,7 @@ export function formatGeminiSilenceTimeoutReconcileReason(
   extraBgTaskIds: readonly string[] = [],
   colleagueWake = false,
 ): string {
-  const dur = formatTimeoutDuration(payload?.timeoutMs);
-  const details = formatSilenceContextDetails(payload, extraBgTaskIds);
+  const {dur, details} = formatSilenceContextDetails(payload, extraBgTaskIds);
   const subject = colleagueWake ? 'Turn after colleague wake' : 'Gemini turn';
   return `${subject} interrupted by silence timeout (${dur}${details ? `; ${details}` : ''}). Auto-retry stopped to avoid duplicating completed steps.`;
 }
@@ -297,7 +368,6 @@ export function formatGeminiSilenceTimeoutMailReconcileReason(
   payload: GeminiSilenceTimeoutPayload | null | undefined,
   extraBgTaskIds: readonly string[] = [],
 ): string {
-  const dur = formatTimeoutDuration(payload?.timeoutMs);
-  const details = formatSilenceContextDetails(payload, extraBgTaskIds);
+  const {dur, details} = formatSilenceContextDetails(payload, extraBgTaskIds);
   return `Mail turn was interrupted by Gemini silence timeout (${dur}${details ? `; ${details}` : ''}). Verify its receipt and actual outcome; automatic retry is disabled.`;
 }
