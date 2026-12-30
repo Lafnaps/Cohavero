@@ -1,8 +1,12 @@
-import React, {useEffect, useState} from 'react';
-import type {SidecarAuditCardSummary} from '../src/sidecar-audit-schema';
+import React, {useEffect, useRef, useState} from 'react';
+import type {SidecarAuditCardSummary, SidecarAuditRunRecord} from '../src/sidecar-audit-schema';
 import {engineLabel} from './gemini-state';
 import {useI18n, type I18nContextValue} from './i18n/index.ts';
 import './audit-card.css';
+
+export function isAuditActive(value: Pick<SidecarAuditCardSummary, 'status'>): boolean {
+  return value.status === 'running' || value.status === 'stopping';
+}
 
 function formatElapsed(
   startedAt: string,
@@ -65,16 +69,21 @@ export function ActiveAuditHeaderChip({
     >
       <span className="sidecar-audit-dot" aria-hidden="true" />
       <span className="header-audit-pill-label">
-        {stopping ? t('sessions.auditStopping') : t('audit.label')} · <bdi>{value.modelLabel}</bdi>
+        {stopping ? t('sessions.auditStopping') : t('audit.label')} &middot; <bdi>{value.modelLabel}</bdi>
       </span>
       {elapsed && <span className="header-audit-pill-timer">{elapsed}</span>}
     </button>
   );
 }
 
+type AuditSnapshot = Partial<
+  Omit<SidecarAuditCardSummary, 'verdict' | 'workdir'> &
+  Pick<SidecarAuditRunRecord, 'id' | 'verdictKind' | 'countP0' | 'countP1' | 'countP2' | 'workdir'>
+> & {verdict?: SidecarAuditCardSummary['verdict'] | SidecarAuditRunRecord['verdict']};
+
 function mergeAuditRecordIntoCard(
   base: SidecarAuditCardSummary,
-  raw: any,
+  raw: AuditSnapshot,
 ): SidecarAuditCardSummary {
   if (!raw || typeof raw !== 'object') return base;
   const counts = {
@@ -117,7 +126,7 @@ function mergeAuditRecordIntoCard(
       typeof raw.gitDirtyChanged === 'boolean' ? raw.gitDirtyChanged : base.gitDirtyChanged,
     gitCanaryStatus:
       raw.gitCanaryStatus !== undefined ? raw.gitCanaryStatus : base.gitCanaryStatus,
-    workdir: raw.workdir !== undefined ? raw.workdir : base.workdir,
+    workdir: raw.workdir !== undefined ? raw.workdir ?? undefined : base.workdir,
     transcriptAttachmentId:
       raw.transcriptAttachmentId !== undefined
         ? raw.transcriptAttachmentId
@@ -135,28 +144,20 @@ export function AuditCard({
 }: {
   value: SidecarAuditCardSummary;
   chatId: string;
-  post?: (url: string, data: unknown) => Promise<any>;
+  post?: (url: string, data: unknown) => Promise<{status?: SidecarAuditCardSummary['status']}>;
   onInsertFixDraft?: (text: string) => void;
   onRefreshState?: () => void | Promise<void>;
 }) {
   const i18n = useI18n();
   const {t, fmt} = i18n;
-  const propLive = value.status === 'running' || value.status === 'stopping';
+  const propLive = isAuditActive(value);
   const [observedCard, setObservedCard] = useState<SidecarAuditCardSummary | null>(null);
-  const card = !propLive ? value : observedCard ?? value;
-  const isLive = card.status === 'running' || card.status === 'stopping';
+  const card = !propLive ? value : observedCard?.auditId === value.auditId ? observedCard : value;
+  const isLive = isAuditActive(card);
   const hasFindings = (card.counts.p0 + card.counts.p1 + card.counts.p2) > 0;
-  // Auto-open live running cards AND finished cards that require attention (errors/timeout/P0/P1/canary)
-  const shouldDefaultOpen =
-    isLive ||
-    card.status === 'failed' ||
-    card.status === 'failed_parse' ||
-    card.status === 'timeout' ||
-    card.gitDirtyChanged === true ||
-    card.verdict === 'blocked' ||
-    (card.verdict === 'changes_requested' && (card.counts.p0 > 0 || card.counts.p1 > 0));
-
-  const [open, setOpen] = useState<boolean>(shouldDefaultOpen);
+  const [open, setOpen] = useState<boolean>(isLive);
+  const prevLiveRef = useRef<{auditId: string; isLive: boolean}>({auditId: card.auditId, isLive});
+  const requestEpochRef = useRef(0);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [cancelling, setCancelling] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -167,22 +168,44 @@ export function AuditCard({
   } | null>(null);
 
   useEffect(() => {
-    setObservedCard(null);
-    if (!propLive) {
-      setCancelling(false);
-      setCancelFeedback(null);
+    setObservedCard(current => {
+      if (!propLive || current?.auditId !== value.auditId) return null;
+      // A late live update must not undo an observed finish before the parent catches up.
+      return isAuditActive(current) ? null : current;
+    });
+  }, [value.auditId, value.status, value.finishedAt, value.transcriptAttachmentId, value.verdict, propLive]);
+
+  useEffect(() => () => {
+    requestEpochRef.current += 1;
+  }, []);
+
+  useEffect(() => {
+    requestEpochRef.current += 1;
+    setCancelling(false);
+    setCancelFeedback(null);
+    setRefreshing(false);
+  }, [value.auditId, propLive]);
+
+  useEffect(() => {
+    const prev = prevLiveRef.current;
+    if (prev.auditId !== card.auditId) {
+      requestEpochRef.current += 1;
+      prevLiveRef.current = {auditId: card.auditId, isLive};
+      setOpen(isLive);
+      return;
     }
-  }, [value.status, value.finishedAt, value.transcriptAttachmentId, value.verdict, propLive]);
+    if (prev.isLive && !isLive) {
+      requestEpochRef.current += 1;
+      setOpen(false);
+    }
+    prevLiveRef.current = {auditId: card.auditId, isLive};
+  }, [card.auditId, isLive]);
 
   useEffect(() => {
     if (!isLive) return;
     const t = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(t);
   }, [isLive]);
-
-  useEffect(() => {
-    if (shouldDefaultOpen) setOpen(true);
-  }, [shouldDefaultOpen]);
 
   const tone = isLive
     ? 'running'
@@ -217,8 +240,17 @@ export function AuditCard({
 
   const elapsed = formatElapsed(card.startedAt, card.finishedAt, nowMs, i18n);
 
+  function isCurrentLiveAudit(epoch: number) {
+    return (
+      epoch === requestEpochRef.current &&
+      prevLiveRef.current.auditId === card.auditId &&
+      prevLiveRef.current.isLive
+    );
+  }
+
   async function refreshAuditState() {
     if (refreshing) return;
+    const epoch = requestEpochRef.current;
     setRefreshing(true);
     try {
       if (onRefreshState) {
@@ -229,14 +261,15 @@ export function AuditCard({
           credentials: 'same-origin',
         });
         if (res.ok) {
-          const data = await res.json();
+          const data: {audits?: AuditSnapshot[]} = await res.json();
+          if (!isCurrentLiveAudit(epoch)) return;
           const match = Array.isArray(data?.audits)
-            ? data.audits.find((a: any) => a?.id === card.auditId || a?.auditId === card.auditId)
+            ? data.audits.find((a) => a?.id === card.auditId || a?.auditId === card.auditId)
             : null;
           if (match) {
             const hydrated = mergeAuditRecordIntoCard(card, match);
             setObservedCard(hydrated);
-            if (hydrated.status !== 'running' && hydrated.status !== 'stopping') {
+            if (!isAuditActive(hydrated)) {
               setCancelling(false);
               setCancelFeedback(null);
             }
@@ -246,12 +279,13 @@ export function AuditCard({
     } catch {
       // Keep feedback visible if refresh fails
     } finally {
-      setRefreshing(false);
+      if (epoch === requestEpochRef.current) setRefreshing(false);
     }
   }
 
   async function cancelAudit() {
     if (!post || cancelling || !isLive) return;
+    const epoch = requestEpochRef.current;
     setCancelling(true);
     setCancelFeedback(null);
     try {
@@ -259,6 +293,7 @@ export function AuditCard({
         `/conversations/${encodeURIComponent(chatId)}/audits/${encodeURIComponent(card.auditId)}/cancel`,
         {},
       );
+      if (!isCurrentLiveAudit(epoch)) return;
       if (res?.status && res.status !== 'running') {
         if (res.status === 'stopping' || res.status === 'cancelled') {
           setObservedCard({...card, status: res.status});
@@ -269,7 +304,9 @@ export function AuditCard({
           await refreshAuditState();
         }
       }
-    } catch (err: any) {
+    } catch (error) {
+      if (!isCurrentLiveAudit(epoch)) return;
+      const err = error as Record<string, unknown> | null;
       const rawMsg =
         err instanceof Error && err.message
           ? err.message
@@ -321,11 +358,11 @@ export function AuditCard({
         >
           <span className="sidecar-audit-dot" aria-hidden="true" />
           <span className="sidecar-audit-title">
-            {t('audit.label')} · <bdi>{card.modelLabel}</bdi>
+            {t('audit.label')} &middot; <bdi>{card.modelLabel}</bdi>
           </span>
           <span className="sidecar-audit-meta">
             {engineLabel(card.engine)}
-            {card.effort ? ` · ${card.effort}` : ''}
+            {card.effort ? ` \u00b7 ${card.effort}` : ''}
             {t('audit.roundMeta', {round: fmt.number(card.round), maxRounds: fmt.number(card.maxRounds)})}
           </span>
           {elapsed && (
@@ -335,7 +372,7 @@ export function AuditCard({
           )}
           <span className="sidecar-audit-badges">
             {card.status === 'completed' && card.verdict === 'approved' && !hasFindings ? (
-              <span className="sidecar-audit-badge ok">✓ {statusText} · 0/0/0</span>
+              <span className="sidecar-audit-badge ok">&#10003; {statusText} &middot; 0/0/0</span>
             ) : (
               <span className={`sidecar-audit-badge ${tone === 'danger' ? 'p0' : tone === 'warning' ? 'p1' : 'p2'}`}>
                 {statusText}

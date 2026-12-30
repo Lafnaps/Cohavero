@@ -1462,7 +1462,7 @@ test('G152-6: live HTTP internal MCP routes, public /audits routes, /internal/sh
     assert.equal(mainSrc.includes('<AuditLaunchDialog'), true);
     assert.equal(mainSrc.includes("t('main.menuSidecarAudit')"), true);
     assert.equal(splitSrc.includes('<AuditCard'), true);
-    assert.equal(cardSrc.includes('isLive ||'), true);
+    assert.ok(cardSrc.includes('const isLive = isAuditActive(card)') && cardSrc.includes('useState<boolean>(isLive)'));
     assert.equal(dlgSrc.includes('key: intentKeyRef.current'), true);
     assert.equal(dlgSrc.includes("t('audit.workdirLabel')"), true);
   } finally {
