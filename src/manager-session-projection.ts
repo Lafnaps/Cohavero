@@ -339,6 +339,7 @@ export function createSessionProjector(ctx: ManagerContext) {
     const running = !!(
       c &&
       lanes.hasAgent(c.id) &&
+      lanes.hasActiveTurn(c.id, c.status) &&
       execution?.phase === 'running' &&
       (execution.startStatus === 'known' || geminiRunning) &&
       execution.nativeSessionId === c.nativeId &&
@@ -532,7 +533,7 @@ export function createSessionProjector(ctx: ManagerContext) {
         parentWorkId: blockingIncomingRow.parent || null,
         parentStatus: parentRow?.status || null,
         parentOwned: isChildWaitOwnedByActiveParent(store.db, blockingIncomingRow),
-        reason: rawReason.length > 512 ? rawReason.slice(0, 511) + '…' : rawReason,
+        reason: rawReason.length > 512 ? rawReason.slice(0, 511) + '\u2026' : rawReason,
         updatedAt: blockingIncomingRow.updatedAt,
         key: blockingIncomingRow.key,
         root: blockingIncomingRow.root,

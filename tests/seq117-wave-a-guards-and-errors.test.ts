@@ -155,9 +155,9 @@ test('SEQ 117 Wave A: evaluateLaneAction, projectBlockingOverrideActions, and as
       expected: {resume: null, cancel: null, cancelAndSend: 'STOPPED'},
     },
     {
-      name: 'reconciling blocks cancel & cancel_and_send, allows resume',
+      name: 'reconciling blocks resume, cancel and cancel_and_send',
       snap: makeBaseSnapshot({conversationStatus: 'reconciling'}),
-      expected: {resume: null, cancel: 'NEEDS_RECOVERY', cancelAndSend: 'NEEDS_RECOVERY'},
+      expected: {resume: 'NEEDS_RECOVERY', cancel: 'NEEDS_RECOVERY', cancelAndSend: 'NEEDS_RECOVERY'},
     },
     {
       name: '2+ blockers blocks cancel_and_send only',

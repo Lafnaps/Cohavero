@@ -3,7 +3,13 @@ import path from "node:path";
 import type http from "node:http";
 import { randomUUID } from "node:crypto";
 import { MAX_WORK_RESOLUTION_CHARS, type Work } from "./workspace-mail.ts";
-import type { Engine } from "./types.ts";
+import {
+  assertIncomingWorkCas,
+  pendingInputForWorkCancellation,
+  releaseIncomingWorkConversationHold,
+  settleUnsettledIncomingWorkMessage,
+} from "./workflow/mail-lifecycle.ts";
+import type { Engine, Message } from "./types.ts";
 import {
   CommandRejectedError,
   isCommandRejectedError,
@@ -95,6 +101,84 @@ import {
   type QuarantineBarriers,
 } from "./storage-quarantine.ts";
 
+// Both cancellation routes must verify the same adapter and native session before settling an input.
+export async function withIncomingWorkCancellation<T>(
+  ctx: ManagerContext,
+  work: Work,
+  guard: (cid: string, ignoreChanging: boolean) => void,
+  commit: (ignoreChanging: boolean) => T,
+): Promise<T> {
+  const { store, workspaceMail } = ctx;
+  const cid = work.conversationId;
+  const pending = (w: Work) =>
+    w.origin !== "chat" && w.status === "uncertain" ? pendingInputForWorkCancellation(store, w) : null;
+  if (!cid || !pending(work)) {
+    return store.transaction(() => {
+      if (pending(workspaceMail.get(work.id)))
+        throw new CommandRejectedError("INCOMING_WORK_CHANGED", "Work input changed before cancellation.", 409);
+      return commit(false);
+    }, true);
+  }
+  return withIncomingWorkTeardown(ctx, cid, (ignoreChanging) => {
+    guard(cid, ignoreChanging);
+    const live = workspaceMail.get(work.id);
+    assertIncomingWorkCas(live, cid, { expectedUpdatedAt: work.updatedAt, expectedStatus: "uncertain" });
+    const input = pending(live);
+    if (!input || input.id !== work.messageId)
+      throw new CommandRejectedError("BUSY", "Pending input changed. Verify the work before cancelling.", 409);
+    return input;
+  }, () => commit(true));
+}
+
+// Validate the live work before teardown and again under the write lock after the last await.
+async function withIncomingWorkTeardown<T>(
+  ctx: ManagerContext,
+  cid: string,
+  validate: (ignoreChanging: boolean) => Message | null,
+  commit: (input: Message | null) => T,
+): Promise<T> {
+  const { lanes, store } = ctx;
+  ctx.assertNotChanging(cid);
+  const agent = lanes.getAgent(cid);
+  const observe = typeof ctx.sessions?.currentSessionForConversation === "function";
+  const check = (ignoreChanging: boolean) => {
+    const input = validate(ignoreChanging);
+    if (lanes.isBusy(cid, { includeRequests: true, includeLiveTurn: true, includeAssignment: true, ignoreChanging }))
+      throw new CommandRejectedError("BUSY", "Wait for the current operation to finish.", 409);
+    return input;
+  };
+  check(false);
+  const before = store.get(cid);
+  let observed: ObservedDispatchedLane | undefined;
+  lanes.setChanging(cid, true);
+  try {
+    if (observe) {
+      observed = await observeDispatchedLaneAvailability(ctx, before, { ignoreChanging: true });
+      assertObservedDispatchedLane(ctx, cid, observed, { ignoreChanging: true });
+    }
+    if (agent) {
+      check(true);
+      if (lanes.getAgent(cid) !== agent)
+        throw new CommandRejectedError("BUSY", "Lane agent changed during verification.", 409);
+      await agent.close();
+      lanes.deleteAgent(cid, agent);
+      if (observe) {
+        observed = await observeDispatchedLaneAvailability(ctx, before, { ignoreChanging: true });
+        assertObservedDispatchedLane(ctx, cid, observed, { ignoreChanging: true });
+      }
+    }
+  } finally {
+    // No await before the write lock. The transaction's unlock check counts changing as busy.
+    lanes.setChanging(cid, false);
+  }
+  return store.transaction(() => {
+    if (lanes.hasAgent(cid) || lanes.isRuntimeBusy(cid))
+      throw new CommandRejectedError("BUSY", "Lane became active during verification.", 409);
+    if (observed) assertObservedDispatchedLane(ctx, cid, observed, { ignoreChanging: true });
+    return commit(check(true));
+  }, true);
+}
+
 export async function handleManagerWorkspaceRoute(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -122,7 +206,6 @@ export async function handleManagerWorkspaceRoute(
     state,
     body,
     readProjection,
-    assertNotChanging,
     entitySpec,
     checkedOwnerControl,
     submitWorkspaceWork,
@@ -130,7 +213,6 @@ export async function handleManagerWorkspaceRoute(
     notify,
     notifyInsights,
     event,
-    patch,
   } = ctx;
 
   if (url.pathname === "/api/hygiene/status" && req.method === "GET") {
@@ -1163,32 +1245,30 @@ export async function handleManagerWorkspaceRoute(
       };
       const cid = w.conversationId;
       if (cid) {
-        assertNotChanging(cid);
-        // 116-V3-P1-01, 116-V6-P2-01 & 117-P1-02: Verify current-session, idle lane, AND lane pause
-        // for BOTH composer (with expected) and Work Board (without expected) requests BEFORE
-        // unregistering/closing an idle adapter, so lane Stop does 0 close() side effects.
-        checkLaneAction("resume_incoming_work", cid);
-        lanes.setChanging(cid, true);
-        try {
-          const agent = lanes.getAgent(cid);
-          lanes.deleteAgent(cid);
-          await agent?.close();
-          // Re-verify AFTER awaiting close() in case Stop or charter drift landed mid-close.
-          checkLaneAction("resume_incoming_work", cid, { ignoreChanging: true });
-          result = workspaceMail.resume(w.id, data.resolution || "", data.expected, resumeOptions);
-          if (w.messageId && store.message(w.messageId))
-            store.patchMessage(w.messageId, { status: "owner_reconciled" });
-          if (store.get(cid).status !== "paused_by_owner")
-            patch(cid, { status: "idle", error: null, retryAt: null });
-          event(
-            cid,
-            "work_resolution",
-            "Owner authorized work continuation after verification",
-            { workId: w.id, resolution: data.resolution || "", attachments: resumeAttachments },
-          );
-        } finally {
-          lanes.setChanging(cid, false);
-        }
+        result = await withIncomingWorkTeardown(ctx, cid, (ignoreChanging) => {
+          checkLaneAction("resume_incoming_work", cid, { ignoreChanging });
+          const live = workspaceMail.get(w.id);
+          if (live.conversationId !== cid || live.messageId !== w.messageId || live.updatedAt !== w.updatedAt ||
+              live.status !== w.status || live.origin !== w.origin)
+            throw new CommandRejectedError("INCOMING_WORK_CHANGED", "Work changed during resume.", 409);
+          const unsettledMsg = pendingInputForWorkCancellation(store, live);
+          const prevMsg = unsettledMsg ?? (live.messageId ? store.message(live.messageId) : null);
+          if (live.messageId && (!prevMsg || prevMsg.conversationId !== cid ||
+              (live.origin !== "chat" && prevMsg.workId !== live.id)))
+            throw new CommandRejectedError("INCOMING_WORK_CHANGED", "Work input changed during resume.", 409);
+          return unsettledMsg;
+        }, (unsettledMsg) => {
+          const resumed = workspaceMail.resume(w.id, data.resolution || "", data.expected, resumeOptions);
+          if (unsettledMsg) settleUnsettledIncomingWorkMessage(store, cid, unsettledMsg);
+          releaseIncomingWorkConversationHold(workspaceMail, cid, w.id);
+          return resumed;
+        });
+        event(
+          cid,
+          "work_resolution",
+          "Owner authorized work continuation after verification",
+          { workId: w.id, resolution: data.resolution || "", attachments: resumeAttachments },
+        );
       } else result = workspaceMail.resume(w.id, data.resolution || "", data.expected, resumeOptions);
     } else if (parts[4] === "cancel") {
       const hasCas =
@@ -1204,6 +1284,8 @@ export async function handleManagerWorkspaceRoute(
             409,
           );
       };
+      const guard = (cid: string, ignoreChanging: boolean) =>
+        checkLaneAction("cancel_incoming_work", cid, { ignoreChanging });
       if (hasCas) {
         const isDispatchedCas =
           data.expectedStatus === "dispatched" || data.expectedMessageId !== undefined;
@@ -1259,25 +1341,27 @@ export async function handleManagerWorkspaceRoute(
               400,
             );
           }
-          const cancelled = workspaceMail.cancelForOwnerOverride(
-            parts[3],
-            data.expectedConversationId.trim(),
-            {
+          const cid = data.expectedConversationId.trim();
+          const work = workspaceMail.blockingIncomingWorks(cid).find((w) => w.id === parts[3]);
+          if (!work) throw new CommandRejectedError("INCOMING_WORK_CHANGED", "Incoming work not found or already closed", 409);
+          assertIncomingWorkCas(work, cid, data);
+          const cancelled = await withIncomingWorkCancellation(ctx, work, guard, (ignoreChanging) =>
+            workspaceMail.cancelForOwnerOverride(parts[3], cid, {
               expectedUpdatedAt: data.expectedUpdatedAt,
               expectedStatus: data.expectedStatus,
               reason: typeof data.reason === "string" ? data.reason : undefined,
               requireSingleBlocker: false,
               // 116-V3-P1-01: Re-verify charter current-session, idle lane & reconciling atomically inside cancel tx.
-              assertConversationInactive: (cid) => checkLaneAction("cancel_incoming_work", cid),
-            },
+              assertConversationInactive: (id) => guard(id, ignoreChanging),
+            }),
           );
           result = cancelled.work;
           cancelledParentConversationId = cancelled.parentConversationId;
         }
       } else {
+        const preWork = workspaceMail.get(parts[3]);
         let observedLegacyLane: ObservedDispatchedLane | null = null;
         try {
-          const preWork = workspaceMail.get(parts[3]);
           if (preWork.status === "dispatched" && preWork.conversationId) {
             observedLegacyLane = await observeDispatchedLaneAvailability(
               ctx,
@@ -1287,16 +1371,20 @@ export async function handleManagerWorkspaceRoute(
         } catch {
           observedLegacyLane = null;
         }
-        result = workspaceMail.cancel(parts[3], {
-          reason: typeof data.reason === "string" ? data.reason : undefined,
-          assertConversationInactive: (cid, work) => {
-            if (work?.status === "dispatched") {
-              assertObservedDispatchedLane(ctx, cid, observedLegacyLane);
-            } else {
-              assertInactive(cid);
-            }
-          },
-        });
+        result = await withIncomingWorkCancellation(ctx, preWork, guard, (ignoreChanging) =>
+          workspaceMail.cancel(parts[3], {
+            reason: typeof data.reason === "string" ? data.reason : undefined,
+            assertConversationInactive: (cid, work) => {
+              if (work?.status === "dispatched") {
+                assertObservedDispatchedLane(ctx, cid, observedLegacyLane);
+              } else if (work?.status === "uncertain" && work.origin !== "chat") {
+                guard(cid, ignoreChanging);
+              } else {
+                assertInactive(cid);
+              }
+            },
+          }),
+        );
         if (result.parent) {
           try {
             cancelledParentConversationId = workspaceMail.get(result.parent).conversationId || null;

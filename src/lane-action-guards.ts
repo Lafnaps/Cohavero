@@ -71,6 +71,17 @@ export function evaluateLaneAction(
       409,
     );
   }
+  if (snapshot.conversationStatus === 'reconciling') {
+    return deny(
+      'NEEDS_RECOVERY',
+      action === 'resume_incoming_work'
+        ? 'Reconcile history after the disconnect first; resuming work is unavailable.'
+        : action === 'cancel_incoming_work'
+          ? 'Reconcile history after the disconnect first; cancelling work is unavailable.'
+          : 'Reconcile history after the disconnect first; preempting work is unavailable.',
+      409,
+    );
+  }
   if (action === 'resume_incoming_work') {
     const isLanePaused = snapshot.lanePaused ?? snapshot.conversationStatus === 'paused_by_owner';
     if (isLanePaused) {
@@ -81,15 +92,6 @@ export function evaluateLaneAction(
       );
     }
     return {allowed: true};
-  }
-  if (snapshot.conversationStatus === 'reconciling') {
-    return deny(
-      'NEEDS_RECOVERY',
-      action === 'cancel_incoming_work'
-        ? 'Reconcile history after the disconnect first; cancelling work is unavailable.'
-        : 'Reconcile history after the disconnect first; preempting work is unavailable.',
-      409,
-    );
   }
   if (action === 'cancel_and_send' && (snapshot.blockingIncomingCount ?? 0) > 1) {
     return deny(

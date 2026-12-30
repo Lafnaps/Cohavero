@@ -7,6 +7,7 @@ import {
 } from './system-facts.ts';
 import {findMessageTurn, hasUnfinishedTools} from './native-history.ts';
 import {nextQueued} from './delivery.ts';
+import {interruptOrphanWorkDrafts, RESTARTED_WORK_REASON} from './workflow/mail-lifecycle.ts';
 import {allActiveDispatches, hasUnknownTaskDispatch} from './task-disposition.ts';
 import {hasStreamingDraftsTable} from './harness-workflow/canonical-store.ts';
 import {
@@ -356,10 +357,13 @@ export function createReconciler(ctx: ManagerContext) {
     if ((!explicitOwner && !autoReadOnly) || lanes.isRecovering(id)) return;
     lanes.setRecovering(id, true);
     let uncertainForAudit: string[] = [];
+    let uncertainMessages: Message[] = [];
+    const confirmedStoppedMailTurns = new Map<string, string>();
     try {
       const c = store.get(id);
       if (c.status === 'paused_by_owner' || (autoReadOnly && laneStopDecision(c, true))) return;
       const uncertain = store.uncertainMessages(id);
+      uncertainMessages = uncertain;
       uncertainForAudit = uncertain.map((m) => m.id);
       if (!uncertain.length && hasUnknownTaskDispatch(ownerTasks.current(id)?.taskDisposition)) return;
       if (!c.nativeId) {
@@ -423,12 +427,10 @@ export function createReconciler(ctx: ManagerContext) {
             ? findRecentGeminiSilenceTimeout(id, message.id, turn.id)
             : null;
         const unfinishedBgIds = turn.status !== 'completed' ? extractUnfinishedBgTaskIds(turn) : [];
+        const confirmedStopped = !remoteRunning && data.thread?.id === c.nativeId &&
+          ['interrupted', 'failed'].includes(turn.status);
         const closeConfirmedLocalExecution = () => {
-          if (
-            !remoteRunning &&
-            data.thread?.id === c.nativeId &&
-            ['interrupted', 'failed'].includes(turn.status)
-          ) {
+          if (confirmedStopped) {
             store.executionTiming.recovered(id, store.executionTiming.identity(c), message.id, turn);
             store.executionSettings.finished(id, turn, store.executionTiming.identity(c));
           }
@@ -540,6 +542,7 @@ export function createReconciler(ctx: ManagerContext) {
           const isServiceResume = isVerifiedServiceResume(c, message);
           const isGenuineMail = !!message.sender && !ownerContinuation && !isServiceResume;
           if (isGenuineMail) {
+            if (confirmedStopped) confirmedStoppedMailTurns.set(message.id, turn.id);
             if (silenceEvt) {
               throw new Error(formatGeminiSilenceTimeoutMailReconcileReason(silenceEvt, unfinishedBgIds));
             }
@@ -671,9 +674,50 @@ export function createReconciler(ctx: ManagerContext) {
         }
         return;
       }
-      if (store.get(id).status !== 'paused_by_owner') {
-        patch(id, {status: 'waiting_owner', error: e.message});
-      }
+      const reason = String(e?.message || e);
+      const findWork = (workId: string) => {
+        try {
+          return workspaceMail.get(workId);
+        } catch (err) {
+          if (err && typeof err === 'object' && 'status' in err && err.status === 404) return undefined;
+          throw err;
+        }
+      };
+      const parentConversationIds = store.transaction(() => {
+        if (store.get(id).status !== 'paused_by_owner') {
+          store.update(id, {status: 'waiting_owner', error: e.message});
+        }
+        const parents = new Set<string>();
+        for (const m of uncertainMessages) {
+          if (!m.workId && !confirmedStoppedMailTurns.has(m.id)) continue;
+          const liveMsg = store.message(m.id);
+          if (!liveMsg || liveMsg.conversationId !== id || liveMsg.workId !== m.workId) continue;
+          if (!['sending', 'accepted', 'steering', 'steered', 'steer_uncertain'].includes(liveMsg.status) &&
+              liveMsg.completionPending !== true) continue;
+          const w = m.workId ? findWork(m.workId) : undefined;
+          if (w && (w.origin === 'chat' || w.conversationId !== id || w.messageId !== m.id)) continue;
+          const stoppedTurnId = confirmedStoppedMailTurns.get(m.id);
+          if (stoppedTurnId && (!liveMsg.nativeTurnId || liveMsg.nativeTurnId === stoppedTurnId)) {
+            interruptOrphanWorkDrafts(store, id, liveMsg.nativeTurnId ? liveMsg : {
+              ...liveMsg, nativeTurnId: stoppedTurnId,
+            });
+          }
+          if (!w) continue;
+          if (w.status === 'dispatched' || w.status === 'running') {
+            workspaceMail.finished(liveMsg, 'uncertain', {reason});
+          } else if (w.status === 'uncertain' && (!w.reason || w.reason === RESTARTED_WORK_REASON)) {
+            // Startup already held this attempt. Adding detail must not count another failure.
+            w.reason = reason;
+            workspaceMail.save(w);
+            workspaceMail.unblockParents();
+          }
+          const parentCid = w.parent && findWork(w.parent)?.conversationId;
+          if (parentCid && parentCid !== id) parents.add(parentCid);
+        }
+        return parents;
+      }, true);
+      notify(id, true);
+      for (const parentCid of parentConversationIds) notify(parentCid, true);
       event(id, 'recovery', EN_RECOVERY_AUTO_RETRY_STOPPED_TITLE, {
         code: 'RECOVERY_AUTO_RETRY_STOPPED',
         reason: e.message,

@@ -8,8 +8,12 @@ import {createHash, randomUUID} from 'node:crypto';
 import {Store} from '../src/store.ts';
 import {WorkspaceMail} from '../src/workspace-mail.ts';
 import {OwnerTasks} from '../src/owner-tasks.ts';
+import {CodexAgent} from '../src/codex.ts';
+import {ClaudeAgent} from '../src/claude-sdk.ts';
 import {GeminiAgent} from '../src/gemini.ts';
 import {createReconciler, isColleagueWake} from '../src/manager-reconcile.ts';
+import {createSessionProjector} from '../src/manager-session-projection.ts';
+import {evaluateOwnerReconcileConfirm} from '../src/owner-reconcile-confirm.ts';
 import {createTurnEngine} from '../src/manager-turn-engine.ts';
 import {
   formatGeminiSilenceTimeoutNotice,
@@ -23,7 +27,7 @@ import {SYSTEM_SENDER_AUDIT, SYSTEM_SENDER_WORKERS} from '../src/system-facts.ts
 import {installWorkerPoolSchema} from '../src/worker-pool-schema.ts';
 import {progressEventEntry, progressEvents} from '../src/progress-events.ts';
 import {createTestManagerContext} from './manager-test-context.ts';
-import type {Profile} from '../src/types.ts';
+import type {Agent, Profile} from '../src/types.ts';
 
 function makeFixtureRoot(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cohavero-g169-'));
@@ -137,7 +141,7 @@ function makeColleagueWakeFixture(t: test.TestContext, opts: {withOpenBgTask?: b
   const wakeText = 'Continue the current task after colleague results. Verify completed work and do not repeat actions.';
   const {message: wakeMsg} = store.enqueue(conv.id, wakeId, wakeText, [], {
     role: 'system',
-    sender: 'AgentWorkspace · continuation',
+    sender: 'AgentWorkspace \u00b7 continuation',
     taskId,
     deliveryMode: 'after_step',
   });
@@ -363,7 +367,7 @@ test('G169-04: fail-closed binding checks remain enforced for drifted colleague 
       id: 'task-step-1e485e114d1a082abb1e8149',
       conversationId: 'c1',
       role: 'system',
-      sender: 'AgentWorkspace · continuation',
+      sender: 'AgentWorkspace \u00b7 continuation',
       taskId: 't1',
       text: 'Continue',
       status: 'accepted',
@@ -1089,7 +1093,7 @@ test('G169-08: pre-ACK sending worker_resume settles on completed transcript rec
   assert.match(store.get(convTrunc.id).error || '', /silence timeout/i);
   assert.match(store.get(convTrunc.id).error || '', /task-7777/);
 
-  // (c) R1-08: Verified legacy G152 audit_resume (older sender 'Audit · GPT-6.2-Astra') reports service continuation + unfinished task ID
+  // (c) R1-08: Verified legacy G152 audit_resume (older sender 'Audit \u00b7 GPT-6.2-Astra') reports service continuation + unfinished task ID
   const sidLeg = randomUUID();
   const convLeg = store.create({
     title: 'Legacy-Audit-Resume',
@@ -1117,7 +1121,7 @@ test('G169-08: pre-ACK sending worker_resume settles on completed transcript rec
   const legTurnId = 'gemini-' + legMsgId;
   store.enqueue(convLeg.id, legMsgId, 'Sidecar audit finished (legacy sender).', [], {
     role: 'system',
-    sender: 'Audit · GPT-6.2-Astra',
+    sender: 'Audit \u00b7 GPT-6.2-Astra',
     taskId: legTaskId,
     deliveryMode: 'after_step',
   });
@@ -1373,10 +1377,13 @@ test('G169-09: pre-ACK binding rejects conflicting execution/ACK/session/identit
       records.push({source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-28T16:30:01Z', content: ''});
     }
     writeTranscript(profilePath, sid, records);
+    const draftId = 'native-' + mailTurnId + '-partial';
+    store.reply(conv.id, draftId, 'Pending', 'streaming', {nativeTurnId: mailTurnId}, {draft: true});
     await makeRec(conv.id).reconcile(conv.id, false, true);
     const err = store.get(conv.id).error || '';
     assert.equal(store.get(conv.id).status, 'waiting_owner');
     assert.equal(store.message(mailId)?.status, 'accepted');
+    assert.equal(store.message(draftId)?.status, 'interrupted');
     assert.match(err, /Mail turn was interrupted by Gemini silence timeout/i);
     assert.match(err, /Verify its receipt and actual outcome; automatic retry is disabled/);
     assert.match(err, /30 min/);
@@ -1431,4 +1438,236 @@ test('G169-09: pre-ACK binding rejects conflicting execution/ACK/session/identit
   assert.equal(store.message(badScId)?.status, 'accepted');
   assert.match(store.get(convBadSc.id).error || '', /Mail turn was interrupted/);
   assert.doesNotMatch(store.get(convBadSc.id).error || '', /Service continuation turn/);
+});
+
+function incomingTurn(t: test.TestContext, engine: 'gemini' | 'codex' | 'claude' = 'gemini') {
+  const {root, onCleanup} = makeFixtureRoot(t);
+  const store = new Store(':memory:');
+  onCleanup(() => store.close());
+  const mail = new WorkspaceMail(store);
+  const ownerTasks = new OwnerTasks(store, mail);
+  const notified: string[] = [];
+  const ctx = createTestManagerContext({
+    store, workspaceMail: mail, ownerTasks,
+    notify: (id, list) => { if (list) notified.push(id); },
+    event: (id, type, title, body) => store.event(id, type, title, body),
+  });
+  const projector = createSessionProjector(ctx);
+  const sid = randomUUID();
+  const base = {project: 'Demo', cwd: root, engine, profile: '.' + engine};
+  const parentChat = store.create({...base, entityId: randomUUID(), entity: 'Lead', status: 'waiting_children'});
+  const chat = store.create({...base, entityId: randomUUID(), entity: 'Worker', nativeId: sid});
+  const cid = chat.id;
+  mail.sync([parentChat, chat].map((c) => projector.personalSessionSpec(c)));
+  const parent = ownerTasks.create(parentChat.id, randomUUID());
+  const work = mail.submit(parentChat.entityId!, {
+    to: chat.entityId!, text: 'Check the build', key: randomUUID(), parent: parent.id,
+  }).work;
+  mail.save({...parent, status: 'waiting_children'});
+  const mid = mail.attachAutoDispatch(work.id, cid, () => {}, {
+    expectedStopRevision: 'open', policyUpdatedAt: 1, autoDispatchSince: 1, cutoffWorkRowId: 0,
+  })!;
+  const turn = engine + '-' + mid;
+  const msg = store.patchMessage(mid, {status: 'accepted', nativeTurnId: turn});
+  mail.started(msg);
+  store.update(cid, {status: 'reconciling'});
+  const draft = 'native-' + turn + '-partial';
+  store.reply(cid, draft, 'Partial result', 'streaming', {nativeTurnId: turn}, {draft: true});
+  store.reply(cid, 'unrelated', 'Other turn', 'streaming', {nativeTurnId: 'other'});
+  const gemini = new GeminiAgent(ctx.cfg);
+  const agent: Agent = gemini;
+  if (engine === 'gemini') {
+    gemini.conversation = store.get(cid);
+    gemini.profile = {id: chat.profile, engine, path: root, hasLogin: true, model: 'gemini-4-neon', effort: 'high'};
+    writeTranscript(root, sid, [
+      userRecord(msg.text, msg.createdAt),
+      {source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: msg.createdAt,
+        tool_calls: [{name: 'run_command', args: {CommandLine: 'build'}}], content: ''},
+      {source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: msg.createdAt,
+        content: 'Tool is running as a background task with task id: ' + sid + '/task-6600'},
+    ]);
+    store.event(cid, 'native', 'gemini/silence_timeout', {
+      sessionId: sid, inputId: mid, turnId: turn, timeoutMs: 1_800_000, mode: 'tool_active',
+      backgroundTaskCount: 1, backgroundTaskIds: [sid + '/task-6600'], openToolCount: 0,
+    });
+  } else {
+    agent.read = async () => ({thread: {id: sid, turns: [
+      {id: turn, status: 'interrupted', items: [{type: 'userMessage', clientId: mid}]},
+    ]}});
+  }
+  ctx.pool.ensureAgent = async () => agent;
+  const reconcile = () => createReconciler(ctx).reconcile(cid, false, true);
+  return {store, mail, ctx, cid, mid, draft, work, parentChat, notified, projector, reconcile, agent, turn, sid};
+}
+
+for (const scenario of ['inProgress', 'wrong thread', 'conflicting ACK', 'settled during read', 'work relinked during read']) {
+  test('Local Codex keeps streaming drafts intact for ' + scenario, async (t) => {
+    const {store, mail, cid, mid, draft, work, reconcile, agent, turn, sid} = incomingTurn(t, 'codex');
+    let expectedWork = mail.get(work.id);
+    agent.read = async () => {
+      if (scenario === 'conflicting ACK') store.patchMessage(mid, {nativeTurnId: 'other'});
+      if (scenario === 'settled during read') store.patchMessage(mid, {status: 'completed'});
+      if (scenario === 'work relinked during read') {
+        mail.save({...expectedWork, messageId: randomUUID()});
+        expectedWork = mail.get(work.id);
+      }
+      return {thread: {id: scenario === 'wrong thread' ? randomUUID() : sid, turns: [{
+        id: turn, status: scenario === 'inProgress' ? 'inProgress' : 'interrupted',
+        items: [{type: 'userMessage', clientId: mid}],
+      }]}};
+    };
+    await reconcile();
+    assert.equal(store.get(cid).status, 'waiting_owner');
+    assert.equal(store.message(draft)?.status, 'streaming');
+    assert.equal(store.message('unrelated')?.status, 'streaming');
+    assert.equal(store.message(mid)?.status, scenario === 'settled during read' ? 'completed' : 'accepted');
+    if (scenario.endsWith('during read')) assert.deepEqual(mail.get(work.id), expectedWork);
+    else assert.equal(mail.get(work.id).status, 'uncertain');
+  });
+}
+
+test('Pre-ACK failed mail interrupts only the draft for the confirmed native turn', async (t) => {
+  const {store, mail, mid, draft, work, reconcile, agent, turn, sid} = incomingTurn(t, 'codex');
+  store.patchMessage(mid, {status: 'sending', nativeTurnId: null});
+  agent.read = async () => ({thread: {id: sid, turns: [
+    {id: turn, status: 'failed', items: [{type: 'userMessage', clientId: mid}]},
+  ]}});
+  await reconcile();
+  assert.equal(mail.get(work.id).status, 'uncertain');
+  assert.equal(store.message(mid)?.nativeTurnId, null);
+  assert.equal(store.message(draft)?.status, 'interrupted');
+  assert.equal(store.message('unrelated')?.status, 'streaming');
+});
+
+test('Draft interruption rolls back with a failed incoming work update', async (t) => {
+  const {store, mail, cid, draft, work, reconcile} = incomingTurn(t, 'codex');
+  t.mock.method(mail, 'finished', () => { throw Error('Cannot save work'); });
+  await assert.rejects(reconcile, /Cannot save work/);
+  assert.equal(store.get(cid).status, 'reconciling');
+  assert.equal(mail.get(work.id).status, 'running');
+  assert.equal(store.message(draft)?.status, 'streaming');
+});
+
+for (const engine of ['codex', 'claude'] as const) {
+  test(engine + ' reconcile read failure with an idle adapter exposes all work decisions', async (t) => {
+    const {store, ctx, cid, mid, work, projector, reconcile, turn, sid} = incomingTurn(t, engine);
+    const idleAgent = engine === 'codex' ? new CodexAgent(ctx.cfg) : new ClaudeAgent(ctx.cfg);
+    idleAgent.turnId = '';
+    idleAgent.read = async () => { throw Error('History unavailable'); };
+    ctx.lanes.setAgent(cid, idleAgent);
+    ctx.pool.ensureAgent = async () => idleAgent;
+    store.update(cid, {currentExecution: {
+      version: 1, conversationId: cid, inputId: mid, nativeSessionId: sid, turnId: turn,
+      phase: 'running', startStatus: 'known', startSource: 'native_turn_started_at',
+      startedAt: new Date().toISOString(), precision: 'seconds',
+    }});
+    await reconcile();
+    const project = () => projector.projectConversationSession(store.get(cid), {
+      checkedAt: new Date().toISOString(), processes: [], error: null,
+    });
+    const session = project();
+    assert.equal(ctx.lanes.hasIdleAdapter(cid), true);
+    assert.equal(store.get(cid).status, 'waiting_owner');
+    assert.equal(store.get(cid).currentExecution?.phase, 'running');
+    assert.equal(session.execution.state, 'observed');
+    assert.equal(session.laneView?.blockingIncomingWork?.id, work.id);
+    assert.deepEqual(session.laneView?.blockingIncomingWork?.overrideActions, {
+      canResume: true, canCancel: true, canCancelAndSend: true,
+    });
+    ctx.lanes.setStarting(cid, Promise.resolve(idleAgent));
+    assert.equal(project().execution.state, 'running');
+    ctx.lanes.clearStarting(cid);
+    ctx.lanes.setFinishing(cid, true);
+    assert.equal(project().execution.state, 'running');
+    ctx.lanes.setFinishing(cid, false);
+    store.update(cid, {status: 'running'});
+    assert.equal(project().execution.state, 'running');
+    store.update(cid, {status: 'paused_by_owner'});
+    idleAgent.turnId = turn;
+    assert.equal(project().execution.state, 'running');
+  });
+}
+
+test('Incoming Gemini silence timeout exposes work decisions without replay or owner confirmation', async (t) => {
+  const {store, mail, cid, mid, draft, work, parentChat, notified, projector, reconcile} = incomingTurn(t);
+  assert.equal(mail.get(work.id).status, 'running');
+  await reconcile();
+  const chat = store.get(cid);
+  const blocked = mail.get(work.id);
+  assert.equal(chat.status, 'waiting_owner');
+  assert.equal(blocked.status, 'uncertain');
+  assert.equal(blocked.reason, chat.error);
+  assert.match(blocked.reason, /Gemini silence timeout.*30 min/i);
+  assert.match(blocked.reason, /task-6600/);
+  assert.equal(blocked.progressGuard?.failures, 1);
+  assert.equal(store.message(mid)?.status, 'accepted');
+  assert.equal(store.message(draft)?.status, 'interrupted');
+  assert.equal(store.message('unrelated')?.status, 'streaming');
+  assert.deepEqual(store.queuedMessages(cid), []);
+  assert.ok(notified.includes(cid) && notified.includes(parentChat.id));
+  const view = projector.projectConversationSession(chat, {
+    checkedAt: new Date().toISOString(), processes: [], error: null,
+  }).laneView;
+  assert.equal(view?.blockingIncomingWork?.id, work.id);
+  assert.deepEqual(view?.blockingIncomingWork?.overrideActions, {
+    canCancel: true, canCancelAndSend: true, canResume: true,
+  });
+  const decision = evaluateOwnerReconcileConfirm({
+    store, conversation: chat, externalActive: false, shuttingDown: false, busy: false,
+    hasLiveRequest: false, stopped: false, blockingIncomingWorks: mail.blockingIncomingWorks(cid),
+  });
+  assert.equal(decision.allowed, false);
+  assert.match(decision.denyReason || '', /incoming colleague/);
+});
+
+for (const flag of ['runBusy', 'engineMaintenance']) {
+  test('Incoming work stays running during ' + flag, async (t) => {
+    const {ctx, mail, work, reconcile} = incomingTurn(t);
+    ctx.pool.ensureAgent = async () => { throw Object.assign(Error(flag), {[flag]: true}); };
+    await reconcile();
+    assert.equal(mail.get(work.id).status, 'running');
+  });
+}
+
+for (const engine of ['codex', 'claude'] as const) {
+  test(engine + ' interrupted incoming work preserves owner pause during history read', async (t) => {
+    const {ctx, store, mail, work, cid, mid, draft, reconcile} = incomingTurn(t, engine);
+    const ensure = ctx.pool.ensureAgent;
+    ctx.pool.ensureAgent = async () => {
+      store.update(cid, {status: 'paused_by_owner'});
+      return ensure(cid);
+    };
+    await reconcile();
+    assert.equal(store.get(cid).status, 'paused_by_owner');
+    assert.equal(mail.get(work.id).status, 'uncertain');
+    assert.match(mail.get(work.id).reason, /Mail turn was interrupted/);
+    assert.equal(store.message(mid)?.status, 'accepted');
+    assert.equal(store.message(draft)?.status, 'interrupted');
+  });
+}
+
+test('Startup unblocks parents and reconcile replaces the restart reason without counting another failure', async (t) => {
+  const {mail, work, reconcile} = incomingTurn(t);
+  mail.save({...mail.get(work.id), progressGuard: {execution: 'earlier', signature: '', repeated: 0, failures: 1}});
+  const unblock = t.mock.method(mail, 'unblockParents');
+  mail.recover();
+  assert.equal(unblock.mock.callCount(), 1);
+  assert.equal(mail.get(work.id).status, 'uncertain');
+  assert.equal(mail.get(work.id).reason, 'Manager restarted; reconciling started attempt');
+  await reconcile();
+  assert.equal(unblock.mock.callCount(), 2);
+  assert.match(mail.get(work.id).reason, /Gemini silence timeout/);
+  assert.equal(mail.get(work.id).progressGuard?.failures, 1);
+});
+
+test('A disconnect cannot mark a concurrently settled incoming attempt uncertain', async (t) => {
+  const {ctx, store, mail, work, mid, reconcile} = incomingTurn(t);
+  ctx.pool.ensureAgent = async () => {
+    store.patchMessage(mid, {status: 'completed'});
+    throw Error('Disconnected');
+  };
+  await reconcile();
+  assert.equal(store.message(mid)?.status, 'completed');
+  assert.equal(mail.get(work.id).status, 'running');
+  assert.equal(mail.get(work.id).progressGuard, undefined);
 });

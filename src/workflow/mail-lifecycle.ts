@@ -12,9 +12,15 @@ import {childrenWakeMessageId} from '../continuation-wait.ts';
 import {validateReportText} from '../task-limits.ts';
 import {recordTaskProgress} from '../task-progress.ts';
 import {nextQueued} from '../delivery.ts';
+import {findOrphanStreamingAssistantIdsForInputs} from '../owner-reconcile-confirm.ts';
+import type {Store} from '../store.ts';
 import type {Conversation, Message} from '../types.ts';
 import type {Work, WorkspaceMail} from '../workspace-mail.ts';
-import {EN_WORK_OWNER_RESUME_REASON, SYSTEM_SENDER_CONTINUATION} from '../system-facts.ts';
+import {
+  EN_WORK_OWNER_RESUME_REASON,
+  SYSTEM_SENDER_CONTINUATION,
+  isApplicationOrEffectUnknownHold,
+} from '../system-facts.ts';
 import {
   MAX_AUTO_CONTINUE_STEPS,
   MAX_WORK_RESOLUTION_CHARS,
@@ -168,6 +174,7 @@ function completeWorkReply(mail: WorkspaceMail, w: Work): void {
 }
 
 export interface WorkTurnFailureMeta {
+  reason?: string;
   failureKind?: Work['failureKind'];
   hadExternalToolCalls?: boolean;
   failureDetail?: Work['failureDetail'];
@@ -232,7 +239,8 @@ export function finishWorkTurn(
         w.failureKind = undefined;
         w.hadExternalToolCalls = undefined;
         w.failureDetail = undefined;
-        w.reason = guardReason || 'Turn interrupted: result verification required before continuing';
+        w.reason =
+          guardReason || failureMeta?.reason?.trim() || 'Turn interrupted: result verification required before continuing';
       }
       mail.save(w);
       mail.unblockParents();
@@ -406,7 +414,7 @@ function notifyBlockedChildrenWork(mail: WorkspaceMail, p: Work, children: Work[
         reason +
           '\n' +
           [...notices, ...completed]
-            .map((n) => `${mail.label(n.work.to)} · ${n.work.id} · ${n.work.status}\n${n.work.result || mail.execution(n.work).reason || n.work.reason}`)
+            .map((n) => `${mail.label(n.work.to)} \u00b7 ${n.work.id} \u00b7 ${n.work.status}\n${n.work.result || mail.execution(n.work).reason || n.work.reason}`)
             .join('\n\n'),
         [],
         {role: 'system', sender: SYSTEM_SENDER_CONTINUATION, taskId: p.id, deliveryMode: 'after_step'},
@@ -636,6 +644,49 @@ export function checkUnstartedDispatchedWorkCancel(
   return checkUnstartedDispatchedWork(mail.store, w);
 }
 
+export function interruptOrphanWorkDrafts(store: Store, conversationId: string, msg: Message): void {
+  for (const id of findOrphanStreamingAssistantIdsForInputs(store.db, conversationId, [msg])) {
+    store.patchMessage(id, {status: 'interrupted'});
+  }
+}
+
+function canSettleIncomingMessage(msg: Message): boolean {
+  return ['sending', 'accepted'].includes(msg.status) && msg.completionPending !== true;
+}
+
+export function settleUnsettledIncomingWorkMessage(store: Store, conversationId: string, msg: Message): void {
+  const live = store.message(msg.id);
+  if (!live || live.conversationId !== conversationId || msg.conversationId !== conversationId ||
+      live.workId !== msg.workId || !canSettleIncomingMessage(msg) || !canSettleIncomingMessage(live)) {
+    throw new CommandRejectedError('BUSY', 'Work input is no longer available for settlement.', 409);
+  }
+  store.patchMessage(msg.id, {status: 'owner_reconciled'});
+  interruptOrphanWorkDrafts(store, conversationId, live);
+  const fresh = store.get(conversationId);
+  const updates: Partial<Conversation> = {};
+  if (fresh.executionBinding?.pendingInputId === msg.id) {
+    updates.executionBinding = {...fresh.executionBinding, pendingInputId: null};
+  }
+  if (fresh.currentExecution?.inputId === msg.id && fresh.currentExecution.phase !== 'finished') {
+    const finished = {...fresh.currentExecution, phase: 'finished' as const, finishedAt: new Date().toISOString()};
+    updates.currentExecution = finished;
+  }
+  if (updates.executionBinding || updates.currentExecution) store.update(conversationId, updates);
+}
+
+// Shared by adapter teardown and the final write. Never settle an unrelated input or a pending completion.
+export function pendingInputForWorkCancellation(store: Store, w: Work): Message | null {
+  if (!w.conversationId) return null;
+  const pending = store.pendingInputMetadata(w.conversationId, false);
+  if (!pending.length) return null;
+  if (w.origin !== 'chat' && w.status === 'uncertain' && w.messageId &&
+      pending.length === 1 && pending[0].id === w.messageId) {
+    const m = store.message(w.messageId);
+    if (m && m.conversationId === w.conversationId && m.workId === w.id && canSettleIncomingMessage(m)) return m;
+  }
+  throw new CommandRejectedError('BUSY', 'Previous turn is still active; stop the worker in chat first', 409);
+}
+
 export function cancelWorkInTransaction(
   mail: WorkspaceMail,
   id: string,
@@ -686,15 +737,22 @@ export function cancelWorkInTransaction(
         409,
       );
     }
-    if (
-      !['idle', 'completed', 'waiting_owner', 'waiting_children', 'paused_by_owner'].includes(c.status) ||
-      mail.store.pendingInputMetadata(c.id).length > 0
-    )
+    if (!['idle', 'completed', 'waiting_owner', 'waiting_children', 'paused_by_owner'].includes(c.status))
       throw new CommandRejectedError('BUSY', 'Previous turn is still active; stop the worker in chat first', 409);
+    const m = pendingInputForWorkCancellation(mail.store, w);
+    if (m) {
+      if (!assertConversationInactive) throw mailConflict('Verify the lane is inactive before cancelling delivery');
+      settleUnsettledIncomingWorkMessage(mail.store, c.id, m);
+      updateAttemptRowForWork(mail.store, m.id, w.id, {status: 'cancelled', finishedAt: Date.now()});
+    }
   }
   if (w.messageId) {
     const m = mail.store.message(w.messageId);
-    if (m && m.status !== 'queued' && (w.status === 'dispatched' || ['sending', 'accepted'].includes(m.status)))
+    if (m && (
+      m.completionPending === true ||
+      (w.status === 'dispatched' && m.status !== 'queued') ||
+      ['sending', 'accepted', 'steering', 'steered', 'steer_uncertain'].includes(m.status)
+    ))
       throw mailConflict('Delivery has already started; stop the worker first');
     const cancelledQueuedMessage = m?.status === 'queued';
     if (cancelledQueuedMessage && m) {
@@ -747,63 +805,59 @@ export function cancelWorkInTransaction(
   w.reason = reason?.trim() || 'Further execution cancelled by owner; previous results preserved';
   mail.save(w);
 
-  // R2-04: When cancelling the last unresolved incoming blocker (waiting_owner/uncertain),
-  // atomically release an incoming-work waiting_owner hold if no independent Stop, busy state,
-  // active chat waiting_owner task, or other attention report remains.
   if (
     w.origin !== 'chat' &&
     w.conversationId &&
     ['waiting_owner', 'uncertain'].includes(previousStatus)
   ) {
-    try {
-      const c = mail.store.get(w.conversationId);
-      if (
-        c.status === 'waiting_owner' &&
-        !isLaneEffectivelyStopped(mail.store.db, c) &&
-        !mail.isConversationBusy(c.id) &&
-        mail.store.pendingInputMetadata(c.id, false).length === 0 &&
-        mail.blockingIncomingWorks(c.id).length === 0 &&
-        (!c.ownerAttentionReport || c.ownerAttentionReport.taskId === w.id)
-      ) {
-        let activeChatWork: Work | null = null;
-        if (c.activeTaskId && c.activeTaskId !== w.id) {
-          try {
-            activeChatWork = mail.get(c.activeTaskId);
-          } catch (err: any) {
-            if (err?.status === 404) activeChatWork = null;
-            else throw err;
-          }
-        }
-        if (activeChatWork?.status !== 'waiting_owner') {
-          const remainingQueued = mail.store.queuedMessages(c.id).filter((q) => q.role !== 'assistant');
-          const hasEligibleOwnerInput = remainingQueued.some(
-            (q) =>
-              !q.workId &&
-              q.purpose !== 'dispatcher_bootstrap' &&
-              mail.store.inputDispatchAllowed(q),
-          );
-          if (hasEligibleOwnerInput) {
-            mail.store.update(c.id, {
-              status: 'idle',
-              error: null,
-              retryAt: null,
-              ...(c.ownerAttentionReport?.taskId === w.id ? {ownerAttentionReport: undefined} : {}),
-            });
-          } else if (remainingQueued.length === 0) {
-            mail.store.update(c.id, {
-              status: activeChatWork?.status === 'waiting_children' ? 'waiting_children' : 'idle',
-              error: null,
-              retryAt: null,
-              ...(c.ownerAttentionReport?.taskId === w.id ? {ownerAttentionReport: undefined} : {}),
-            });
-          }
-        }
-      }
-    } catch (err: any) {
-      if (err?.status !== 404) throw err;
-    }
+    releaseIncomingWorkConversationHold(mail, w.conversationId, w.id);
   }
   return w;
+}
+
+// R2-04: Check for independent holds after the work and its input have settled in the same transaction.
+export function releaseIncomingWorkConversationHold(
+  mail: WorkspaceMail,
+  conversationId: string,
+  resolvedWorkId: string,
+): void {
+  const c = mail.store.get(conversationId);
+  if (
+    !['waiting_owner', 'idle', 'completed'].includes(c.status) ||
+    Boolean(c.networkRecovery) ||
+    isApplicationOrEffectUnknownHold(c, mail.store.db) ||
+    isLaneEffectivelyStopped(mail.store.db, c) ||
+    mail.isConversationBusy(c.id) ||
+    mail.store.pendingInputMetadata(c.id, false).length !== 0 ||
+    mail.blockingIncomingWorks(c.id).length !== 0 ||
+    (c.ownerAttentionReport && c.ownerAttentionReport.taskId !== resolvedWorkId)
+  ) return;
+  let activeChatWork: Work | undefined;
+  if (c.activeTaskId && c.activeTaskId !== resolvedWorkId) {
+    try {
+      activeChatWork = mail.get(c.activeTaskId);
+    } catch (err) {
+      if (!err || typeof err !== 'object' || !('status' in err) || err.status !== 404) throw err;
+    }
+  }
+  if (activeChatWork?.status === 'waiting_owner') return;
+  if (c.status !== 'waiting_owner') {
+    if ((c.error !== null || c.retryAt !== null) && ['queued', 'running'].includes(mail.get(resolvedWorkId).status)) {
+      mail.store.update(c.id, {error: null, retryAt: null});
+    }
+    return;
+  }
+  const remainingQueued = mail.store.queuedMessages(c.id).filter((q) => q.role !== 'assistant');
+  const hasEligibleOwnerInput = remainingQueued.some(
+    (q) => !q.workId && q.purpose !== 'dispatcher_bootstrap' && mail.store.inputDispatchAllowed(q),
+  );
+  if (remainingQueued.length && !hasEligibleOwnerInput) return;
+  mail.store.update(c.id, {
+    status: !hasEligibleOwnerInput && activeChatWork?.status === 'waiting_children' ? 'waiting_children' : 'idle',
+    error: null,
+    retryAt: null,
+    ...(c.ownerAttentionReport?.taskId === resolvedWorkId ? {ownerAttentionReport: undefined} : {}),
+  });
 }
 
 export function cancelWorkTree(
@@ -922,31 +976,12 @@ export function cancelUncertainWorkInTransaction(mail: WorkspaceMail, id: string
   if (w.origin === 'chat' || w.conversationId !== expectedConversationId || w.status !== 'uncertain') {
     throw mailConflict('Work changed and is no longer in uncertain status');
   }
-  const c = mail.store.get(expectedConversationId);
-  if (
-    ['running', 'reconciling'].includes(c.status) ||
-    mail.store.pendingInputMetadata(c.id).length > 0
-  ) {
-    throw mailConflict('Previous turn is still active; cannot clear work');
-  }
-  if (w.messageId) {
-    const m = mail.store.message(w.messageId);
-    if (m && ['sending', 'accepted', 'steering', 'steered', 'steer_uncertain'].includes(m.status)) {
-      throw mailConflict('Linked input has not finished yet; cannot clear work');
-    }
-    if (m?.status === 'queued') {
-      mail.store.patchMessage(m.id, {status: 'cancelled'});
-      mail.attempt(m.id, {status: 'cancelled', finishedAt: Date.now()});
-    }
-  }
-  w.status = 'cancelled';
-  w.completedAt ??= Date.now();
-  w.failureKind = undefined;
-  w.hadExternalToolCalls = undefined;
-  w.failureDetail = undefined;
-  w.reason = 'Verification confirmed by owner; further execution cancelled without replay';
-  mail.save(w);
-  return w;
+  return cancelWorkInTransaction(
+    mail, id, 'Verification confirmed by owner; further execution cancelled without replay',
+    (cid) => {
+      if (mail.isConversationBusy(cid)) throw mailConflict('Previous turn is still active; cannot clear work');
+    },
+  );
 }
 
 export function cancelWorkForOwnerOverride(
@@ -1171,7 +1206,10 @@ export function resumeWorkForOwner(
   });
 }
 
+export const RESTARTED_WORK_REASON = 'Manager restarted; reconciling started attempt';
+
 export function recoverWorksOnStartup(mail: WorkspaceMail): void {
+  let becameUncertain = false;
   for (const w of mail.activeWorks()) {
     if (w.origin === 'chat') continue;
     if (!['dispatched', 'running'].includes(w.status) || !w.messageId) continue;
@@ -1180,8 +1218,10 @@ export function recoverWorksOnStartup(mail: WorkspaceMail): void {
     if (m?.status === 'completed') mail.finished(m, 'completed');
     else {
       w.status = 'uncertain';
-      w.reason = 'Manager restarted; reconciling started attempt';
+      w.reason = RESTARTED_WORK_REASON;
       mail.save(w);
+      becameUncertain = true;
     }
   }
+  if (becameUncertain) mail.unblockParents();
 }

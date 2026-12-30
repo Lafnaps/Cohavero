@@ -28,6 +28,7 @@ import { contentDatabasePath } from "./storage-objects.ts";
 import { sqliteStorageWritesEnabled } from "./content-storage.ts";
 import { handleConversationReadRoute } from "./manager-conversation-read-routes.ts";
 import { handleManagerChatControlRoute } from "./manager-chat-control-routes.ts";
+import { withIncomingWorkCancellation } from "./manager-workspace-routes.ts";
 import { resolveMessageOriginCode } from "./system-facts.ts";
 import { handleManagerChatSettingsRoute } from "./manager-chat-settings-routes.ts";
 import { assertNoHygieneBarrier } from "./hygiene-lock.ts";
@@ -191,7 +192,7 @@ export async function handleManagerChatRoute(
     if (req.method === "POST" && parts[3] === "messages") {
       const data = ownerInput(await body(req));
       const priorInput = store.message(String(data.id));
-      const checkCancelAndSendGuard = (conv: Conversation, blockingCount: number) => {
+      const checkCancelAndSendGuard = (conv: Conversation, blockingCount: number, ignoreChanging = false) => {
         let historicalError: string | undefined;
         try {
           ctx.dispatch.assertCurrentEntity(conv);
@@ -200,7 +201,7 @@ export async function handleManagerChatRoute(
         }
         assertLaneActionAllowed("cancel_and_send", {
           historicalError,
-          busy: lanes.isBusy(id, { includeRequests: true }),
+          busy: lanes.isBusy(id, { includeRequests: true, ignoreChanging }),
           conversationStatus: conv.status,
           stopped: isLaneEffectivelyStopped(store.db, conv),
           blockingIncomingCount: blockingCount,
@@ -235,17 +236,12 @@ export async function handleManagerChatRoute(
         // 116-V6-P2-02: Explicit machine code on empty-message validation refusal.
         throw new CommandRejectedError("EMPTY_INPUT", "Add a message or file", 400);
       const mode = deliveryMode(data.mode);
-      const blockingIncoming = !priorInput
-        ? workspaceMail
-            .blockingIncomingWorks(id)
-            .filter(
-              (w) =>
-                w.origin !== "chat" &&
-                w.conversationId === id &&
-                ["uncertain", "waiting_owner"].includes(w.status),
-            )
-        : [];
+      const readBlockingIncoming = () => workspaceMail.blockingIncomingWorks(id).filter(
+        (w) => w.origin !== "chat" && w.conversationId === id && ["uncertain", "waiting_owner"].includes(w.status),
+      );
+      const blockingIncoming = !priorInput ? readBlockingIncoming() : [];
       const overrideIncoming = !priorInput ? data.overrideIncomingWork : undefined;
+      const targetBlocking = overrideIncoming && blockingIncoming.find((w) => w.id === overrideIncoming.workId);
       if (blockingIncoming.length > 0 && !overrideIncoming)
         throw new CommandRejectedError(
           "INCOMING_WORK_UNCONFIRMED",
@@ -272,7 +268,6 @@ export async function handleManagerChatRoute(
             throw err;
           }
         }
-        const targetBlocking = blockingIncoming.find((w) => w.id === overrideIncoming.workId);
         if (
           !targetBlocking ||
           (overrideIncoming.expectedUpdatedAt !== undefined &&
@@ -407,16 +402,16 @@ export async function handleManagerChatRoute(
       }
       const continuationMode: ContinuationMode = data.continuationMode ?? "single_step";
       let cancelledParentConversationId: string | null = null;
-      const enqueueAndBind = () => {
+      const enqueueAndBind = (ignoreChanging = false) => {
         if (overrideIncoming) {
           const freshForOverride = store.get(id);
-          checkCancelAndSendGuard(freshForOverride, 1);
+          checkCancelAndSendGuard(freshForOverride, readBlockingIncoming().length, ignoreChanging);
           const cancelled = workspaceMail.cancelForOwnerOverride(overrideIncoming.workId, id, {
             expectedUpdatedAt: overrideIncoming.expectedUpdatedAt,
             reason: "Cancelled by owner: lane switched to a new task in chat",
             requireSingleBlocker: true,
             assertConversationInactive: (cid) => {
-              if (lanes.isBusy(cid, { includeRequests: true })) {
+              if (lanes.isBusy(cid, { includeRequests: true, ignoreChanging })) {
                 throw new CommandRejectedError(
                   "BUSY",
                   "Task is still running; stop the worker in chat first",
@@ -478,7 +473,13 @@ export async function handleManagerChatRoute(
         }
         return accepted;
       };
-      const accepted = store.transaction(enqueueAndBind, true);
+      const accepted = targetBlocking
+        ? await withIncomingWorkCancellation(
+            ctx, targetBlocking,
+            (cid, ignoreChanging) => checkCancelAndSendGuard(store.get(cid), readBlockingIncoming().length, ignoreChanging),
+            enqueueAndBind,
+          )
+        : store.transaction(enqueueAndBind, true);
       json(res, 202, accepted);
       notify(id);
       if (cancelledParentConversationId && cancelledParentConversationId !== id) {
