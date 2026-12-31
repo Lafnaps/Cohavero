@@ -135,6 +135,55 @@ test('Codex uses a private pipe, LF prompt, explicit sandbox and mandatory clean
   });
 });
 
+test('WSL sends only remote Codex speed overrides and the supervisor independently checks the tier', async () => {
+  await withProfile(async input => {
+    let supervisor = '';
+    const cases: [object, string[]][] = [];
+    for (const [serviceTier, local, expected] of [
+      ['fast', false, 'fast'], ['ultrafast', false, 'ultrafast'],
+      [undefined, false, undefined], ['default', false, undefined], ['', false, undefined],
+      ['fast', true, undefined], ['ultrafast', true, undefined],
+    ] as const) {
+      const mock = mockLauncher();
+      const result = await runWslWorker({...input, serviceTier, profile: {...input.profile, local}}, pool,
+        (file, args, options) => {
+          const encoded = /b64decode\('([^']+)'\)/.exec(args.at(-1)!)![1];
+          supervisor = Buffer.from(encoded, 'base64').toString('utf8');
+          return mock.spawn(file, args, options);
+        });
+      assert.equal(result.exitCode, 0);
+      const header = JSON.parse(mock.read()[0]);
+      assert.equal(Object.hasOwn(header, 'service_tier'), expected !== undefined);
+      assert.equal(header.service_tier, expected);
+      const {bin, model, cwd, sandbox, effort, service_tier} = header;
+      cases.push([{bin, model, cwd, sandbox, effort, service_tier}, expected ? ['--service-tier', expected] : []]);
+    }
+
+    // Execute the argument builder from the actual launcher without a Linux process or login.
+    const start = supervisor.indexOf("        args = [job['bin']");
+    const end = supervisor.indexOf('    output_sink =', start);
+    assert.ok(start >= 0 && end > start);
+    const check = String.raw`
+import json, sys
+def argv(job):
+        out = 'result'
+${supervisor.slice(start, end)}
+        return args
+cases = json.loads(sys.argv[1])
+for value in ['default', '', 'FAST', 'unknown', '--model', None, 1, ['fast']]:
+    cases.append((dict(cases[0][0], service_tier=value), []))
+for job, expected in cases:
+    args = argv(job)
+    model = args.index('--model')
+    assert args[model:args.index('-c')] == ['--model', 'sample'] + expected
+    assert args.count('--service-tier') == int(bool(expected))
+    assert 'service_tier' not in ' '.join(args)
+`;
+    const python = process.env.AW_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    execFileSync(python, ['-I', '-c', check, JSON.stringify(cases)], {windowsHide: true, stdio: ['ignore', 'ignore', 'inherit']});
+  });
+});
+
 test('WSL Codex separates split telemetry frames from wrapped and legacy receipts', async () => {
   await withProfile(async input => {
     const marker = 'aB7C'.repeat(6);

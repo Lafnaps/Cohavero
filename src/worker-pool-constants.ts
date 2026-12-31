@@ -20,6 +20,30 @@ export const MAX_WORKER_VERIFY_CMD_CHARS = 1000;
 export const MAX_WORKER_TRANSCRIPT_BYTES = 256 * 1024;
 export const MAX_WORKER_SUMMARY_CHARS = 2400;
 
+export const WORKER_SERVICE_TIERS = ['default', 'fast', 'ultrafast'] as const;
+export type WorkerServiceTier = (typeof WORKER_SERVICE_TIERS)[number];
+
+export function normalizeWorkerServiceTier(raw: unknown, label = 'serviceTier'): WorkerServiceTier | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'string' && !/[\x00-\x1f\x7f]/.test(raw)) {
+    const value = raw.trim().toLowerCase();
+    const tier = WORKER_SERVICE_TIERS.find(candidate => candidate === value);
+    if (tier) return tier;
+  }
+  throw Object.assign(new Error(`${label} must be default, fast, or ultrafast`), {
+    status: 400, code: 'WORKER_REQUEST_INVALID',
+  });
+}
+
+export function effectiveCodexServiceTier(
+  engine: string, local: boolean | undefined, ...candidates: ReadonlyArray<string | null | undefined>
+): 'fast' | 'ultrafast' | '' {
+  if (engine !== 'codex' || local) return '';
+  // An explicit default suppresses lower-priority profile preferences.
+  const tier = candidates.find(value => typeof value === 'string' && value.trim())?.trim().toLowerCase();
+  return tier === 'fast' || tier === 'ultrafast' ? tier : '';
+}
+
 export function invalidLinks(message: string): never {
   throw Object.assign(new Error(message), {status: 400, code: 'WORKER_REQUEST_INVALID'});
 }

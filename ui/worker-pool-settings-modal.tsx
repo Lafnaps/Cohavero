@@ -18,6 +18,7 @@ import {
   resolveMergeConflicts,
   serializeDraftComparable,
   STANDARD_EFFORTS,
+  STANDARD_SERVICE_TIERS,
   updateDraftProfile,
   type DraftProfileRow,
   type DraftState,
@@ -940,6 +941,24 @@ export function WorkerPoolSettingsModal({
                                   <option value="max">max</option>
                                 </select>
                               </label>
+                              {row.engine === 'codex' && (!row.discovered?.local || Boolean(row.serviceTier)) && (
+                                <label className="wp-settings-field">
+                                  <span>{t('workerPoolSettings.fieldSpeed')}</span>
+                                  <select
+                                    value={row.serviceTier}
+                                    disabled={controlsDisabled}
+                                    onChange={(e) => updateProfile(row.id, { serviceTier: e.target.value })}
+                                  >
+                                    <option value="">{t('workerPoolSettings.speedDefault')}</option>
+                                    {row.serviceTier && !STANDARD_SERVICE_TIERS.has(row.serviceTier) && (
+                                      <option value={row.serviceTier}>{row.serviceTier}</option>
+                                    )}
+                                    <option value="default">{t('workerPoolSettings.speedStandard')}</option>
+                                    <option value="fast">{t('workerPoolSettings.speedFast')}</option>
+                                    <option value="ultrafast">{t('workerPoolSettings.speedUltrafast')}</option>
+                                  </select>
+                                </label>
+                              )}
                             </div>
                           )}
                         </div>

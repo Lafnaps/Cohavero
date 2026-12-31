@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {Engine} from './types.ts';
+import type {WorkerServiceTier} from './worker-pool-constants.ts';
 
 export type SidecarAuditStatus =
   | 'running'
@@ -123,6 +124,7 @@ export interface StartSidecarAuditRequest {
   profile?: string;
   model?: string;
   effort?: string;
+  serviceTier?: WorkerServiceTier;
   goal: string;
   scope?: string;
   criteria?: string[];

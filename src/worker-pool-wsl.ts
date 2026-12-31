@@ -4,6 +4,7 @@ import {spawn, type ChildProcess} from 'node:child_process';
 import {killProcessTree} from './process-lifecycle.ts';
 import {applyNonInteractiveGitEnv, type WorkerPoolConfig} from './config.ts';
 import {assertNoReparseInChain} from './storage-routing.ts';
+import {effectiveCodexServiceTier} from './worker-pool-constants.ts';
 import type {WorkerEngineExecInput, WorkerEngineExecOutput} from './worker-pool-exec.ts';
 import type {WorkerVerifyExecutionResult} from './worker-pool-git.ts';
 import {
@@ -375,6 +376,7 @@ def run():
         args = [job['bin'],'exec','--json','--ephemeral','--ignore-user-config','--ignore-rules',
                 '--sandbox',job['sandbox'],'--skip-git-repo-check','--color','never',
                 '-C',job['cwd'],'--model',job['model']]
+        if job.get('service_tier') in ('fast', 'ultrafast'): args += ['--service-tier', job['service_tier']]
         if job['effort']: args += ['-c','model_reasoning_effort='+json.dumps(job['effort'])]
         args += ['-c','mcp_servers={}','-c','approval_policy="never"','-o',out,'-']
     output_sink = tempfile.TemporaryFile(dir=base) if verify else nullcontext(subprocess.PIPE)
@@ -587,6 +589,7 @@ export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPo
   assertWslAllowed(pool, distro, start ? 'win32' : process.platform);
   checkId(input.workerId);
   if (input.engine !== 'codex' || input.profile.engine !== 'codex') throw new Error('WSL workers require Codex');
+  const serviceTier = effectiveCodexServiceTier('codex', input.profile.local, input.serviceTier);
   const file = path.join(input.profile.path, 'auth.json');
   assertNoReparseInChain(file);
   const info = fs.lstatSync(file);
@@ -601,6 +604,7 @@ export async function runWslWorker(input: WorkerEngineExecInput, pool?: WorkerPo
     return await launch(input, distro, {
       bin: pool?.wslCodexPath ?? DEFAULT_WSL_CODEX_PATH, prompt: input.prompt.replace(/\r\n?/g, '\n'),
       idle_ms: input.idleTimeoutMs, tool_idle_ms: input.toolIdleTimeoutMs,
+      ...(serviceTier ? {service_tier: serviceTier} : {}),
       model: input.model, effort: input.effort, sandbox: input.workspaceMode === 'worktree' ? 'workspace-write' : 'read-only',
     }, auth, start);
   } finally {

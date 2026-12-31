@@ -12,6 +12,7 @@ import {
 import type {Store} from './store.ts';
 import type {Engine, Profile} from './types.ts';
 import {profileCanAttempt} from './gemini-profiles.ts';
+import {effectiveCodexServiceTier, type WorkerServiceTier} from './worker-pool-constants.ts';
 import {
   DEFAULT_SPAWN_JITTER_MAX_MS,
   DEFAULT_SPAWN_JITTER_MIN_MS,
@@ -24,6 +25,7 @@ export interface ResolvedWorkerTarget {
   profileId: string;
   model: string;
   effort: string;
+  serviceTier: 'fast' | 'ultrafast' | '';
   maxConcurrent: number;
   weight: number;
 }
@@ -523,6 +525,7 @@ interface PoolTargetRequest extends ProfileSchedulingContext {
   requestedProfile: string;
   requestedModel: string;
   requestedEffort: string;
+  requestedServiceTier?: WorkerServiceTier | '';
   contextEngines?: ReadonlySet<Engine>;
 }
 
@@ -576,6 +579,7 @@ export function selectWorkerTarget(params: PoolTargetRequest & {
       profileId: pid,
       model: defaultModelFor(entry, runtimeProf, params.requestedModel),
       effort: defaultEffortFor(entry, runtimeProf, params.requestedEffort),
+      serviceTier: effectiveCodexServiceTier(entry.engine, runtimeProf.local, params.requestedServiceTier, entry.serviceTier),
       maxConcurrent: entry.maxConcurrent,
       weight: entry.weight,
     });

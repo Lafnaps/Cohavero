@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateWorkerPoolConfig } from '../src/config.ts';
 import {
+  WORKER_SERVICE_TIERS, effectiveCodexServiceTier, normalizeWorkerServiceTier,
+} from '../src/worker-pool-constants.ts';
+import {
   DEFAULT_AUDIT_ROLE_IDLE_TIMEOUT_SECONDS,
   WORKER_ROLES,
   isForbiddenWorkerEnvKey,
@@ -29,6 +32,8 @@ test('builtin worker preferences and the legacy pool timeouts work without a rol
     toolIdleTimeoutSeconds: 480, envKeys: [],
   });
   assert.ok(Object.values(sources).every(source => source === 'builtin'));
+  assert.equal(sources.serviceTier, 'builtin');
+  assert.equal(Object.hasOwn(resolved, 'serviceTier'), false);
   assert.deepEqual(resolved.env, {});
   assert.equal(resolved.wslDistro, undefined);
   const legacy = resolveInheritedWorkerConfig({
@@ -38,6 +43,80 @@ test('builtin worker preferences and the legacy pool timeouts work without a rol
   assert.equal(legacy.timeoutSeconds, 750);
   assert.equal(legacy.idleTimeoutSeconds, 300);
   assert.equal(legacy.toolIdleTimeoutSeconds, 550);
+});
+
+test('service tiers normalize case and spaces but reject controls and invalid types with a field label', () => {
+  assert.deepEqual(WORKER_SERVICE_TIERS, ['default', 'fast', 'ultrafast']);
+  assert.equal(normalizeWorkerServiceTier(undefined), undefined);
+  for (const tier of WORKER_SERVICE_TIERS) {
+    assert.equal(normalizeWorkerServiceTier(' ' + tier.toUpperCase() + ' '), tier);
+  }
+  for (const raw of [null, 1, false, {}, ['fast'], '', ' ', 'priority', 'fast\n', '\tfast', 'fast\x7f', 'ultra\0fast']) {
+    assert.throws(() => normalizeWorkerServiceTier(raw), {
+      ...invalidRequest, message: 'serviceTier must be default, fast, or ultrafast',
+    });
+    assert.throws(() => validateWorkerDefaultsLayer({ serviceTier: raw }, 'task'), {
+      ...invalidRequest, message: 'task.serviceTier must be default, fast, or ultrafast',
+    });
+  }
+});
+
+test('only remote Codex uses the first non-empty service tier, including an explicit reset', () => {
+  assert.equal(effectiveCodexServiceTier('codex', undefined), '');
+  assert.equal(effectiveCodexServiceTier('codex', false, null, '', ' ', undefined, ' FAST ', 'ultrafast'), 'fast');
+  assert.equal(effectiveCodexServiceTier('codex', undefined, ' UltraFast ', 'fast'), 'ultrafast');
+  for (const reset of [' DEFAULT ', 'unsupported']) {
+    assert.equal(effectiveCodexServiceTier('codex', false, reset, 'fast'), '');
+  }
+  assert.equal(effectiveCodexServiceTier('codex', true, 'fast'), '');
+  for (const engine of ['claude', 'gemini']) assert.equal(effectiveCodexServiceTier(engine, false, 'ultrafast'), '');
+});
+
+test('only Codex pool profiles accept a service tier, even with relaxed unknown keys', () => {
+  const profile = (engine: string, serviceTier: unknown) => validateWorkerPoolConfig({
+    enabled: true, profiles: { primary: { engine, serviceTier, enabled: true, maxConcurrent: 1, weight: 10 } },
+  }, { strictUnknownKeys: false }).profiles!.primary;
+  assert.equal(Object.hasOwn(profile('codex', undefined), 'serviceTier'), false);
+  for (const tier of WORKER_SERVICE_TIERS) {
+    assert.equal(profile('codex', ' ' + tier.toUpperCase()).serviceTier, tier);
+    for (const engine of ['gemini', 'claude']) {
+      assert.throws(() => profile(engine, tier), {
+        message: 'workerPool.profiles[primary].serviceTier is only supported for codex profiles',
+      });
+    }
+  }
+  for (const raw of ['priority', null, 2, 'fast\r']) {
+    assert.throws(() => profile('codex', raw), {
+      ...invalidRequest, message: 'workerPool.profiles[primary].serviceTier must be default, fast, or ultrafast',
+    });
+  }
+});
+
+test('all six preference layers retain the winning service tier and its source', () => {
+  const poolCfg = validateWorkerPoolConfig({
+    enabled: true,
+    defaults: { serviceTier: 'FAST', roleDefaults: { code: { serviceTier: 'default' } } },
+    projectDefaults: {
+      alpha: { serviceTier: 'ultrafast', roleDefaults: { code: { serviceTier: 'ultrafast' } } },
+      beta: { serviceTier: 'ultrafast' },
+    },
+  });
+  const task = { ...readOnly, role: 'code' } as const;
+  const batch = { serviceTier: 'fast' } as const;
+  const projectId = 'alpha';
+  for (const [options, tier, source] of [
+    [{ task: worktree }, 'fast', 'platform'],
+    [{ projectId, task: worktree }, 'ultrafast', 'project'],
+    [{ projectId: 'beta', task }, 'default', 'role'],
+    [{ projectId, task }, 'ultrafast', 'role'],
+    [{ projectId, batch, task }, 'fast', 'batch'],
+    [{ projectId, batch, task: { ...task, serviceTier: 'default' } }, 'default', 'task'],
+  ] as const) {
+    const resolved = resolveInheritedWorkerConfig({ poolCfg, ...options });
+    assert.equal(resolved.serviceTier, tier);
+    assert.equal(resolved.snapshot.serviceTier, tier);
+    assert.equal(resolved.snapshot.sources.serviceTier, source);
+  }
 });
 
 test('each layer overrides the previous one and records the source without exposing environment values', () => {

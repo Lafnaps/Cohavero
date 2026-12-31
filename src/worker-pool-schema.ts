@@ -26,6 +26,10 @@ import {
 } from './worker-pool-constants.ts';
 
 export {
+  WORKER_SERVICE_TIERS,
+  effectiveCodexServiceTier,
+  normalizeWorkerServiceTier,
+  type WorkerServiceTier,
   DEFAULT_WSL_CODEX_PATH,
   MAX_WORKERS_PER_BATCH,
   DEFAULT_WORKER_POOL_MAX_CONCURRENT_GLOBAL,
@@ -207,7 +211,7 @@ export interface WorkerCardItemSummary {
   role?: WorkerRole | null;
   revision?: WorkerRevisionVerification | null;
   resolvedConfig?: Pick<ResolvedWorkerConfigSnapshot,
-    'role' | 'wslDistro' | 'checkWhitespace' | 'timeoutSeconds' | 'idleTimeoutSeconds' | 'toolIdleTimeoutSeconds' | 'envKeys'> | null;
+    'role' | 'serviceTier' | 'wslDistro' | 'checkWhitespace' | 'timeoutSeconds' | 'idleTimeoutSeconds' | 'toolIdleTimeoutSeconds' | 'envKeys'> | null;
   whitespaceOk?: boolean | null;
   checksSummary?: WorkerChecksCardSummary | null;
   telemetry?: WorkerLiveTelemetry | null;
@@ -438,6 +442,7 @@ export interface NormalizedWorkerItemRequest extends WorkerContextInput, WorkerR
   profileExplicit: boolean;
   modelExplicit: boolean;
   effortExplicit: boolean;
+  serviceTierExplicit: boolean;
   idleTimeoutSecondsExplicit: boolean;
   verifyTimeoutSeconds?: number;
   label: string;
@@ -476,6 +481,7 @@ function normalizeRequestDefaults(raw: WorkerRequestDefaults, label: string): Wo
     profile: typeof raw.profile === 'string' ? raw.profile.trim() || 'auto' : raw.profile,
     model: typeof raw.model === 'string' ? raw.model.trim().slice(0, 128) : raw.model,
     effort: typeof raw.effort === 'string' ? raw.effort.trim() : raw.effort,
+    serviceTier: raw.serviceTier,
     timeoutSeconds: raw.timeoutSeconds,
     idleTimeoutSeconds: raw.idleTimeoutSeconds,
     toolIdleTimeoutSeconds: raw.toolIdleTimeoutSeconds,
@@ -662,6 +668,7 @@ export function normalizeStartWorkersRequest(
       profileExplicit: item.profile !== undefined,
       modelExplicit: item.model !== undefined,
       effortExplicit: item.effort !== undefined,
+      serviceTierExplicit: item.serviceTier !== undefined,
       idleTimeoutSecondsExplicit: item.idleTimeoutSeconds !== undefined,
       label: sanitizeLabel(item.label, idx),
       goal,
@@ -711,6 +718,7 @@ export function normalizeStartWorkersRequest(
       ...(w.profileExplicit && w.profile === 'auto' && {profileExplicit: true}),
       model: w.model,
       effort: w.effort,
+      ...(w.serviceTier !== undefined && {serviceTier: w.serviceTier}),
       workspace: w.workspace,
       workdir: w.workdir,
       baseRef: w.baseRef,
@@ -759,7 +767,7 @@ export function computeLegacyWorkerBatchHash(
       normalized.effort !== undefined || normalized.timeoutSeconds !== undefined ||
       normalized.idleTimeoutSeconds !== undefined || normalized.toolIdleTimeoutSeconds !== undefined) return null;
   const hasDefaults = (w: NormalizedWorkersBatchRequest | NormalizedWorkerItemRequest) =>
-    w.role !== undefined || w.env !== undefined || w.checkWhitespace !== undefined ||
+    w.role !== undefined || w.serviceTier !== undefined || w.env !== undefined || w.checkWhitespace !== undefined ||
     (w.baseRefExplicit && w.baseRef === 'HEAD') || w.linkIgnoredDirsExplicit;
   if (hasDefaults(normalized) || normalized.workers.some(w => hasDefaults(w) ||
       (w.engineExplicit && w.engine === 'auto') || (w.profileExplicit && w.profile === 'auto') || w.linkIgnoredDirs?.length || w.wslDistro ||
@@ -856,6 +864,7 @@ export function buildWorkerBatchCardSummary(
       revision: w.revision ?? null,
       resolvedConfig: w.resolvedConfig ? {
         role: w.resolvedConfig.role,
+        ...(w.resolvedConfig.serviceTier ? {serviceTier: w.resolvedConfig.serviceTier} : {}),
         wslDistro: w.resolvedConfig.wslDistro,
         checkWhitespace: w.resolvedConfig.checkWhitespace,
         timeoutSeconds: w.resolvedConfig.timeoutSeconds,

@@ -3,7 +3,7 @@ import {CHECK_STATUSES_V1, CHECKS_V1_MAX_CHECKS, isSafeCheckText, summarizeCheck
 import {containsSensitiveText} from './worker-context-input.ts';
 import {isForbiddenWorkerEnvKey, WORKER_ROLES} from './worker-pool-defaults.ts';
 import {
-  deriveBatchStatus, isWslDistro, redactWorkerSecrets,
+  deriveBatchStatus, isWslDistro, redactWorkerSecrets, WORKER_SERVICE_TIERS,
   type ActiveWorker, type ActiveWorkerBatch, type ActiveWorkerPoolSummary, type WorkerLiveTelemetry,
   type WorkerRevisionVerification,
 } from './worker-pool-schema.ts';
@@ -88,6 +88,7 @@ function monitorFields(raw: string | null): Record<string, unknown> {
 }
 
 function monitorConfig(fields: Record<string, unknown>, role: ActiveWorker['role']): ActiveWorker['resolvedConfig'] {
+  const serviceTier = WORKER_SERVICE_TIERS.find(tier => tier === fields.serviceTier);
   const {wslDistro, checkWhitespace, timeoutSeconds, idleTimeoutSeconds, toolIdleTimeoutSeconds, envKeys} = fields;
   const isTimeout = (value: unknown): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -95,6 +96,7 @@ function monitorConfig(fields: Record<string, unknown>, role: ActiveWorker['role
       !isTimeout(idleTimeoutSeconds) || !isTimeout(toolIdleTimeoutSeconds)) return null;
   return {
     role: role ?? null, wslDistro: isWslDistro(wslDistro) ? displayText(wslDistro) : null,
+    ...(serviceTier ? {serviceTier} : {}),
     checkWhitespace, timeoutSeconds, idleTimeoutSeconds, toolIdleTimeoutSeconds,
     envKeys: Array.isArray(envKeys)
       ? envKeys.filter(key => typeof key === 'string' && !isForbiddenWorkerEnvKey(key)).map(displayText)

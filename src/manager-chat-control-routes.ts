@@ -699,6 +699,7 @@ export async function handleManagerChatControlRoute(
         profile: data.profile,
         model: data.model,
         effort: data.effort,
+        serviceTier: data.serviceTier,
         goal: data.goal || "Independent audit of current repository changes",
         scope: data.scope,
         criteria: data.criteria,

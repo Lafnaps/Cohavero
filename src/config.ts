@@ -16,6 +16,8 @@ import {
   MAX_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   DEFAULT_WORKER_IDLE_TIMEOUT_SECONDS,
   DEFAULT_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
+  normalizeWorkerServiceTier,
+  type WorkerServiceTier,
 } from './worker-pool-constants.ts';
 import {
   validateProjectDefaultsMap,
@@ -42,6 +44,7 @@ export interface WorkerPoolProfileConfig {
   weight: number;
   model?: string;
   effort?: string;
+  serviceTier?: WorkerServiceTier;
 }
 export interface WorkerPoolConfig {
   useEphemeralScratch?: boolean;
@@ -214,6 +217,7 @@ const WORKER_POOL_PROFILE_ALLOWED_KEYS = new Set([
   'weight',
   'model',
   'effort',
+  'serviceTier',
 ]);
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -369,6 +373,10 @@ export function validateWorkerPoolConfig(
         }
         effort = entry.effort.trim();
       }
+      const serviceTier = normalizeWorkerServiceTier(entry.serviceTier, `workerPool.profiles[${profileId}].serviceTier`);
+      if (serviceTier !== undefined && entry.engine !== 'codex') {
+        throw Error(`workerPool.profiles[${profileId}].serviceTier is only supported for codex profiles`);
+      }
       normalizedProfiles[profileId] = {
         enabled: entry.enabled,
         engine: entry.engine,
@@ -376,6 +384,7 @@ export function validateWorkerPoolConfig(
         weight: entry.weight,
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
+        ...(serviceTier !== undefined ? { serviceTier } : {}),
       };
     }
   }

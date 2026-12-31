@@ -9,6 +9,7 @@ import type {Store} from './store.ts';
 import type {Conversation, Engine, Profile} from './types.ts';
 import type {LiveModelCatalogService} from './live-model-catalog.ts';
 import type {ModelCatalogEntry} from './model-catalog-helpers.ts';
+import {effectiveCodexServiceTier} from './worker-pool-constants.ts';
 import {auditCandidateProfiles, createAuditCandidateSelector, getWorkerPoolConfig} from './worker-pool-scheduler.ts';
 import {
   AUDIT_VERDICT_JSON_SCHEMA,
@@ -24,6 +25,7 @@ export interface AuditTargetResolution {
   model: string;
   modelLabel: string;
   effort: string;
+  serviceTier: 'fast' | 'ultrafast' | '';
   sameEngine: boolean;
 }
 
@@ -429,8 +431,8 @@ interface AuditTargetRequest {
   store?: Pick<Store, 'profileState'>;
   activeByProfile?: ReadonlyMap<string, number>;
   liveModelCatalog?: LiveModelCatalogService;
-  parentChat: Pick<Conversation, 'engine' | 'profile' | 'model'>;
-  requested: Pick<StartSidecarAuditRequest, 'engine' | 'profile' | 'model' | 'effort'>;
+  parentChat: Pick<Conversation, 'engine' | 'profile' | 'model'> & {id?: string; project?: string};
+  requested: Pick<StartSidecarAuditRequest, 'engine' | 'profile' | 'model' | 'effort' | 'serviceTier'>;
 }
 
 const AUDIT_DEFAULT_MODEL: Record<Engine, string> = {
@@ -522,6 +524,11 @@ export function resolveAuditTargetSync(
     throw Object.assign(new Error(`Audit engine ${explicitEngine} is not configured.`), {status: 503});
   }
 
+  const poolCfg = getWorkerPoolConfig(cfg);
+  const projectId = parentChat.project || (parentChat.id ? `personal:${parentChat.id}` : undefined);
+  const projectScope = projectId && poolCfg?.projectDefaults && Object.hasOwn(poolCfg.projectDefaults, projectId)
+    ? poolCfg.projectDefaults[projectId] : undefined;
+  const platformScope = poolCfg?.defaults;
   const selectCandidate = createAuditCandidateSelector(params);
   const fuzzyMatches = new Map<string, AuditTargetResolution>();
   let catalogMiss = false;
@@ -570,6 +577,11 @@ export function resolveAuditTargetSync(
         engine, profile, model,
         modelLabel: (entry?.displayName || model).trim(),
         effort: profile.local && !entry ? '' : pickEffortForEntry(entry, profile, requested.effort),
+        serviceTier: effectiveCodexServiceTier(
+          engine, profile.local, requested.serviceTier,
+          projectScope?.roleDefaults?.audit?.serviceTier, platformScope?.roleDefaults?.audit?.serviceTier,
+          projectScope?.serviceTier, platformScope?.serviceTier, poolEntry?.serviceTier,
+        ),
         sameEngine: engine === parentChat.engine && model === parentChat.model,
       };
       if (query && match && match.tier > 2) {

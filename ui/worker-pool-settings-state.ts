@@ -1,5 +1,6 @@
 import type { WorkerPoolProfileConfig } from '../src/config.ts';
 import type { Engine } from '../src/types.ts';
+import type { WorkerServiceTier } from '../src/worker-pool-constants.ts';
 import type {
   DiscoveredWorkerProfile,
   NormalizedWorkerPoolSettings,
@@ -19,6 +20,7 @@ export interface DraftProfileRow {
   weight: string;
   model: string;
   effort: string;
+  serviceTier: string;
   /**
    * True when this profile already has stored configuration metadata in workerPool.profiles
    * (including disabled or blocked entries). Preserved across mode toggles and unrelated saves;
@@ -59,7 +61,8 @@ export type ProfileMergeField =
   | 'maxConcurrent'
   | 'weight'
   | 'model'
-  | 'effort';
+  | 'effort'
+  | 'serviceTier';
 
 export type MergeConflict =
   | {
@@ -73,6 +76,7 @@ export type MergeConflict =
       kind: 'profile_field';
       profileId: string;
       field: ProfileMergeField;
+      remoteServiceTier?: string;
       label: string;
       localValue: boolean | string;
       remoteValue: boolean | string;
@@ -86,6 +90,12 @@ export type MergeConflict =
     };
 
 export const STANDARD_EFFORTS = new Set(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+export const STANDARD_SERVICE_TIERS = new Set(['', 'default', 'fast', 'ultrafast']);
+
+function parseProfileServiceTier(raw: string): WorkerServiceTier | undefined {
+  const tier = raw.trim().toLowerCase();
+  return tier === 'default' || tier === 'fast' || tier === 'ultrafast' ? tier : undefined;
+}
 
 export function inferEngineFromId(profileId: string): Engine {
   const lower = profileId.trim().toLowerCase();
@@ -163,6 +173,7 @@ export function buildDraftFromSettings(
       weight: String(cfgEntry?.weight ?? 20),
       model: cfgEntry?.model ?? '',
       effort: cfgEntry?.effort ?? '',
+      serviceTier: cfgEntry?.serviceTier ?? '',
       // F9: preserve stored entry metadata even when the profile is also listed in disallowedProfiles
       hasStoredEntry: Boolean(cfgEntry),
     };
@@ -210,6 +221,7 @@ export function mergeDiscoveredIntoDraft(
         weight: '20',
         model: '',
         effort: '',
+        serviceTier: '',
         hasStoredEntry: false,
       }),
     );
@@ -231,6 +243,7 @@ function rowPersistedSignature(row: DraftProfileRow | null | undefined): string 
     weight: row.weight.trim(),
     model: row.model.trim(),
     effort: row.effort.trim(),
+    serviceTier: row.serviceTier.trim(),
   });
 }
 
@@ -323,6 +336,7 @@ export function threeWayMergeDraft(
     'weight',
     'model',
     'effort',
+    'serviceTier',
   ];
 
   const mergedProfiles: DraftProfileRow[] = [];
@@ -369,12 +383,15 @@ export function threeWayMergeDraft(
             kind: 'profile_field',
             profileId: id,
             field,
+            // A provisional non-Codex engine clears the tier until the user chooses the server engine.
+            ...(field === 'engine' && r.serviceTier ? { remoteServiceTier: r.serviceTier } : {}),
             label: `${id}.${field}`,
             localValue: l[field],
             remoteValue: r[field],
           });
         }
       }
+      if (mergedRow.engine !== 'codex') mergedRow.serviceTier = '';
       mergedProfiles.push(mergedRow);
     } else {
       // Delete-vs-modify conflict
@@ -421,6 +438,8 @@ export function resolveMergeConflicts(
       const row = next.profiles.find((p) => p.id === conflict.profileId);
       if (row) {
         (row as any)[conflict.field] = conflict.remoteValue;
+        if (row.engine !== 'codex') row.serviceTier = '';
+        else if (conflict.remoteServiceTier) row.serviceTier = conflict.remoteServiceTier;
       }
     } else if (conflict.kind === 'profile_presence') {
       const idx = next.profiles.findIndex((p) => p.id === conflict.profileId);
@@ -455,6 +474,7 @@ export function serializeDraftComparable(draft: DraftState): string {
       weight: p.weight.trim(),
       model: p.model.trim(),
       effort: p.effort.trim(),
+      serviceTier: p.serviceTier.trim(),
     })),
   });
 }
@@ -469,6 +489,7 @@ export function updateDraftProfile(
     profiles: draft.profiles.map((row) => {
       if (row.id !== id) return row;
       const next = { ...row, ...patch };
+      if (next.engine !== 'codex') next.serviceTier = '';
       if (patch.mode === 'allow') {
         next.hasStoredEntry = true;
       }
@@ -498,6 +519,7 @@ export function addCustomProfileToDraft(
     weight: '20',
     model: '',
     effort: '',
+    serviceTier: '',
     hasStoredEntry: true,
   };
   // Append new custom profile at the end to preserve existing configured tie-break order (F11).
@@ -604,6 +626,7 @@ export function buildSavePayloadFromDraft(
     }
     const model = row.model.trim();
     const effort = row.effort.trim();
+    const serviceTier = row.engine === 'codex' ? parseProfileServiceTier(row.serviceTier) : undefined;
     profilesPayload[row.id] = {
       enabled: row.mode === 'allow',
       engine: row.engine,
@@ -611,6 +634,7 @@ export function buildSavePayloadFromDraft(
       weight,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
     };
   }
 

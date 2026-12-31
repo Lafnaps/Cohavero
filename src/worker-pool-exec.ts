@@ -1,4 +1,5 @@
 import {assignWorkerEnv, runWslWorker} from './worker-pool-wsl.ts';
+import {effectiveCodexServiceTier, type WorkerServiceTier} from './worker-pool-constants.ts';
 import {safeWorkerExtraEnv} from './worker-pool-defaults.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,6 +24,7 @@ export interface WorkerEngineExecInput {
   profile: Profile;
   model: string;
   effort: string;
+  serviceTier?: WorkerServiceTier | '';
   workspaceMode: WorkerWorkspaceMode;
   cwd: string;
   scratchRoot: string;
@@ -275,6 +277,7 @@ export function createDefaultWorkerExecutor(cfg: Config, start: CliLauncher = sp
         sqliteHome,
       });
       const sandboxMode = input.workspaceMode === 'worktree' ? 'workspace-write' : 'read-only';
+      const cliServiceTier = effectiveCodexServiceTier('codex', input.profile.local, input.serviceTier);
       const args = [
         'exec',
         '--json',
@@ -290,6 +293,7 @@ export function createDefaultWorkerExecutor(cfg: Config, start: CliLauncher = sp
         input.cwd,
         '--model',
         input.model,
+        ...(cliServiceTier ? ['--service-tier', cliServiceTier] : []),
         ...(input.effort ? ['-c', `model_reasoning_effort="${input.effort}"`] : []),
         '-c',
         'mcp_servers={}',

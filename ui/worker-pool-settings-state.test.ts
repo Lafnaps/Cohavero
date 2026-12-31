@@ -172,6 +172,143 @@ test('idle timeouts merge independently from disk and resolve competing edits on
   assert.equal(server.toolIdleTimeoutSeconds, '540');
 });
 
+test('Codex service tiers round-trip explicit settings and keep unset, discovered and custom rows empty', () => {
+  const { workerPool, auditMaxConcurrentGlobal, discoveredProfiles } = makeSnapshot();
+  workerPool.profiles['.codex-zeta'].serviceTier = 'fast';
+  workerPool.profiles['.codex-alpha'].serviceTier = 'ultrafast';
+  workerPool.profiles['.codex-blocked-custom'].serviceTier = 'default';
+  workerPool.profiles.legacy = { enabled: true, engine: 'codex', maxConcurrent: 2, weight: 20 };
+  const draft = buildDraftFromSettings(workerPool, auditMaxConcurrentGlobal, discoveredProfiles);
+  assert.deepEqual(draft.profiles.map((row) => row.serviceTier), ['fast', 'ultrafast', 'default', '', '', '']);
+
+  const refreshed = mergeDiscoveredIntoDraft(draft, [...discoveredProfiles, { ...discoveredProfiles[0], id: '.codex-new' }]);
+  assert.equal(refreshed.profiles.at(-1)?.serviceTier, '');
+  const added = addCustomProfileToDraft(refreshed, 'custom');
+  assert.ok(added.ok);
+  assert.equal(added.draft.profiles.at(-1)?.serviceTier, '');
+  const built = buildSavePayloadFromDraft(added.draft, 'rev');
+  assert.ok(built.ok);
+  const profiles = built.payload.workerPool.profiles!;
+  assert.deepEqual(Object.keys(profiles), [...Object.keys(workerPool.profiles), 'custom']);
+  for (const [id, profile] of Object.entries(workerPool.profiles)) assert.deepEqual(profiles[id], profile);
+  assert.equal(Object.hasOwn(profiles.custom, 'serviceTier'), false);
+});
+
+test('save normalizes Codex service tiers and omits empty, unknown and non-Codex values', () => {
+  const { workerPool, auditMaxConcurrentGlobal, discoveredProfiles } = makeSnapshot();
+  const draft = buildDraftFromSettings(workerPool, auditMaxConcurrentGlobal, discoveredProfiles);
+  const row = draft.profiles[0];
+  for (const [engine, serviceTier, expected] of [
+    ['codex', ' Fast ', 'fast'], ['codex', 'ULTRAFAST', 'ultrafast'], ['codex', ' DEFAULT ', 'default'],
+    ['codex', '', undefined], ['codex', '  ', undefined], ['codex', 'unknown', undefined],
+    ['claude', 'fast', undefined], ['gemini', 'default', undefined],
+  ] as const) {
+    // Bypass the edit guard to exercise the save boundary with a stale tier.
+    const built = buildSavePayloadFromDraft({ ...draft, profiles: [{ ...row, engine, serviceTier }] }, 'rev');
+    assert.ok(built.ok);
+    const saved = built.payload.workerPool.profiles![row.id];
+    assert.equal(saved.engine, engine);
+    assert.equal(Object.hasOwn(saved, 'serviceTier'), expected !== undefined);
+    assert.equal(saved.serviceTier, expected);
+  }
+});
+
+test('editing only serviceTier marks a draft dirty and switching away from Codex clears the tier', () => {
+  const { workerPool, auditMaxConcurrentGlobal, discoveredProfiles } = makeSnapshot();
+  const base = buildDraftFromSettings(workerPool, auditMaxConcurrentGlobal, discoveredProfiles);
+  const id = base.profiles[0].id;
+  const edited = updateDraftProfile(base, id, { serviceTier: 'default' });
+  assert.equal(edited.profiles[0].serviceTier, 'default');
+  assert.notEqual(serializeDraftComparable(edited), serializeDraftComparable(base));
+  const padded = updateDraftProfile(edited, id, { serviceTier: ' default ' });
+  assert.equal(serializeDraftComparable(padded), serializeDraftComparable(edited));
+  const cleared = updateDraftProfile(edited, id, { serviceTier: '' });
+  assert.equal(serializeDraftComparable(cleared), serializeDraftComparable(base));
+  for (const engine of ['claude', 'gemini'] as const) {
+    const switched = updateDraftProfile(edited, id, { engine });
+    assert.equal(switched.profiles[0].serviceTier, '');
+    assert.equal(updateDraftProfile(switched, id, { engine: 'codex' }).profiles[0].serviceTier, '');
+  }
+});
+
+test('three-way merge combines local and remote service tiers with independent profile edits', () => {
+  const snap = makeSnapshot();
+  const base = buildDraftFromSettings(snap.workerPool, snap.auditMaxConcurrentGlobal, snap.discoveredProfiles);
+  const local = updateDraftProfile(base, '.codex-zeta', { serviceTier: 'fast' });
+  const edited = updateDraftProfile(local, '.codex-alpha', { weight: '35' });
+  snap.workerPool.profiles['.codex-alpha'].serviceTier = 'ultrafast';
+  snap.workerPool.profiles['.codex-zeta'].weight = 42;
+  const { mergedDraft, conflicts } = threeWayMergeDraft(base, edited, snap);
+  assert.deepEqual(conflicts, []);
+  assert.deepEqual(mergedDraft.profiles.slice(0, 2).map((row) => [row.id, row.serviceTier, row.weight]), [
+    ['.codex-zeta', 'fast', '42'], ['.codex-alpha', 'ultrafast', '35'],
+  ]);
+});
+
+test('competing serviceTier edits produce one profile field conflict with mine and server choices', () => {
+  const snap = makeSnapshot();
+  const id = '.codex-zeta';
+  snap.workerPool.profiles[id].serviceTier = 'default';
+  const base = buildDraftFromSettings(snap.workerPool, snap.auditMaxConcurrentGlobal, snap.discoveredProfiles);
+  const local = updateDraftProfile(base, id, { serviceTier: 'fast' });
+  snap.workerPool.profiles[id].serviceTier = 'ultrafast';
+  const { mergedDraft, conflicts } = threeWayMergeDraft(base, local, snap);
+  assert.deepEqual(conflicts, [{
+    kind: 'profile_field', profileId: id, field: 'serviceTier', label: id + '.serviceTier',
+    localValue: 'fast', remoteValue: 'ultrafast',
+  }]);
+  const server = resolveMergeConflicts(mergedDraft, conflicts, 'server');
+  assert.equal(server.profiles[0].serviceTier, 'ultrafast');
+  assert.equal(resolveMergeConflicts(mergedDraft, conflicts, 'mine').profiles[0].serviceTier, 'fast');
+});
+
+test('a concurrent switch away from Codex clears the merged service tier on either side', () => {
+  const snap = makeSnapshot();
+  const id = '.codex-zeta';
+  const base = buildDraftFromSettings(snap.workerPool, snap.auditMaxConcurrentGlobal, snap.discoveredProfiles);
+  const fast = updateDraftProfile(base, id, { serviceTier: 'fast' });
+  snap.workerPool.profiles[id].engine = 'claude';
+  const remoteSwitch = threeWayMergeDraft(base, fast, snap);
+  assert.deepEqual(remoteSwitch.conflicts, []);
+  assert.equal(remoteSwitch.mergedDraft.profiles[0].engine, 'claude');
+  assert.equal(remoteSwitch.mergedDraft.profiles[0].serviceTier, '');
+
+  const gemini = updateDraftProfile(base, id, { engine: 'gemini' });
+  snap.workerPool.profiles[id].engine = 'codex';
+  snap.workerPool.profiles[id].serviceTier = 'ultrafast';
+  const localSwitch = threeWayMergeDraft(base, gemini, snap);
+  assert.deepEqual(localSwitch.conflicts, []);
+  assert.equal(localSwitch.mergedDraft.profiles[0].engine, 'gemini');
+  assert.equal(localSwitch.mergedDraft.profiles[0].serviceTier, '');
+});
+
+test('resolving engine conflicts keeps the service tier consistent with the chosen engine', () => {
+  const snap = makeSnapshot();
+  const id = '.codex-zeta';
+  const profile = snap.workerPool.profiles[id];
+  profile.engine = 'claude';
+  const base = buildDraftFromSettings(snap.workerPool, snap.auditMaxConcurrentGlobal, snap.discoveredProfiles);
+  const local = updateDraftProfile(base, id, { engine: 'gemini' });
+  profile.engine = 'codex';
+  profile.serviceTier = 'fast';
+  const { mergedDraft, conflicts } = threeWayMergeDraft(base, local, snap);
+  assert.deepEqual(conflicts.map((c) => c.label), [id + '.engine']);
+  const mine = resolveMergeConflicts(mergedDraft, conflicts, 'mine');
+  assert.equal(mine.profiles[0].engine, 'gemini');
+  assert.equal(mine.profiles[0].serviceTier, '');
+  const server = resolveMergeConflicts(mergedDraft, conflicts, 'server');
+  assert.equal(server.profiles[0].engine, 'codex');
+  assert.equal(server.profiles[0].serviceTier, 'fast');
+
+  const switched = updateDraftProfile(server, id, { engine: 'claude' });
+  profile.serviceTier = 'ultrafast';
+  const competing = threeWayMergeDraft(server, switched, snap);
+  assert.deepEqual(competing.conflicts.map((c) => c.label), [id + '.serviceTier']);
+  const resolved = resolveMergeConflicts(competing.mergedDraft, competing.conflicts, 'server');
+  assert.equal(resolved.profiles[0].engine, 'claude');
+  assert.equal(resolved.profiles[0].serviceTier, '');
+});
+
 test('quota refreshes update discovery without making a draft dirty or adding usage to the save payload', () => {
   const snap = makeSnapshot();
   const base = buildDraftFromSettings(snap.workerPool, snap.auditMaxConcurrentGlobal, snap.discoveredProfiles);

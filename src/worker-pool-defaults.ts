@@ -12,7 +12,9 @@ import {
   MIN_WORKER_TIMEOUT_SECONDS,
   MIN_WORKER_TOOL_IDLE_TIMEOUT_SECONDS,
   isWslDistro,
+  normalizeWorkerServiceTier,
   parseWorktreeLinkDirs,
+  type WorkerServiceTier,
 } from './worker-pool-constants.ts';
 
 export type WorkerRole = 'code' | 'audit' | 'arch';
@@ -25,6 +27,7 @@ export interface WorkerDefaultsLayer {
   profile?: string;
   model?: string;
   effort?: string;
+  serviceTier?: WorkerServiceTier;
   wslDistro?: string;
   linkIgnoredDirs?: string[];
   checkWhitespace?: boolean;
@@ -52,6 +55,7 @@ export interface ResolvedWorkerConfigSnapshot {
   profile: string;
   model: string;
   effort: string;
+  serviceTier?: WorkerServiceTier;
   wslDistro: string | null;
   linkIgnoredDirs: string[];
   checkWhitespace: boolean;
@@ -137,7 +141,7 @@ export function validateWorkerEnvMap(raw: unknown, label = 'env'): Record<string
 
 type ValidationOptions = { strictUnknownKeys?: boolean };
 const DEFAULT_FIELDS: ReadonlySet<string> = new Set<keyof WorkerDefaultsLayer>([
-  'engine', 'profile', 'model', 'effort', 'wslDistro', 'linkIgnoredDirs', 'checkWhitespace',
+  'engine', 'profile', 'model', 'effort', 'serviceTier', 'wslDistro', 'linkIgnoredDirs', 'checkWhitespace',
   'timeoutSeconds', 'idleTimeoutSeconds', 'toolIdleTimeoutSeconds', 'env',
 ]);
 
@@ -175,6 +179,8 @@ function validateWorkerFields(
       invalid(label + '.effort must be low, medium, high, xhigh, or max');
     }
   }
+  const serviceTier = normalizeWorkerServiceTier(input.serviceTier, label + '.serviceTier');
+  if (serviceTier !== undefined) result.serviceTier = serviceTier;
   if (wslDistro !== undefined) {
     if (!isWslDistro(wslDistro)) invalid(label + '.wslDistro is invalid');
     result.wslDistro = wslDistro;
@@ -266,7 +272,8 @@ export function validateProjectDefaultsMap(
   return result;
 }
 
-type ResolvedFields = Required<Omit<WorkerDefaultsLayer, 'env' | 'wslDistro'>> & { wslDistro?: string };
+type ResolvedFields = Required<Omit<WorkerDefaultsLayer, 'env' | 'wslDistro' | 'serviceTier'>> &
+  Pick<WorkerDefaultsLayer, 'wslDistro' | 'serviceTier'>;
 
 function isExplicitTimeoutSource(source: WorkerConfigSource) {
   return source === 'role' || source === 'batch' || source === 'task';

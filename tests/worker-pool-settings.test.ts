@@ -28,6 +28,7 @@ import { enExtras } from '../ui/i18n/locales/en/extras.ts';
 import { ruExtras } from '../ui/i18n/locales/ru/extras.ts';
 import { arExtras } from '../ui/i18n/locales/ar/extras.ts';
 import { zhCNExtras } from '../ui/i18n/locales/zh-CN/extras.ts';
+import { createTestManagerContext } from './manager-test-context.ts';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -224,6 +225,81 @@ test('live quota changes leave disk and in-memory settings digests and CAS indep
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('settings GET and POST persist Codex profile tiers across CAS conflicts and reloads', async t => {
+  const root = makeTempDir('pool-tiers-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { cfg, configPath } = createDiskBackedConfig(root);
+  const id = '.codex-primary';
+  const request = async (method: 'GET' | 'POST', status: number, payload?: object) => {
+    const response = makeMockRes();
+    const ctx = createTestManagerContext({ cfg, allProfiles: () => [], body: async () => payload });
+    const handled = await handleManagerWorkspaceRoute(
+      { method } as http.IncomingMessage, response.res, new URL('http://127.0.0.1/api/worker-pool/settings'),
+      ['api', 'worker-pool', 'settings'], ctx,
+    );
+    assert.equal(handled, true);
+    assert.equal(response.status(), status);
+    return response.json();
+  };
+  const initial = await request('GET', 200);
+  const profile = initial.workerPool.profiles[id];
+  assert.equal(Object.hasOwn(profile, 'serviceTier'), false);
+  const post = (expectedConfigSha256: string, serviceTier: string, status = 200, engine = 'codex') =>
+    request('POST', status, {
+      expectedConfigSha256, auditMaxConcurrentGlobal: initial.auditMaxConcurrentGlobal,
+      workerPool: { ...initial.workerPool, profiles: { [id]: { ...profile, engine, serviceTier } } },
+    });
+  let revision = initial.configSha256;
+  for (const tier of ['fast', 'ultrafast', 'default']) {
+    const saved = await post(revision, ' ' + tier.toUpperCase() + ' ');
+    assert.equal(saved.persisted, true);
+    assert.equal(saved.settings.workerPool.profiles[id].serviceTier, tier);
+    const current = await request('GET', 200);
+    assert.equal(current.configSha256, saved.settings.configSha256);
+    assert.notEqual(current.configSha256, revision);
+    assert.equal(current.diskDiffersFromLive, false);
+    assert.equal(current.workerPool.profiles[id].serviceTier, tier);
+    const stale = await post(revision, 'fast', 409);
+    assert.equal(stale.code, 'CONFIG_CAS_CONFLICT');
+    assert.equal(stale.settings.workerPool.profiles[id].serviceTier, tier);
+    assert.equal(cfg.workerPool?.profiles?.[id].serviceTier, tier);
+    assert.equal(loadConfigFromPath(configPath).workerPool?.profiles?.[id].serviceTier, tier);
+    revision = current.configSha256;
+  }
+  const before = fs.readFileSync(configPath);
+  for (const [engine, tier] of [['gemini', 'default'], ['claude', 'fast'], ['codex', 'invalid']]) {
+    const rejected = await post(revision, tier, 400, engine);
+    assert.equal(rejected.code, 'WORKER_POOL_SETTINGS_INVALID');
+    assert.match(rejected.error, /serviceTier/);
+    assert.equal(rejected.notAccepted, true);
+  }
+  assert.deepEqual(fs.readFileSync(configPath), before);
+  assert.equal((await request('GET', 200)).configSha256, revision);
+  assert.equal(cfg.workerPool?.profiles?.[id].serviceTier, 'default');
+});
+
+test('a profile without a service tier keeps its legacy digest and a tier alone changes the revision', async () => {
+  const primary = { enabled: true, engine: 'codex', maxConcurrent: 2, weight: 10, model: 'base', effort: 'high' } as const;
+  const cfg = { testMode: true } as Config;
+  cfg.workerPool = { enabled: true, profiles: { primary } };
+  const deps = { cfg, allProfiles: () => [] };
+  const get = () => readWorkerPoolSettingsSnapshot(deps);
+  // Captured with this profile before service tiers were supported.
+  const legacy = 'inmem:612c322b757f0c8cbd0448183019839984a4d796b917bb108aa176aa07b7e0d9';
+  assert.equal(get().configSha256, legacy);
+  assert.deepEqual(get().workerPool.profiles.primary, primary);
+  const save = (expectedConfigSha256: string, profile: object) => applyWorkerPoolSettingsUpdate(deps, {
+    expectedConfigSha256, workerPool: { enabled: true, profiles: { primary: profile } }, auditMaxConcurrentGlobal: 4,
+  });
+  const fast = await save(legacy, { ...primary, serviceTier: 'fast' });
+  assert.notEqual(fast.settings.configSha256, legacy);
+  assert.equal(get().workerPool.profiles.primary.serviceTier, 'fast');
+  await assert.rejects(save(legacy, primary), { status: 409, code: 'CONFIG_CAS_CONFLICT' });
+  await save(fast.settings.configSha256, primary);
+  assert.equal(get().configSha256, legacy);
+  assert.equal(Object.hasOwn(get().workerPool.profiles.primary, 'serviceTier'), false);
 });
 
 test('idle limits default on legacy configs, validate before commit and survive a live save and restart', async (t) => {

@@ -9,6 +9,7 @@ import {validateGeminiPrintProfileBinding} from './sidecar-audit-context.ts';
 import {AUDIT_VERDICT_JSON_SCHEMA} from './sidecar-audit-schema.ts';
 import type {Store} from './store.ts';
 import type {Engine, Profile} from './types.ts';
+import {effectiveCodexServiceTier, type WorkerServiceTier} from './worker-pool-constants.ts';
 
 export interface SidecarEngineExecInput {
   scratchRoot?: string;
@@ -17,6 +18,7 @@ export interface SidecarEngineExecInput {
   profile: Profile;
   model: string;
   effort: string;
+  serviceTier?: WorkerServiceTier | '';
   cwd: string;
   prompt: string;
   timeoutMs: number;
@@ -312,7 +314,7 @@ export function buildAgyReadOnlySettings(
   return buildAgyPermissionSettings({mode: 'read_only', cwd, scratchRoot});
 }
 
-export function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor {
+export function createDefaultEngineExecutor(cfg: Config, runCli: typeof runCliProcess = runCliProcess): SidecarEngineExecutor {
   return async (input) => {
     const ownsScratch = !input.scratchRoot;
     const scratchRoot = input.scratchRoot ?? resolveAuditScratchRoot(cfg, input.auditId);
@@ -328,6 +330,7 @@ export function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor 
 
     try {
       if (input.engine === 'codex') {
+        const cliServiceTier = effectiveCodexServiceTier('codex', input.profile.local, input.serviceTier);
         const env = sanitizedAuditEnv(cfg, input.profile.path, 'codex');
         Object.assign(env, {TEMP: scratchRoot, TMP: scratchRoot, CODEX_SQLITE_HOME: scratchRoot});
         const args = [
@@ -344,6 +347,7 @@ export function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor 
           input.cwd,
           '--model',
           input.model,
+          ...(cliServiceTier ? ['--service-tier', cliServiceTier] : []),
           ...(input.effort ? ['-c', `model_reasoning_effort="${input.effort}"`] : []),
           '-c',
           'mcp_servers={}',
@@ -360,7 +364,7 @@ export function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor 
           outputFile,
           '-',
         ];
-        const res = await runCliProcess({
+        const res = await runCli({
           bin: cfg.codex,
           args,
           cwd: input.cwd,
@@ -418,7 +422,7 @@ export function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor 
           input.model,
           ...(input.effort ? ['--effort', input.effort] : []),
         ];
-        const res = await runCliProcess({
+        const res = await runCli({
           bin: cfg.claude,
           args,
           cwd: input.cwd,
@@ -481,7 +485,7 @@ export function createDefaultEngineExecutor(cfg: Config): SidecarEngineExecutor 
         '--print',
         agyPromptArg,
       ];
-      const res = await runCliProcess({
+      const res = await runCli({
         bin: cfg.gemini,
         args,
         cwd: input.cwd,

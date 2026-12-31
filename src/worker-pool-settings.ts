@@ -167,6 +167,7 @@ function normalizeEffectiveWorkerPool(raw: WorkerPoolConfig | undefined): Normal
         weight: p.weight,
         ...(p.model ? { model: p.model } : {}),
         ...(p.effort ? { effort: p.effort } : {}),
+        ...(p.serviceTier ? { serviceTier: p.serviceTier } : {}),
       };
     }
   }

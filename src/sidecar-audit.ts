@@ -1,4 +1,5 @@
 import {normalizeWorkerContext} from './worker-context-input.ts';
+import {normalizeWorkerServiceTier} from './worker-pool-constants.ts';
 import {backfillPitfallsFromAuditRuns, ingestAuditFindingsPitfalls, installPitfallsInboxSchema} from './pitfalls-inbox.ts';
 import {collectWorkerContext} from './worker-context-delivery.ts';
 import {resolveAuditScratchRoot, trackChildScratch} from './ephemeral-scratch.ts';
@@ -171,8 +172,8 @@ function deterministicUuid(seed: string): string {
 /**
  * Backward-compatible request fingerprints (G153-P1-05 & R2-P2-01):
  * - v1Hash matches G152 canonical fields (without `workdir` / `timeoutSeconds`).
- * - v2Hash matches G153 R1/R2 canonical fields (with `workdir` and `timeoutSeconds`).
- * Requests without `workdir`/`timeoutSeconds` write v1Hash canonically and recognize BOTH
+ * - v2Hash adds `workdir` and `timeoutSeconds`, plus `serviceTier` only when explicitly set.
+ * Requests without these options write v1Hash canonically and recognize BOTH
  * v1Hash (G152) and v2Hash (intermediate G153 R1) as exact duplicates.
  */
 function hashRequestVersions(
@@ -191,13 +192,15 @@ function hashRequestVersions(
     focusFiles: (req.focusFiles || []).map((f) => f.trim()).filter(Boolean),
   };
   const v1Hash = createHash('sha256').update(JSON.stringify(base)).digest('hex');
+  const serviceTier = req.serviceTier ? req.serviceTier.trim().toLowerCase() : '';
   const v2Canonical = {
     ...base,
     workdir: process.platform === 'win32' ? effectiveCwd.toLowerCase() : effectiveCwd,
     timeoutSeconds: req.timeoutSeconds ?? null,
+    ...(serviceTier ? {serviceTier} : {}),
   };
   const v2Hash = createHash('sha256').update(JSON.stringify(v2Canonical)).digest('hex');
-  const hasV2Options = Boolean(req.workdir && req.workdir.trim()) || req.timeoutSeconds !== undefined;
+  const hasV2Options = Boolean(req.workdir && req.workdir.trim()) || req.timeoutSeconds !== undefined || Boolean(serviceTier);
   return {
     canonicalHash: hasV2Options ? v2Hash : v1Hash,
     v1Hash,
@@ -1124,6 +1127,7 @@ export class SidecarAuditService {
       );
     }
 
+    const serviceTier = normalizeWorkerServiceTier(request.serviceTier, 'serviceTier');
     const cleanRequest: StartSidecarAuditRequest = {
       ...normalizeWorkerContext(request),
       ...(request.key ? {key: String(request.key).trim()} : {}),
@@ -1131,6 +1135,7 @@ export class SidecarAuditService {
       ...(request.profile ? {profile: String(request.profile).trim()} : {}),
       ...(request.model ? {model: String(request.model).trim()} : {}),
       ...(request.effort ? {effort: String(request.effort).trim()} : {}),
+      ...(serviceTier !== undefined ? {serviceTier} : {}),
       goal,
       ...(request.scope ? {scope: String(request.scope).trim().slice(0, 8000)} : {}),
       ...(Array.isArray(request.criteria)
@@ -1650,6 +1655,7 @@ export class SidecarAuditService {
           engine: target.engine,
           model: target.model,
           modelLabel: target.modelLabel,
+          ...(target.serviceTier ? {serviceTier: target.serviceTier} : {}),
           round: record.roundNumber,
           maxRounds,
           workdir: effectiveCwd,
@@ -2167,6 +2173,7 @@ export class SidecarAuditService {
           profile: target.profile,
           model: target.model,
           effort: target.effort,
+          serviceTier: target.serviceTier,
           cwd: effectiveCwd,
           prompt,
           timeoutMs: effectiveTimeoutMs,
@@ -2275,7 +2282,7 @@ export class SidecarAuditService {
     const transcriptBody = [
       `=== Cohavero Sidecar Audit Transcript ===`,
       `Audit ID: ${rec.id}`,
-      `Engine/Profile/Model: ${rec.engine} / ${rec.profile} / ${rec.model} (${rec.modelLabel}) effort=${rec.effort || 'none'}`,
+      `Engine/Profile/Model: ${rec.engine} / ${rec.profile} / ${rec.model} (${rec.modelLabel}) effort=${rec.effort || 'none'}${target.serviceTier ? ` serviceTier=${target.serviceTier}` : ''}`,
       `Workdir: ${effectiveCwd}`,
       `Round: ${rec.roundNumber}/${rec.maxRounds}`,
       `Pre-commit execution status: ${finalStatus}`,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
+import {execFileSync, type ChildProcess} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import {EventEmitter} from 'node:events';
 import fs from 'node:fs';
 import type {IncomingMessage, ServerResponse} from 'node:http';
 import os from 'node:os';
@@ -16,8 +17,9 @@ import {OwnerTasks} from '../src/owner-tasks.ts';
 import {Store} from '../src/store.ts';
 import type {Profile} from '../src/types.ts';
 import {WorkerPoolService, type WorkerPoolDeps} from '../src/worker-pool.ts';
-import type {WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
+import {createDefaultWorkerExecutor, type WorkerEngineExecInput} from '../src/worker-pool-exec.ts';
 import {createReadOnlyDetachedWorktree} from '../src/worker-pool-git.ts';
+import {selectWorkerTarget} from '../src/worker-pool-scheduler.ts';
 import {
   computeLegacyWorkerBatchHash, installWorkerPoolSchema, normalizeStartWorkersRequest, type StartWorkersBatchRequest,
   type WorkerRunRecord,
@@ -153,6 +155,21 @@ test('new batch and worker options are validated, hashed only when supplied, and
   assert.equal(omitted.workers[0].baseRefExplicit, false);
   assert.equal(omitted.workers[0].linkIgnoredDirsExplicit, false);
   assert.equal(omitted.workers[0].engineExplicit, false);
+  assert.equal(omitted.workers[0].serviceTierExplicit, false);
+  const hashes = new Set([omitted.requestHash]);
+  for (const serviceTier of ['default', 'fast', 'ultrafast']) {
+    const batch = normalize({serviceTier}, {});
+    const task = normalize({}, {serviceTier});
+    assert.equal(batch.workers[0].serviceTierExplicit, false);
+    assert.equal(task.workers[0].serviceTierExplicit, true);
+    assert.equal(task.requestHash, normalize({}, {serviceTier: serviceTier.toUpperCase()}).requestHash);
+    assert.equal(batch.requestHash, normalize({serviceTier: ' ' + serviceTier}, {}).requestHash);
+    for (const request of [batch, task]) {
+      assert.equal(computeLegacyWorkerBatchHash(request, [900]), null);
+      hashes.add(request.requestHash);
+    }
+  }
+  assert.equal(hashes.size, 7);
   const explicit = normalize({baseRef: 'HEAD', linkIgnoredDirs: ['lib']}, {linkIgnoredDirs: [], engine: 'auto'});
   assert.equal(explicit.baseRefExplicit, true);
   assert.equal(explicit.workers[0].baseRefExplicit, true);
@@ -209,6 +226,7 @@ test('batch scalar defaults affect only the batch hash and use the same validati
   const invalid = {status: 400, code: 'WORKER_REQUEST_INVALID'};
   for (const options of [
     {engine: 'other'}, {profile: 'x'.repeat(65)}, {model: 4}, {effort: 'extreme'},
+    {serviceTier: 'fast\n'}, {serviceTier: 'priority'}, {serviceTier: null},
     {timeoutSeconds: 59}, {timeoutSeconds: 3601}, {timeoutSeconds: '900'},
     {idleTimeoutSeconds: 29}, {idleTimeoutSeconds: 1801}, {idleTimeoutSeconds: 30.5},
     {toolIdleTimeoutSeconds: 59}, {toolIdleTimeoutSeconds: 1801}, {toolIdleTimeoutSeconds: null},
@@ -241,11 +259,130 @@ test('MCP advertises the same defaults on start_workers, each worker and start_w
     assert.equal(schema.profile.type, 'string');
     assert.equal(schema.model.type, 'string');
     assert.deepEqual(schema.effort.enum, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.equal(schema.serviceTier.type, 'string');
+    assert.deepEqual(schema.serviceTier.enum, ['default', 'fast', 'ultrafast']);
     for (const [field, min, max] of [
       ['timeoutSeconds', 60, 3600], ['idleTimeoutSeconds', 30, 1800], ['toolIdleTimeoutSeconds', 60, 1800],
     ] as const) {
       const {type, minimum, maximum} = schema[field];
       assert.deepEqual([type, minimum, maximum], ['integer', min, max]);
+    }
+  }
+});
+
+for (const tool of ['start_workers', 'start_worker']) {
+  test(tool + ' retains service tiers in requests, cards and active workers and applies overrides at dispatch', async t => {
+    const calls = new Map<string, WorkerEngineExecInput>();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const h = harness(t, {
+      resolveGitRepoRoot: async () => {
+        throw Object.assign(new Error('Non-Git directory'), {status: 400, code: 'WORKER_GIT_REPO_REQUIRED'});
+      },
+      execWorker: async input => {
+        calls.set(input.label, input);
+        await gate;
+        return {...success, rawOutput: 'Checked'};
+      },
+    });
+    const {chat, store, cfg, workspaceMail, ownerTasks, service} = h;
+    h.pool.profiles!.primary.serviceTier = 'fast';
+    store.update(chat.id, {status: 'running'});
+    const single = tool === 'start_worker';
+    const key = 'tier-request';
+    const workers = [
+      {...reader, label: 'batch'},
+      {...reader, label: 'reset', serviceTier: 'default'},
+      {...reader, label: 'override', serviceTier: 'fast'},
+    ] as const;
+    const ctx = createTestManagerContext({
+      cfg, store, ownerTasks, workspaceMail, workerPool: service,
+      body: async () => single ? {key, ...reader, label: 'single', serviceTier: 'ultrafast'}
+        : {key, serviceTier: 'ultrafast', workers},
+    });
+    ctx.lanes.setAgent(chat.id, {} as Parameters<typeof ctx.lanes.setAgent>[1]);
+    const parts = ['internal', 'conversations', chat.id, tool];
+    const req = {method: 'POST', headers: {}, socket: {remoteAddress: '127.0.0.1'}} as IncomingMessage;
+    let response = '';
+    const res = {
+      writeHead(status: number) { assert.equal(status, 202); },
+      end(data: Buffer) { response = data.toString(); },
+    } as unknown as ServerResponse;
+    const expected = single ? ['ultrafast'] : ['ultrafast', 'default', 'fast'];
+    try {
+      assert.equal(await handleManagerInternalRoute(req, res, new URL('http://127.0.0.1/' + parts.join('/')), parts, ctx), true);
+      const active = () => service.activeBatches(new Map())[0].workers;
+      assert.deepEqual(active().map(w => w.resolvedConfig?.serviceTier), expected);
+      store.db.exec('BEGIN');
+      try {
+        store.db.exec("UPDATE worker_runs SET resolved_config_json=json_set(resolved_config_json, '$.serviceTier', 'bad')");
+        for (const w of active()) assert.equal(Object.hasOwn(w.resolvedConfig!, 'serviceTier'), false);
+      } finally {
+        store.db.exec('ROLLBACK');
+      }
+    } finally {
+      release();
+    }
+    const {batchId} = JSON.parse(response);
+    const result = await h.finish(batchId);
+    assert.deepEqual(result.card.workers.map(w => w.resolvedConfig?.serviceTier), expected);
+    assert.deepEqual(result.workers.map(w => w.request.serviceTier), expected);
+    assert.equal(calls.size, expected.length);
+    for (const [i, worker] of result.workers.entries()) {
+      assert.equal(worker.status, 'completed', worker.errorMessage ?? '');
+      assert.equal(worker.resolvedConfig?.sources.serviceTier, worker.label === 'batch' ? 'batch' : 'task');
+      assert.equal(calls.get(worker.label)?.serviceTier, expected[i] === 'default' ? '' : expected[i]);
+    }
+    if (!single) {
+      const request: StartWorkersBatchRequest = {key, serviceTier: 'ultrafast', workers: [...workers]};
+      const conflict = {status: 409, code: 'WORKER_BATCH_CONFLICT'};
+      assert.equal((await h.start(request)).duplicate, true);
+      await assert.rejects(h.start({...request, serviceTier: 'fast'}), conflict);
+      await assert.rejects(h.start({...request, workers: [workers[0], {...workers[1], serviceTier: 'fast'}, workers[2]]}), conflict);
+    }
+  });
+}
+
+test('scheduler and native CLI honor Codex tier precedence and suppress flags for local and other engines', async t => {
+  const {cfg, repo, profiles} = harness(t, {});
+  cfg.gemini = 'agy';
+  let args: string[] = [];
+  const execute = createDefaultWorkerExecutor(cfg, (_bin, argv) => {
+    args = argv;
+    const child = new EventEmitter();
+    setImmediate(() => child.emit('close', 0, null));
+    return child as unknown as ChildProcess;
+  });
+  for (const [engine, local, requestedServiceTier, expected] of [
+    ['codex', false, undefined, 'fast'],
+    ['codex', false, 'default', ''],
+    ['codex', false, 'ultrafast', 'ultrafast'],
+    ['codex', true, 'fast', ''],
+    ['claude', false, 'fast', ''],
+    ['gemini', false, 'ultrafast', ''],
+  ] as const) {
+    const profile: Profile = {...profiles[0], engine, local, path: path.join(repo, '.' + engine)};
+    const primary = {enabled: true, engine, maxConcurrent: 1, weight: 1,
+      ...(engine === 'codex' && {serviceTier: 'fast' as const})};
+    const outcome = selectWorkerTarget({
+      cfg: {workerPool: {enabled: true, profiles: {primary}}}, allProfiles: [profile],
+      requestedEngine: 'auto', requestedProfile: 'primary', requestedModel: '', requestedEffort: '',
+      requestedServiceTier, activeByProfile: new Map(), activeGlobalCount: 0,
+    });
+    assert.equal(outcome.kind, 'selected');
+    assert.equal(outcome.target.serviceTier, expected);
+    // Send raw overrides too, so the executor has to enforce its own engine and local guards.
+    const result = await execute({
+      ...outcome.target, serviceTier: requestedServiceTier ?? outcome.target.serviceTier,
+      batchId: randomUUID(), workerId: randomUUID(), label: 'tier', workspaceMode: 'read_only',
+      cwd: repo, scratchRoot: repo, prompt: 'Check', timeoutMs: 2000, signal: new AbortController().signal, onChild() {},
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(args.filter(arg => arg === '--service-tier').length, expected ? 1 : 0);
+    assert.doesNotMatch(args.join(' '), /service_tier/);
+    if (expected) {
+      const index = args.indexOf('--model');
+      assert.deepEqual(args.slice(index, index + 4), ['--model', profile.model, '--service-tier', expected]);
     }
   }
 });
@@ -300,6 +437,7 @@ test('all six inheritance layers reach the executor with batch defaults and per-
   });
   const primary = {engine: 'codex', profile: 'primary'} as const;
   const secondary = {engine: 'claude', profile: 'secondary'} as const;
+  h.pool.profiles!.primary.serviceTier = 'fast';
   h.profiles.push({...h.profiles[0], id: secondary.profile, engine: secondary.engine});
   h.pool.profiles!.secondary = {enabled: true, engine: secondary.engine, maxConcurrent: 1, weight: 10};
   // Each adjacent pair competes for one env key that later layers leave untouched.
@@ -349,6 +487,9 @@ test('all six inheritance layers reach the executor with batch defaults and per-
     assert.equal(input.profile.id, expected.profile);
     assert.equal(input.model, expected.model);
     assert.equal(input.effort, expected.effort);
+    assert.equal(input.serviceTier, expected.engine === 'codex' ? 'fast' : '');
+    assert.equal(Object.hasOwn(worker.request, 'serviceTier'), false);
+    assert.equal(Object.hasOwn(worker.resolvedConfig!, 'serviceTier'), false);
     assert.equal(input.timeoutMs, expected.timeoutSeconds * 1000);
     assert.equal(input.idleTimeoutMs, expected.idleTimeoutSeconds * 1000);
     assert.equal(input.toolIdleTimeoutMs, expected.toolIdleTimeoutSeconds * 1000);
