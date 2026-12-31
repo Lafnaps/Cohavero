@@ -9,6 +9,7 @@ import {Store} from '../src/store.ts';
 import type {Profile} from '../src/types.ts';
 import {
   computeProfileScheduleMetrics,
+  createAuditCandidateSelector,
   inspectWorkerPoolProfileQuotas,
   selectPreferredProfileForAudit,
   selectWorkerTarget,
@@ -315,6 +316,70 @@ test('full worker slots never override model, quota, account or snapshot restric
   assert.equal(failedSummary.fiveHourRemainingPercent, null);
   assert.equal(failedSummary.burnRatePerHour, null);
 });
+
+const failedPoll = {AuthValid: false, CollectorSuccess: false, FallbackActive: true};
+const confirmedLogout = {AuthValid: false, CollectorSuccess: true, FallbackActive: false};
+
+for (const [engine, scenario, auth, expected] of [
+  ['gemini', 'collector fallback', failedPoll, 'available'],
+  ['gemini', 'confirmed logout', confirmedLogout, 'auth'],
+  ['codex', 'collector fallback', failedPoll, 'available'],
+  ['codex', 'confirmed logout', confirmedLogout, 'auth'],
+  ['claude', 'confirmed auth failure with fallback', failedPoll, 'auth'],
+  ['claude', 'transport fallback', {...failedPoll, AuthValid: true}, 'available'],
+] as const) {
+  test(`${engine} ${scenario} applies to workers, audits and quota inspection`, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-quota-auth-'));
+    const store = new Store(':memory:');
+    try {
+      const id = '.' + engine;
+      const profile: Profile = {
+        id, engine, path: path.join(root, id), model: engine, effort: 'high',
+        hasLogin: engine !== 'gemini', authStatus: engine === 'gemini' ? 'unknown' : undefined,
+      };
+      const workerPool: WorkerPoolConfig = {
+        enabled: true, profiles: {[id]: {engine, enabled: true, weight: 20, maxConcurrent: 2}},
+      };
+      const quotaStateFile = path.join(root, 'quota.json');
+      const collected = now / 1000 - 120;
+      fs.writeFileSync(quotaStateFile, JSON.stringify({Accounts: [{
+        Provider: engine, Profile: id, ...auth, LastSuccessTimestampSeconds: collected,
+        Windows: [{
+          Bucket: engine, WindowDurationMinutes: 10080, UsedPercent: 20,
+          CollectedAtUnixSeconds: collected, ResetsAtUnixSeconds: (now + 3 * hour) / 1000,
+        }],
+      }]}));
+      const capacity = new Capacity({quotaStateFile} as Config, store);
+      const context = {cfg: {workerPool}, allProfiles: [profile], capacity, store, now};
+      const checkScheduling = (state: 'available' | 'auth') => {
+        const worker = selectWorkerTarget({
+          ...context, activeGlobalCount: 0, activeByProfile: new Map<string, number>(),
+          requestedEngine: engine, requestedProfile: id, requestedModel: '', requestedEffort: '',
+        });
+        if (state === 'auth') {
+          assert.equal(worker.kind, 'unavailable');
+          assert.equal(worker.reason, `No eligible worker profile available (${id}: auth)`);
+        } else {
+          assert.equal(worker.kind, 'selected');
+          assert.equal(worker.target.profileId, id);
+        }
+        const expectedId = state === 'auth' ? undefined : id;
+        const select = createAuditCandidateSelector(context);
+        assert.equal(select(engine, id, (p) => p)?.id, expectedId);
+        assert.equal(selectPreferredProfileForAudit({...context, engine})?.id, expectedId);
+        assert.equal(inspectWorkerPoolProfileQuotas(context)[id].state, state);
+      };
+      checkScheduling(expected);
+      if (expected === 'available') {
+        store.setProfileState(id, {authError: true});
+        checkScheduling('auth');
+      }
+    } finally {
+      store.close();
+      fs.rmSync(root, {recursive: true, force: true});
+    }
+  });
+}
 
 test('a real Capacity parse failure hides cached metrics and preserves known restrictions until recovery', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-quota-error-'));

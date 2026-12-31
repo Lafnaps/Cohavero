@@ -252,6 +252,18 @@ export function sharedPermission(aliases: any[]) {
         Number(x.ordinaryUsageAllowed) - Number(y.ordinaryUsageAllowed),
     )[0];
 }
+export function hasConfirmedCacheAuthError(
+  engine: string,
+  raw: Record<string, unknown> | undefined,
+  cacheAge: number,
+  nativeAge: number,
+): boolean {
+  if (raw?.AuthValid !== false || !(cacheAge >= nativeAge)) return false;
+  // Claude reports AuthValid=false only for confirmed failures, even on fallback.
+  if (engine === "claude") return true;
+  if (raw.CollectorSuccess === false || raw.FallbackActive === true) return false;
+  return true;
+}
 export class Capacity {
   revision = 0;
   private cached: any = { Accounts: [] };
@@ -427,7 +439,7 @@ export class Capacity {
     const authError =
       !p.local &&
       (state.authError === true ||
-        (raw?.AuthValid === false && cacheAge >= nativeAge));
+        hasConfirmedCacheAuthError(p.engine, raw, cacheAge, nativeAge));
     const geminiAuthConfirmed =
       p.engine === "gemini" &&
       !authError &&

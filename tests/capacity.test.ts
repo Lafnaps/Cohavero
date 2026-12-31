@@ -6,6 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   Capacity,
+  hasConfirmedCacheAuthError,
   normalizeWindows,
   evaluateWindows,
   nativeObservation,
@@ -16,6 +17,7 @@ import {
 import { AccountResets } from "../src/account-resets.ts";
 import { Store } from "../src/store.ts";
 import { parseQuotas } from "../src/quota.ts";
+import { quotaSummary } from "../ui/quota-presentation.ts";
 const now = Date.now();
 test('cloud admission defaults to unlimited, local admission stays explicit, positive limits exceed 32',()=>{
   const f=fixture();try {
@@ -326,7 +328,33 @@ test("account denial is shared by aliases until a newer explicit permission", ()
   assert.equal(partial.ordinaryUsageObservedAt, now);
   assert.equal(partial.ordinaryUsageAllowed, false);
 });
-function fixture() {
+test("cached auth errors require explicit invalid auth at least as recent as native data", () => {
+  const legacy = { AuthValid: false };
+  for (const engine of ["codex", "gemini", "claude"]) {
+    assert.equal(hasConfirmedCacheAuthError(engine, undefined, 2, 1), false);
+    assert.equal(hasConfirmedCacheAuthError(engine, {}, 2, 1), false);
+    assert.equal(hasConfirmedCacheAuthError(engine, { AuthValid: "false" }, 2, 1), false);
+    assert.equal(hasConfirmedCacheAuthError(engine, { AuthValid: true }, 2, 1), false);
+    assert.equal(hasConfirmedCacheAuthError(engine, legacy, NaN, 0), false);
+    assert.equal(hasConfirmedCacheAuthError(engine, legacy, 2, NaN), false);
+    assert.equal(hasConfirmedCacheAuthError(engine, legacy, 1, 2), false);
+    assert.equal(hasConfirmedCacheAuthError(engine, legacy, 0, 0), true);
+    assert.equal(hasConfirmedCacheAuthError(engine, legacy, 2, 1), true);
+  }
+});
+test("only Claude confirms invalid auth during failed polls or active fallback", () => {
+  for (const engine of ["codex", "gemini", "claude", "other"]) {
+    const confirmed = (flags: Record<string, unknown>) =>
+      hasConfirmedCacheAuthError(engine, { AuthValid: false, ...flags }, 2, 1);
+    assert.equal(confirmed({ CollectorSuccess: false }), engine === "claude", engine);
+    assert.equal(confirmed({ FallbackActive: true }), engine === "claude", engine);
+    assert.equal(confirmed({ CollectorSuccess: true, FallbackActive: true }), engine === "claude", engine);
+    assert.equal(confirmed({ CollectorSuccess: true, FallbackActive: false }), true, engine);
+    assert.equal(confirmed({ CollectorSuccess: "false", FallbackActive: "true" }), true, engine);
+    assert.equal(confirmed({ CollectorSuccess: 0, FallbackActive: 1 }), true, engine);
+  }
+});
+function fixture(cache: Record<string, unknown> = {}) {
   const root = path.join(
     process.env.AW_TEST_ROOT ||
       portableTestPath('Cache/DemoProject/limits-fixture'),
@@ -350,6 +378,7 @@ function fixture() {
           LastSuccessTimestampSeconds: now / 1000,
           ResetCreditsAvailable: 3,
           Windows: [row(20)],
+          ...cache,
         },
         { Provider: "codex", Profile: "local", AuthValid: false, Windows: [] },
       ],
@@ -372,6 +401,54 @@ function fixture() {
     } as any,
   };
 }
+const failedPoll = { AuthValid: false, CollectorSuccess: false, FallbackActive: false };
+const fallback = { ...failedPoll, FallbackActive: true };
+for (const [engine, scenario, flags, expected] of [
+  ["codex", "failed poll with fallback", fallback, "available"],
+  ["codex", "failed poll without fallback", failedPoll, "available"],
+  ["codex", "confirmed logout", { ...failedPoll, CollectorSuccess: true }, "auth"],
+  ["codex", "legacy logout", { AuthValid: false }, "auth"],
+  ["claude", "confirmed auth failure with fallback", fallback, "auth"],
+  ["claude", "confirmed auth failure without fallback", failedPoll, "auth"],
+  ["claude", "transport or 429 fallback", { ...fallback, AuthValid: true }, "available"],
+] as const) {
+  test(`${engine} ${scenario} reports ${expected} for capacity, summary and selection`, () => {
+    const f = fixture({
+      Provider: engine,
+      Windows: [row(20, { Bucket: engine })],
+      ...flags,
+    });
+    try {
+      const profile = { ...f.p, engine, provider: engine === "claude" ? "anthropic" : "openai" };
+      const acc = f.capacity.account(profile, now);
+      assert.equal(acc.authError, expected === "auth");
+      assert.equal(acc.state, expected);
+      assert.equal(quotaSummary(acc, profile.model, now).state, expected);
+      const choice = selectAccount(chat({ engine }), [acc], {}, new Map<string, number>(), true, now);
+      assert.equal(choice.profile, expected === "auth" ? undefined : profile.id);
+      if (expected === "auth") assert.match(choice.reason, /login required/);
+    } finally {
+      f.store.close();
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+}
+test("runtime auth errors override valid cached login only for remote profiles", () => {
+  const f = fixture();
+  try {
+    f.store.setProfileState(f.p.id, { authError: true });
+    f.store.setProfileState("local", { authError: true });
+    const remote = f.capacity.account(f.p, now);
+    assert.equal(remote.authError, true);
+    assert.equal(remote.state, "auth");
+    const local = f.capacity.account({ ...f.p, id: "local", local: true }, now);
+    assert.equal(local.authError, false);
+    assert.equal(local.state, "local");
+  } finally {
+    f.store.close();
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
 test("normalized cache and policy survive reopen; local missing auth is not error", () => {
   const f = fixture();
   try {

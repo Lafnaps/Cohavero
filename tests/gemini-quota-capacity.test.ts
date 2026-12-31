@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import {Capacity, geminiBucketForModel, relevantWindows} from '../src/capacity.ts';
+import {Capacity, geminiBucketForModel, relevantWindows, selectAccount} from '../src/capacity.ts';
+import type {Config} from '../src/config.ts';
 import {QuotaRefresh, parseGeminiUsagePayload} from '../src/quota-refresh.ts';
 import {Store} from '../src/store.ts';
 import {quotaSummary} from '../ui/quota-presentation.ts';
-import type {Profile} from '../src/types.ts';
+import type {Conversation, Profile} from '../src/types.ts';
 
 const futureIso = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
 const SAMPLE_USAGE_JSON = JSON.stringify({
@@ -129,6 +130,64 @@ test('Capacity reads monitoring Gemini windows, promotes AuthValid, and separate
     fs.rmSync(dir, {recursive: true, force: true});
   }
 });
+
+const nowSec = Math.floor(Date.now() / 1000);
+const fallbackWindow = {
+  Bucket: 'gemini', Window: 'seven_day', UsedPercent: 20, WindowDurationMinutes: 10080,
+  CollectedAtUnixSeconds: nowSec - 120, ResetsAtUnixSeconds: nowSec + 3600,
+};
+const fallback = {
+  AuthValid: false, CollectorSuccess: false, FallbackActive: true,
+  LastSuccessTimestampSeconds: nowSec - 120, Windows: [fallbackWindow],
+};
+const coldStart = {
+  AuthValid: false, CollectorSuccess: false, FallbackActive: false,
+  LastSuccessTimestampSeconds: 0, Windows: [],
+};
+const logout = {...fallback, CollectorSuccess: true, FallbackActive: false};
+
+for (const [scenario, cache, expected, runtimeError = false] of [
+  ['fallback with fresh windows', fallback, 'available'],
+  ['fallback with stale windows', {...fallback, Windows: [{...fallbackWindow, Stale: true}]}, 'unknown'],
+  ['fallback with empty windows', {...fallback, Windows: []}, 'unknown'],
+  ['cold-start collector failure', coldStart, 'unknown'],
+  ['confirmed logout', logout, 'auth'],
+  ['runtime auth error during fallback', fallback, 'auth', true],
+  ['runtime auth error with valid cached login', {...logout, AuthValid: true}, 'auth', true],
+] as const) {
+  test(`Gemini ${scenario} keeps login unconfirmed and reports ${expected}`, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cohavero-gemini-auth-'));
+    const store = new Store(':memory:');
+    try {
+      const profile: Profile = {
+        id: '.gemini', engine: 'gemini', provider: 'gemini', path: path.join(dir, '.gemini'),
+        model: 'gemini-4-neon', effort: 'high', hasLogin: false, authStatus: 'unknown',
+      };
+      const quotaStateFile = path.join(dir, 'quotas.json');
+      fs.writeFileSync(quotaStateFile, JSON.stringify({
+        Accounts: [{Provider: profile.engine, Profile: profile.id, ...cache}],
+      }));
+      const capacity = new Capacity({quotaStateFile} as Config, store);
+      if (runtimeError) store.setProfileState(profile.id, {authError: true});
+      const {accounts, sourceError} = capacity.snapshot([profile], [], [], null);
+      assert.equal(sourceError, null);
+      const acc = accounts[0];
+      assert.equal(acc.authError, expected === 'auth');
+      assert.equal(acc.hasLogin, false);
+      assert.equal(acc.authStatus, 'unknown');
+      assert.equal(acc.state, expected);
+      assert.equal(quotaSummary(acc, profile.model).state, expected);
+      const chat = {
+        engine: profile.engine, profile: profile.id, pool: [profile.id], model: profile.model,
+      } as Conversation;
+      const choice = selectAccount(chat, accounts, {}, new Map<string, number>(), true);
+      assert.equal(choice.profile, expected === 'auth' ? undefined : '.gemini');
+    } finally {
+      store.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+}
 
 test('QuotaRefresh supports Gemini with cooldown and observeWindows without touching Codex path', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cohavero-gemini-qr-'));
