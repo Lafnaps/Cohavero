@@ -21,13 +21,14 @@
   height: 34px; margin: 0 0 7px; padding: 0 0 0 8px;
   background: #151e29; border: 1px solid #344151; border-radius: 8px;
 }
-.sidebar-search-row:focus-within { border-color: #78b7da; }
+.sidebar-search-row:focus-within { border-color: #78b7da; box-shadow: 0 0 0 2px #78b7da2e; }
 .sidebar-search-row > svg { width: 15px; height: 15px; color: #98adbf; }
 .sidebar .sidebar-search-row > .search {
   flex: 1 1 auto; min-width: 0; width: 0; height: 32px; min-height: 32px;
   margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; font-size: 12px;
 }
-.sidebar .sidebar-search-row > .search:focus-visible { outline-offset: 1px; }
+.sidebar .sidebar-search-row > .search:focus,
+.sidebar .sidebar-search-row > .search:focus-visible { outline: 0; box-shadow: none; }
 .sidebar .sidebar-search-row > .history-search-button {
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 32px;
   width: 32px; min-width: 32px; height: 32px; min-height: 32px; margin: 0; padding: 0;
